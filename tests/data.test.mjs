@@ -34,9 +34,11 @@ async function usageRecords(roots, providers) {
 /** Current Data for a channel, served from the manager database after one scan. */
 async function managerChannel(t, root, records, target) {
   const db = openTokensManagerDb(path.join(root, 'manager'), { timeZone: 'UTC' });
-  t.after(() => db.close());
-  db.commitSource('fixture', 'stamp', records, Math.max(...records.map(record => record.completedAt)) + 1000);
-  return readManagerChannel(db, target);
+  // Close before the fixture's cleanup: Windows cannot delete an open database file.
+  try {
+    db.commitSource('fixture', 'stamp', records, Math.max(...records.map(record => record.completedAt)) + 1000);
+    return await readManagerChannel(db, target);
+  } finally { db.close(); }
 }
 
 function useProxyDatabase(t, file) {

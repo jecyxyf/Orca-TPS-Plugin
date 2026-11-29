@@ -137,9 +137,10 @@ test('commits details, rollups and scan progress together, and retains each for 
 
 test('request details older than 32 days stay only among the newest 100 of their folder or session', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'tps-manager-details-'));
-  t.after(() => rm(root, { force: true, recursive: true }));
-  const db = openTokensManagerDb(root, { timeZone: 'UTC', now: () => at });
-  t.after(() => db.close());
+  let db;
+  // Close before deleting: Windows cannot delete an open database file.
+  t.after(() => { db?.close(); return rm(root, { force: true, recursive: true }); });
+  db = openTokensManagerDb(root, { timeZone: 'UTC', now: () => at });
   const crowded = Array.from({ length: 101 }, (_, i) => ({ ...entry(`crowded-${i}`, 40 + i), cwd: '/crowded' }));
   db.commitSource('fixture', 'one', [...crowded, { ...entry('session-old', 200), cwd: null, sessionId: 'kept' },
     { ...entry('loose-old', 200), cwd: null }]);
