@@ -1,6 +1,7 @@
 FROM node:24-bookworm-slim
 
 WORKDIR /app
+COPY orca-plugin.json ./
 COPY server/*.mjs ./server/
 COPY src/*.mjs ./src/
 COPY src/locales/*.json ./src/locales/

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { sourceMessage } from './locales.mjs';
 import { createAvatarCache, githubLoginKey } from './leaderboard-avatars.mjs';
 import { createWindowViews } from './leaderboard-windows.mjs';
-import { HOUR_MS, TOKENS_LEADERBOARD } from './leaderboard_stats.mjs';
+import { HOUR_MS, RELEASE_VERSION_HEADER, TOKENS_LEADERBOARD } from './leaderboard_stats.mjs';
 
 const METHOD = 'tps.leaderboard';
 const SECRET = 'leaderboard-session';
@@ -15,12 +15,13 @@ const SESSION_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
 const LOGOUT_RETRY = 15_000;
 const MANAGER_ACCOUNT_RETRY = 5000;
 const MANAGER_BAN_RECHECK = 60_000;
+const SERVICE_VERSION_REFRESH = 60_000;
 const sessionKey = value => value ? createHash('sha256').update(value).digest('hex') : '';
 const tokenPattern = /^[\w-]{43}$/;
 const validUsername = value => typeof value === 'string' && value.length > 0 && value.length <= 39;
 
 export function startLeaderboard(orca, {
-  localDb, manager, onUsername = () => {},
+  localDb, manager, onUsername = () => {}, releaseVersion, onServiceVersion = () => {},
   endpoint = process.env.ORCA_TPS_LEADERBOARD_URL || DEFAULT_ENDPOINT,
   fetcher = fetch, avatarFetcher = fetch, now = () => new Date()
 }) {
@@ -44,6 +45,7 @@ export function startLeaderboard(orca, {
   let rankingAccess, rankingPreferenceWrite = Promise.resolve();
   let lastUpload = null, lastSyncAt = null, sessionSignature;
   let managerToken, managerPending, managerRetry = 0;
+  let nextServiceVersionCheck = 0;
   const rankingPreferenceReady = Promise.resolve().then(() => orca.storage.get(RANKING_ENABLED))
     .catch(() => undefined).then(enabled => {
       if (enabled !== false && !lifetime.signal.aborted) rankingAccess = new AbortController();
@@ -141,11 +143,12 @@ export function startLeaderboard(orca, {
     await persistCredentials();
   }
 
-  async function request(path, { body, auth = true, credential = auth ? token : '', viewHeaders = false, signal } = {}) {
+  async function request(path, { body, auth = true, credential = auth ? token : '', viewHeaders = false, signal, versionHeader } = {}) {
     try {
       const headers = { Accept: 'application/json' };
       if (credential) headers.Authorization = 'Bearer ' + credential;
       if (body !== undefined) headers['Content-Type'] = 'application/json';
+      if (versionHeader) headers[RELEASE_VERSION_HEADER] = versionHeader;
       const response = await fetcher(new URL(path, base), {
         method: body === undefined ? 'GET' : 'POST', headers, redirect: 'error',
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -357,6 +360,13 @@ export function startLeaderboard(orca, {
   }
 
   function tick() {
+    const currentTime = now().getTime();
+    if (releaseVersion && currentTime >= nextServiceVersionCheck) {
+      nextServiceVersionCheck = currentTime + SERVICE_VERSION_REFRESH;
+      void request('/healthz', { auth: false, versionHeader: releaseVersion }).then(result => {
+        if (!lifetime.signal.aborted && result.ok === true) onServiceVersion(result.releaseVersion);
+      });
+    }
     void ready.then(() => {
       if (lifetime.signal.aborted) return;
       revokeSessions();

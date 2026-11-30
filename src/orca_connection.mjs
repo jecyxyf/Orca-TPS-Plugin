@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { validInstallationId } from './leaderboard_stats.mjs';
+import { compareReleaseVersions, validInstallationId } from './leaderboard_stats.mjs';
 
 export const TOKEN_MANAGER_ENTRY = 'token_manager.mjs';
 export const TOKENS_ROOT = process.env.ORCA_TPS_TOKENS_ROOT || path.join(homedir(), '.orca', 'tpsplugin');
@@ -16,6 +16,45 @@ export const TOKENS_HEARTBEAT_MS = 5000;
 export const TOKENS_LEASE_MS = 15000;
 export const TOKENS_HANDSHAKE_MS = 45_000;
 export const MANAGER_PROTOCOL_VERSION = 1;
+
+export async function readManagerRelease(directory, compareVersions) {
+  const { readFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  let metadata;
+  try { metadata = JSON.parse(await readFile(join(directory, 'release-bundle.json'), 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  const { version, releaseVersion: storedRelease, pendingReleaseVersion, directory: bundle } = metadata ?? {};
+  const releaseVersion = pendingReleaseVersion ?? storedRelease;
+  if (compareVersions(releaseVersion, releaseVersion) !== 0 || typeof version !== 'string' ||
+      (pendingReleaseVersion !== undefined && compareVersions(pendingReleaseVersion, storedRelease) !== 1) ||
+      !/^[a-f0-9]{64}$/.test(version) || typeof bundle !== 'string' ||
+      !/^[a-f0-9]{64}-[a-f0-9]{32}$/.test(bundle) || !bundle.startsWith(version + '-')) {
+    throw new Error('Invalid installed manager release');
+  }
+  return { version, releaseVersion, directory: bundle };
+}
+
+export async function bundleDigest(files, releaseVersion) {
+  const { createHash } = await import('node:crypto');
+  return createHash('sha256').update(JSON.stringify(releaseVersion ? [releaseVersion, files] : files)).digest('hex');
+}
+
+export async function verifyBundledManager(directory, release, readRelease, compareVersions, digest) {
+  const { lstat, readFile, readdir } = await import('node:fs/promises');
+  const { dirname, join } = await import('node:path');
+  try {
+    if (!(await lstat(dirname(directory))).isDirectory() || !(await lstat(directory)).isDirectory()) return false;
+    if (JSON.stringify(await readRelease(directory, compareVersions)) !== JSON.stringify(release)) return false;
+    const entries = (await readdir(directory, { withFileTypes: true })).filter(entry => entry.name !== 'release-bundle.json');
+    if (!entries.length || entries.some(entry => !entry.isFile() || !/^[a-z0-9_-]+\.mjs$/i.test(entry.name))) return false;
+    const files = {};
+    for (const name of entries.map(entry => entry.name).sort()) files[name] = (await readFile(join(directory, name))).toString('base64');
+    return await digest(files, release.releaseVersion) === release.version;
+  } catch { return false; }
+}
 
 export const MESSAGE = Object.freeze({
   authenticate: 'authenticate',
@@ -50,8 +89,9 @@ const validators = {
   [MESSAGE.authenticate]: message => typeof message.key === 'string',
   [MESSAGE.unsubscribe]: () => true,
   [MESSAGE.heartbeat]: () => true,
-  [MESSAGE.hello]: message => optionalText(message.timeZone) && optionalText(message.bundleVersion),
-  [MESSAGE.ready]: message => validInstallationId(message.deviceGuid) && optionalText(message.bundleVersion),
+  [MESSAGE.hello]: message => optionalText(message.timeZone) && optionalText(message.bundleVersion) && optionalText(message.releaseVersion),
+  [MESSAGE.ready]: message => (message.checkOnly === true || validInstallationId(message.deviceGuid)) &&
+    optionalText(message.bundleVersion) && optionalText(message.releaseVersion),
   [MESSAGE.syncHello]: message => validInstallationId(message.deviceGuid) && optionalText(message.timeZone),
   [MESSAGE.syncReady]: message => validInstallationId(message.deviceGuid),
   [MESSAGE.bootstrap]: message => typeof message.version === 'string',
@@ -92,12 +132,14 @@ export function keepManagerLinkAlive(link, now, handshakeMs = TOKENS_LEASE_MS, h
 export const tokensMessage = message => JSON.stringify(message) + '\n';
 const send = (socket, message) => socket && !socket.destroyed && socket.write(tokensMessage(message));
 
-function socketAddress(root) {
+export function managerSocketAddress(root, platform, createHash, join) {
   const key = createHash('sha256').update(root).digest('hex').slice(0, 32);
-  if (process.platform === 'win32') return '\\\\.\\pipe\\orca-tps-' + key;
-  if (process.platform === 'linux') return '\0orca-tps-' + key;
-  return path.join(root, 'tokens-manager.sock');
+  if (platform === 'win32') return '\\\\.\\pipe\\orca-tps-' + key;
+  if (platform === 'linux') return '\0orca-tps-' + key;
+  return join(root, 'tokens-manager.sock');
 }
+
+const socketAddress = root => managerSocketAddress(root, process.platform, createHash, path.join);
 
 function localSecret(root) {
   const filename = path.join(root, 'socket-key');
@@ -149,6 +191,7 @@ export function createOrcaConnection(root, { clock, onHello, onSyncHello, onMess
       onUnsubscribe();
       return;
     }
+    if (peer.checkOnly) return;
     peer.expires = clock() + TOKENS_LEASE_MS;
     if (type === MESSAGE.syncHello && !peer.subscribed) {
       if (!compatibleManagerProtocol(message) || !onSyncHello?.(peer, message)) return peer.socket.destroy();
@@ -187,7 +230,7 @@ export function createOrcaConnection(root, { clock, onHello, onSyncHello, onMess
 
   function broadcast(message, accountId, localClient) {
     for (const peer of peers.values()) {
-      if (peer.subscribed && !peer.sync && (accountId === undefined || peer.accountId === accountId) &&
+      if (peer.subscribed && !peer.sync && !peer.checkOnly && (accountId === undefined || peer.accountId === accountId) &&
           (localClient === undefined || peer.localClient === localClient)) reply(peer, message);
     }
   }
@@ -323,17 +366,21 @@ export function launchSsh(destination, token, bootstrap) {
   ], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
 }
 
-async function runInstalledBridge() {
+async function runInstalledBridge(readRelease, compareVersions, verify, digest) {
   const { homedir } = await import('node:os');
   const { join } = await import('node:path');
   const { pathToFileURL } = await import('node:url');
   const root = join(homedir(), '.orca', 'tpsplugin');
-  const { bridgeOrca, TOKEN_MANAGER_ENTRY } = await import(pathToFileURL(join(root, 'bin', 'orca_connection.mjs')).href);
-  await bridgeOrca(root, join(root, 'bin', TOKEN_MANAGER_ENTRY));
+  const release = await readRelease(root, compareVersions);
+  const directory = release ? join(root, 'bundles', release.directory) : join(root, 'bin');
+  if (release && !await verify(directory, release, readRelease, compareVersions, digest)) return;
+  const { bridgeOrca, TOKEN_MANAGER_ENTRY } = await import(pathToFileURL(join(directory, 'orca_connection.mjs')).href);
+  await bridgeOrca(root, join(directory, TOKEN_MANAGER_ENTRY));
 }
 
 function openSyncPeer(destination) {
-  return launchSsh(destination, randomBytes(8).toString('hex'), `await (${runInstalledBridge})();`);
+  return launchSsh(destination, randomBytes(8).toString('hex'),
+    `await (${runInstalledBridge})(${readManagerRelease}, ${compareReleaseVersions}, ${verifyBundledManager}, ${bundleDigest});`);
 }
 
 // A slow link can finish its current snapshot before the next round sends another.

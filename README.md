@@ -78,6 +78,7 @@ Open **TPS Plugin** in Orca’s right sidebar to switch between **Current Data**
 - **1 day** calculates live activity BPM from uploads in the last 5 minutes, pairing animated royal characters (rocket, sports car, sprinting, panting, flatline) with tier-colored live ECG heartbeat waves.
 - **7 days** draws tier-colored glowing curves with a light sweep and pulsing tip; **30 days** displays a tier-colored animated dot-matrix equalizer.
 - **Speed** compares each account’s best average generation speed, marks the top three with `S` tier badges, and shows the model, Harness icon, and token count.
+- In 1.6.8.1, the sidebar shows an update notice when the leaderboard server or a Tokens Manager is running a newer release than the plugin.
 
 <p align="center">
   <img src="./assets/readme/en/leaderboard.jpg" width="270" alt="English Leaderboard tab showing royal tier badges, character poses, and live ECG heartbeat waves">
@@ -128,11 +129,12 @@ Click the palette button in the top-right header to open the live **Theme** pane
 > [!IMPORTANT]
 > **Upgrading from 1.6.4**
 >
-> Version 1.6.5+ substantially changes the plugin structure and moves the leaderboard to a new server. Uninstall the old TPS Plugin in Orca, then install **1.6.8**.
+> Version 1.6.5 and later change the plugin structure and move the leaderboard to a new server. Uninstall the old TPS Plugin in Orca before installing **1.6.8** or the **1.6.8.1** patch below.
 
 - **Requirements.** Use Orca 1.4.251 or later on Windows or Linux. For SSH workspace usage, the remote host needs Node.js 22.15 or later with SQLite support.
 - **Install from the plugin directory.** In Orca, open **Settings → Plugins**, search for **TPS** by **jecyxyf**, then install it and review the permissions. [View the plugin listing](https://api.onorca.dev/plugins/jecyxyf/orca-tps-plugin)
-- **Install locally.** Clone this repository. In **Settings → Plugins → Development folders…**, add the folder containing `orca-plugin.json` and enable the plugin.
+- **Install the 1.6.8.1 patch from GitHub.** Download and extract the [source ZIP](https://github.com/jecyxyf/Orca-TPS-Plugin/archive/refs/tags/v1.6.8.1.zip), or check out `v1.6.8.1`. In Orca, open **Settings → Plugins → Development folders…**, add the folder containing `orca-plugin.json`, and enable the plugin. Orca’s plugin settings show `1.6.8+1`. The TPS sidebar shows `1.6.8.1`.
 - **Open the plugin.** Select **TPS Plugin** in Orca’s right sidebar.
+- **Tokens Manager updates.** The 1.6.8.1 patch automatically updates older managers on this machine and on connected Orca SSH hosts, including hosts with no open project. Existing statistics and device identity are preserved.
 
 [MIT License](./LICENSE) · [Third-party notices](./THIRD_PARTY_NOTICES.md)

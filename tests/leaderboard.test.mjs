@@ -23,7 +23,7 @@ const START = leaderboardDayStart(TODAY);
 const SESSION_SECRET = 'leaderboard-session';
 const savedToken = secrets => JSON.parse(secrets.get(SESSION_SECRET) ?? '{}').token;
 
-async function fixture(t, names = ['alice', 'bob'], { workers = false } = {}) {
+async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVersion } = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), 'tps-board-test-'));
   const store = openLeaderboardStore(path.join(directory, 'leaderboard.bin'));
   const rankings = createTokensRankings();
@@ -53,7 +53,7 @@ async function fixture(t, names = ['alice', 'bob'], { workers = false } = {}) {
     return Response.json(data);
   }
   const server = createLeaderboardServer({
-    store, baseUrl: ORIGIN, clientId: 'example-client', clientSecret: 'example-secret',
+    store, baseUrl: ORIGIN, clientId: 'example-client', clientSecret: 'example-secret', releaseVersion,
     tokensJobs: jobs || { intervals: TOKENS_DEFAULT_INTERVALS, snapshot: () => rankings.publish([], clock, TOKENS_DEFAULT_INTERVALS) },
     adminEmail: 'staff@example.test', maxTokens: 1_000_000, fetcher: mockGitHub, now: () => clock,
     log: message => t.diagnostic(message)
@@ -120,6 +120,32 @@ async function fixture(t, names = ['alice', 'bob'], { workers = false } = {}) {
 
 const managerClient = () => ({
   lastUploaded() {}, uploadStatus() {}, setCredential() {}, upload: () => true
+});
+
+test('health and manager config report the service release and accept older clients', async t => {
+  const api = await fixture(t, [], { releaseVersion: '1.6.8.1' });
+  for (const route of ['/healthz', '/api/tokens-manager/config']) {
+    const response = await api.call(route);
+    assert.equal(response.status, 200);
+    const baseline = await response.json();
+    assert.equal(baseline.releaseVersion, '1.6.8.1');
+    assert.equal(Object.hasOwn(baseline, 'clientUpdateAvailable'), false);
+
+    for (const [version, clientUpdateAvailable] of [
+      ['1.6.8', true], ['1.6.8.1', false], ['1.6.8.10', false], ['1.6.9', false], ['1.6.10', false]
+    ]) {
+      const headers = { 'X-TPS-Release-Version': version };
+      const response = await api.call(route, { headers });
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { ...baseline, clientUpdateAvailable });
+    }
+
+    const headers = { 'X-TPS-Release-Version': 'invalid' };
+    assert.deepEqual(await api.call(route, { headers }).then(response => response.json()), baseline);
+  }
+  const snapshot = await api.call('/api/tokens-manager/snapshot').then(response => response.json());
+  assert.equal(typeof snapshot.version, 'number');
+  assert.equal(Object.hasOwn(snapshot, 'releaseVersion'), false);
 });
 
 test('administrator binding, bans and logout use the current accounts and upload routes', async t => {

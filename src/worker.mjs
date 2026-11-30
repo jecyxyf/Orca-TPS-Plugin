@@ -8,13 +8,14 @@ import { createChannelCache } from './channel-cache.mjs';
 import { openLocalUsageDb } from './local-usage-db.mjs';
 import { localUsageDatabasePath } from './harnesses.mjs';
 import { startLeaderboard } from './leaderboard.mjs';
-import { validInstallationId } from './leaderboard_stats.mjs';
+import { compareReleaseVersions, releaseVersionFromManifest, validInstallationId } from './leaderboard_stats.mjs';
 import { createTokensManagerClient } from './tokens-manager-client.mjs';
 
 const PANEL_VIEW_KEY = 'panel-view';
 const PANEL_VIEWS = new Set(['current-data', 'usage', 'leaderboard']);
 
 const INSTALLATION_KEY = 'leaderboard:installation-id';
+const pluginVersion = releaseVersionFromManifest(manifest.version);
 let controller, manager, stopLeaderboard, stopPanelView, db, locales;
 let registrations = [];
 
@@ -27,14 +28,39 @@ export default async function activate(orca) {
   const icons = readFile(new URL('./harness-icons.svg', import.meta.url), 'utf8')
     .then(text => text.replace(/^<svg[^>]*>|<\/svg>\s*$/g, '')).catch(() => '');
   registrations.push(orca.panels.handle('tps.locale', async payload => payload?.code === undefined
-    ? { ...language.response(true), pluginVersion: manifest.version, icons: await icons }
+    ? { ...language.response(true), pluginVersion, icons: await icons }
     : language.select(payload.code, () => { void controller?.refreshLocale(); })));
   stopPanelView = registerPanelView(orca, language.t);
   const localEnv = await readFile(new URL('../.env.leaderboard.local', import.meta.url), 'utf8').catch(() => '');
   const endpoint = process.env.ORCA_TPS_LEADERBOARD_URL || parseEnv(localEnv).ORCA_TPS_LEADERBOARD_URL || 'https://itps8.com';
+  const managerVersions = new Map();
+  let serviceVersion;
+  const versionStatus = () => ({
+    pluginVersion,
+    managerVersions: [...managerVersions.values()],
+    serviceVersion: serviceVersion ?? null
+  });
+  const publishVersions = () => {
+    try { orca.panels.post('tps.versions.changed', versionStatus()); } catch {}
+  };
+  function updateServiceVersion(releaseVersion) {
+    const newerVersion = compareReleaseVersions(releaseVersion, pluginVersion) === 1 ? releaseVersion : undefined;
+    if (newerVersion === serviceVersion) return;
+    serviceVersion = newerVersion;
+    publishVersions();
+  }
+  registrations.push(orca.panels.handle('tps.versions', versionStatus));
   const setZoneFromSettings = () => orca.settings?.get('timeZone').catch(() => undefined);
   const client = manager = await createTokensManagerClient(orca, {
-    endpoint, deviceGuid, initialZone: await setZoneFromSettings(),
+    endpoint, deviceGuid, initialZone: await setZoneFromSettings(), releaseVersion: pluginVersion,
+    onManagerVersion({ host, name, releaseVersion }) {
+      const newerVersion = compareReleaseVersions(releaseVersion, pluginVersion) === 1 ? releaseVersion : undefined;
+      if (managerVersions.get(host)?.releaseVersion === newerVersion) return;
+      if (newerVersion) managerVersions.set(host, { host: name || host, releaseVersion: newerVersion });
+      else managerVersions.delete(host);
+      publishVersions();
+    },
+    onServerVersion: updateServiceVersion,
     onChange(summary) {
       try { orca.panels.post('tps.usage.changed', summary); } catch {}
     }
@@ -60,7 +86,10 @@ export default async function activate(orca) {
   });
   await controller.start({ background: true });
   try {
-    stopLeaderboard = startLeaderboard(orca, { endpoint, localDb: db, manager: client });
+    stopLeaderboard = startLeaderboard(orca, {
+      endpoint, localDb: db, manager: client, releaseVersion: pluginVersion,
+      onServiceVersion: updateServiceVersion
+    });
   } catch { orca.log(language.t('notice.leaderboard-url-invalid')); }
 }
 

@@ -1,13 +1,13 @@
 import path from 'node:path';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { bridgeOrca, createManagerLinks, createOrcaConnection, createSnapshotSender, MANAGER_PROTOCOL_VERSION, MESSAGE,
+import { bridgeOrca, createManagerLinks, createOrcaConnection, createSnapshotSender, MANAGER_PROTOCOL_VERSION, MESSAGE, readManagerRelease,
   TOKENS_LEASE_MS, TOKENS_ROOT } from './orca_connection.mjs';
 import { channelProvider, openRemoteDeviceCache, openTokensManagerDb } from './database.mjs';
 import { enrichChannelRecords, HarnessParser } from './harness_parser.mjs';
 import { normalizeComparePath } from './harnesses.mjs';
 import { calendarFor, makePersonalPacket, mergePersonalPackets, RETENTION_DAYS } from './personal_stats.mjs';
-import { HOUR_MS, leaderboardPacketFromPersonal, makeLeaderboardPacket, SPEED_SAMPLE_WINDOW_MS, SPEED_WINDOW_MS, TOKENS_LEADERBOARD,
+import { compareReleaseVersions, HOUR_MS, leaderboardPacketFromPersonal, makeLeaderboardPacket, RELEASE_VERSION_HEADER, SPEED_SAMPLE_WINDOW_MS, SPEED_WINDOW_MS, TOKENS_LEADERBOARD,
   tokensIntervals, validInstallationId } from './leaderboard_stats.mjs';
 
 const entry = fileURLToPath(import.meta.url);
@@ -22,13 +22,18 @@ function installedBundleVersion(root) {
 
 export async function runTokensManager(root = TOKENS_ROOT, { clock = Date.now, scan = scanTokens, fetcher = fetch, openSyncPeer } = {}) {
   let startupTimer, tickTimer, roundTimer, finished, stopped = false;
-  const bundleVersion = installedBundleVersion(root);
+  const bundle = await readManagerRelease(path.dirname(entry), compareReleaseVersions);
+  const bundleVersion = bundle?.version ?? installedBundleVersion(root);
+  const releaseVersion = bundle?.releaseVersion;
+  const activeRelease = () => readManagerRelease(root, compareReleaseVersions);
+  let acceptsPeers = !bundle;
+  if (bundle && (await activeRelease())?.directory !== bundle.directory) return;
   const remoteDevices = await openRemoteDeviceCache(root);
   const connection = createOrcaConnection(root, { clock, onHello, onSyncHello, onMessage, onUnsubscribe });
   const sendSnapshot = createSnapshotSender(devicePackets);
   const links = createManagerLinks({ clock, onPacket: receiveDevicePacket, sendSnapshot, openPeer: openSyncPeer });
   let personalPacket, personalSummary;
-  const leaderboard = createLeaderboardReporter({ clock, fetcher, connection });
+  const leaderboard = createLeaderboardReporter({ clock, fetcher, connection, releaseVersion });
   const collection = createTokenCollection(root, {
     clock, scan, scanInterval: () => leaderboard.intervals.scanMs,
     onProgress: progress => connection.broadcast({ type: MESSAGE.progress, ...progress }),
@@ -47,19 +52,49 @@ export async function runTokensManager(root = TOKENS_ROOT, { clock = Date.now, s
     }
   });
   if (!await connection.listen()) return;
+  if (bundle) {
+    const active = await activeRelease().catch(() => undefined);
+    if (active?.directory !== bundle.directory) {
+      connection.disconnect();
+      await connection.close();
+      return;
+    }
+    acceptsPeers = true;
+  }
 
   function onHello(peer, message) {
-    if (message.bundleVersion && message.bundleVersion !== bundleVersion) {
-      if (message.bundleVersion === installedBundleVersion(root)) void stop();
+    if (!acceptsPeers) return false;
+    // Older clients expect their own hash back as part of the protocol-1 greeting.
+    const legacyHash = bundle && message.releaseVersion === undefined && message.bundleDirectory === undefined &&
+      /^[a-f0-9]{64}$/.test(message.bundleVersion ?? '') ? message.bundleVersion : undefined;
+    const hashDiffers = message.bundleVersion && message.bundleVersion !== bundleVersion;
+    const directoryDiffers = message.bundleDirectory && message.bundleDirectory !== bundle?.directory;
+    if (!legacyHash && (hashDiffers || directoryDiffers)) {
+      if (bundle) {
+        void activeRelease().then(active => {
+          if (active?.version === message.bundleVersion && active.directory === message.bundleDirectory &&
+              compareReleaseVersions(active.releaseVersion, releaseVersion) >= 0) {
+            return stop();
+          }
+        }).catch(() => {});
+      } else if (message.bundleVersion === installedBundleVersion(root)) void stop();
       return false;
+    }
+    const running = { type: MESSAGE.ready, bundleVersion: legacyHash ?? bundleVersion, bundleDirectory: bundle?.directory,
+      releaseVersion, protocolVersion: MANAGER_PROTOCOL_VERSION };
+    if (message.checkOnly === true) {
+      peer.checkOnly = true;
+      connection.reply(peer, { ...running, checkOnly: true });
+      return;
     }
     peer.localClient = message.local === true;
     peer.syncTargets = [];
     const timeZone = collection.initialize(message);
     const db = collection.db;
     leaderboard.initialize(db, message.endpoint);
-    connection.reply(peer, { type: MESSAGE.ready, deviceGuid: db.deviceGuid, timeZone, bundleVersion,
-      protocolVersion: MANAGER_PROTOCOL_VERSION, intervals: leaderboard.intervals });
+    connection.reply(peer, { ...running, deviceGuid: db.deviceGuid, timeZone,
+      serverReleaseVersion: leaderboard.serverReleaseVersion, serverOrigin: leaderboard.serverOrigin,
+      intervals: leaderboard.intervals });
     if (peer.localClient) {
       if (personalSummary) connection.reply(peer, { type: MESSAGE.summary, summary: personalSummary });
       else connection.reply(peer, { type: MESSAGE.progress, ...collection.progress });
@@ -68,7 +103,7 @@ export async function runTokensManager(root = TOKENS_ROOT, { clock = Date.now, s
   }
 
   function onSyncHello(peer, message) {
-    if (!validInstallationId(message.deviceGuid)) return false;
+    if (!acceptsPeers || !validInstallationId(message.deviceGuid)) return false;
     if (!collection.db) {
       collection.initialize({ timeZone: message.timeZone });
       leaderboard.initialize(collection.db);
@@ -325,10 +360,10 @@ function safeOrigin(value) {
   return null;
 }
 
-function createLeaderboardReporter({ clock, fetcher, connection }) {
+function createLeaderboardReporter({ clock, fetcher, connection, releaseVersion }) {
   const abort = new AbortController();
   let credential, endpoint, uploadState;
-  let extendedSpeedOrigin;
+  let extendedSpeedOrigin, serverReleaseVersion;
   let intervals = tokensIntervals();
   let nextConfig = 0;
   let running;
@@ -336,7 +371,14 @@ function createLeaderboardReporter({ clock, fetcher, connection }) {
 
   function initialize(db, origin) {
     intervals = tokensIntervals(db.setting('intervals'), intervals);
-    endpoint = safeOrigin(origin) ?? endpoint;
+    selectEndpoint(safeOrigin(origin));
+  }
+
+  function selectEndpoint(origin) {
+    if (!origin || origin === endpoint) return;
+    endpoint = origin;
+    serverReleaseVersion = undefined;
+    nextConfig = 0;
   }
 
   function clearCredential() {
@@ -353,8 +395,7 @@ function createLeaderboardReporter({ clock, fetcher, connection }) {
         if (!same) {
           db.saveSetting('githubAccountId', id);
           credential = { accountId: id, token: message.token, origin };
-          if (endpoint !== origin) nextConfig = 0;
-          endpoint = origin;
+          selectEndpoint(origin);
           uploadState = undefined;
         }
       }
@@ -372,15 +413,22 @@ function createLeaderboardReporter({ clock, fetcher, connection }) {
     if (!endpoint || clock() < nextConfig) return;
     const origin = endpoint;
     nextConfig = clock() + CONFIG_REFRESH_MS;
-    void fetcher(origin + TOKENS_LEADERBOARD + '/config', { signal: requestSignal() })
+    const headers = releaseVersion ? { [RELEASE_VERSION_HEADER]: releaseVersion } : undefined;
+    void fetcher(origin + TOKENS_LEADERBOARD + '/config', { headers, redirect: 'error', signal: requestSignal() })
       .then(response => response.ok ? response.json() : null).then(result => {
-        if (origin !== endpoint || !result?.intervals || abort.signal.aborted) return;
+        if (origin !== endpoint || !result || abort.signal.aborted) return;
+        const observed = compareReleaseVersions(result.releaseVersion, releaseVersion) === undefined ? null : result.releaseVersion;
+        const versionChanged = observed !== serverReleaseVersion;
+        serverReleaseVersion = observed;
         extendedSpeedOrigin = result.speedSampleWindowMs === SPEED_SAMPLE_WINDOW_MS ? origin : undefined;
         const updated = tokensIntervals(result.intervals, intervals);
-        if (JSON.stringify(updated) !== JSON.stringify(intervals)) {
+        const intervalsChanged = JSON.stringify(updated) !== JSON.stringify(intervals);
+        if (intervalsChanged) {
           intervals = updated;
           db.saveSetting('intervals', intervals);
-          connection.broadcast({ type: MESSAGE.intervals, intervals });
+        }
+        if (intervalsChanged || versionChanged) {
+          connection.broadcast({ type: MESSAGE.intervals, intervals, serverOrigin: origin, serverReleaseVersion });
         }
       }).catch(() => {});
   }
@@ -426,6 +474,8 @@ function createLeaderboardReporter({ clock, fetcher, connection }) {
   return {
     initialize, setCredential, configure, upload,
     get intervals() { return intervals; },
+    get serverReleaseVersion() { return serverReleaseVersion; },
+    get serverOrigin() { return endpoint; },
     get accountId() { return credential?.accountId; },
     clearUnusedCredential() {
       if (credential && !connection.hasAccount(credential.accountId)) clearCredential();

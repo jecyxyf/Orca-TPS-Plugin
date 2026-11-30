@@ -2,13 +2,14 @@ import { createServer } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
 import { isIP, SocketAddress } from 'node:net';
 import { adminLogin, adminPage, localTimes, pluginLoginResult } from './admin-page.mjs';
-import { SPEED_SAMPLE_WINDOW_MS, TOKENS_LEADERBOARD } from '../src/leaderboard_stats.mjs';
+import { compareReleaseVersions, RELEASE_VERSION_HEADER, SPEED_SAMPLE_WINDOW_MS, TOKENS_LEADERBOARD } from '../src/leaderboard_stats.mjs';
 import { leaderboardSnapshotForMode } from './tokens-manager-rankings.mjs';
 
 const GITHUB = 'https://github.com';
 const GITHUB_API = 'https://api.github.com';
 const HOUR = 3_600_000;
 const BROWSER_LOGIN_MS = 10 * 60 * 1000;
+const releaseVersionHeader = RELEASE_VERSION_HEADER.toLowerCase();
 const newToken = () => randomBytes(32).toString('base64url');
 const digest = value => createHash('sha256').update(value).digest('hex');
 const challengeOf = value => createHash('sha256').update(value).digest('base64url');
@@ -62,7 +63,7 @@ function redirect(res, location) {
 
 export function createLeaderboardServer({
   store, baseUrl, clientId, clientSecret, adminEmail = '', maxTokens = Number.MAX_SAFE_INTEGER,
-  fetcher = fetch, now = Date.now, log = () => {}, tokensJobs, trustedProxyIps = []
+  fetcher = fetch, now = Date.now, log = () => {}, tokensJobs, trustedProxyIps = [], releaseVersion
 }) {
   const base = new URL(baseUrl);
   const secure = base.protocol === 'https:';
@@ -344,6 +345,11 @@ export function createLeaderboardServer({
     return url.searchParams.get('state')?.includes('.') ? pluginCallback(req, res, url, time) : adminCallback(req, res, url, time);
   }
 
+  function releaseMetadata(req) {
+    const comparison = compareReleaseVersions(releaseVersion, req.headers[releaseVersionHeader]);
+    return { releaseVersion, clientUpdateAvailable: Number.isFinite(comparison) ? comparison > 0 : undefined };
+  }
+
   function readSnapshot({ res, url }) {
     const mode = url.searchParams.get('mode') === 'calendar' ? 'calendar' : 'hourly';
     const snapshot = tokensJobs.snapshot(mode);
@@ -383,7 +389,7 @@ export function createLeaderboardServer({
   const otherRate = { bucket: 'other/', limit: 240 };
   const rankingRate = { bucket: 'ranking/', limit: 2400 };
   const routes = new Map([
-    ['GET /healthz', { respond: ({ res }) => send(res, 200, { ok: true, githubConfigured }) }],
+    ['GET /healthz', { respond: ({ req, res }) => send(res, 200, { ok: true, githubConfigured, ...releaseMetadata(req) }) }],
     ['GET /', { respond: ({ res }) => redirect(res, '/admin') }],
     ['GET /auth/github/start', { respond: ({ res }) => githubConfigured ? adminStart(res) : redirect(res, '/admin') }],
     ['GET /auth/plugin/start', { respond: ({ req, res, url, time }) => pluginStart(req, res, url, time) }],
@@ -398,8 +404,8 @@ export function createLeaderboardServer({
     }) }]
   ]);
   if (tokensJobs) {
-    routes.set('GET ' + TOKENS_LEADERBOARD + '/config', { rate: rankingRate, respond: ({ res }) => send(res, 200, {
-      intervals: tokensJobs.intervals, speedSampleWindowMs: SPEED_SAMPLE_WINDOW_MS
+    routes.set('GET ' + TOKENS_LEADERBOARD + '/config', { rate: rankingRate, respond: ({ req, res }) => send(res, 200, {
+      intervals: tokensJobs.intervals, speedSampleWindowMs: SPEED_SAMPLE_WINDOW_MS, ...releaseMetadata(req)
     }) });
     routes.set('GET ' + TOKENS_LEADERBOARD + '/snapshot', { rate: rankingRate, respond: readSnapshot });
     routes.set('GET ' + TOKENS_LEADERBOARD + '/account', { respond: pluginSession(({ res }, account) =>

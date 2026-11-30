@@ -78,6 +78,7 @@ TPS Plugin 在 Orca 右侧栏显示 AI 请求的 Token 用量和生成速度。�
 - **1天**榜根据近 5 分钟上传活跃度计算心跳 BPM，展示坐在火箭上、坐在跑车上、狂奔、喘息、躺平等皇室角色姿态与按段位上色的实时心电图（ECG）动画。
 - **7天**榜展示按段位上色的流光曲线与脉动节点；**30天**榜展示按段位上色的点阵均衡器跳动动画。
 - **速度榜**对比各账号最佳平均生成速度，前三名带 `S` 级标识，并展示模型名称、Harness 图标与对应 Token 数。
+- 从 1.6.8.1 起，如果榜单服务或 Tokens 管家的版本比插件新，侧栏会提示更新插件。
 
 <p align="center">
   <img src="./assets/readme/zh-CN/leaderboard.jpg" width="270" alt="中文天梯榜，展示段位徽章、皇室角色动效和实时心跳心电图">
@@ -128,11 +129,12 @@ TPS Plugin 在 Orca 右侧栏显示 AI 请求的 Token 用量和生成速度。�
 > [!IMPORTANT]
 > **从 1.6.4 升级**
 >
-> 1.6.5 及之后版本大幅调整了插件结构，天梯榜服务器也已迁移。请先在 Orca 中卸载旧版 TPS Plugin，再安装 **1.6.8**。
+> 1.6.5 及之后版本调整了插件结构，天梯榜也已迁移到新服务器。请先在 Orca 中卸载旧版 TPS Plugin，再安装 **1.6.8** 或下方的 **1.6.8.1** 补丁。
 
 - **环境要求**　Windows 或 Linux 上使用 Orca 1.4.251 或更新版本。采集 SSH 工作区用量时，远程主机需安装支持 SQLite 的 Node.js 22.15 或更新版本。
 - **插件目录安装**　在 **Orca → 设置 → 插件** 中搜索 **TPS**，选择 **jecyxyf** 发布的插件，安装并确认权限。[查看插件条目](https://api.onorca.dev/plugins/jecyxyf/orca-tps-plugin)
-- **本地安装**　克隆本仓库，在 **设置 → 插件 → 开发目录** 中添加包含 `orca-plugin.json` 的目录，然后启用插件。
+- **从 GitHub 安装 1.6.8.1 补丁**　下载并解压[源码 ZIP](https://github.com/jecyxyf/Orca-TPS-Plugin/archive/refs/tags/v1.6.8.1.zip)，或在本地切到 `v1.6.8.1` 标签。在 Orca 的 **设置 → 插件 → 开发目录** 中添加包含 `orca-plugin.json` 的目录，然后启用插件。Orca 插件设置显示 `1.6.8+1`，TPS 侧栏显示 `1.6.8.1`。
 - **打开插件**　在 Orca 右侧栏打开 **TPS Plugin**。
+- **Tokens 管家更新**　1.6.8.1 补丁会自动更新本机和 Orca 已连接 SSH 主机上的旧管家，项目未打开时也会检查。已有统计和设备标识会保留。
 
 [MIT 许可](./LICENSE) · [第三方许可声明](./THIRD_PARTY_NOTICES.md)

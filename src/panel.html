@@ -349,6 +349,7 @@
       display: grid; grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr);
       block-size: calc(100dvh - 32px);
     }
+    #panel:has(> #version-notices:not([hidden])) { grid-template-rows: auto auto auto minmax(0, 1fr); }
     #current-data { display: grid; grid-template: auto minmax(96px, 1fr) / minmax(0, 1fr); min-block-size: 0; }
     #usage {
       display: grid;
@@ -709,6 +710,9 @@
     .message { margin-top: 12px; padding: 11px 13px; border-radius: 14px; overflow-wrap: anywhere; font-size: 12px; }
     .message-error { color: var(--error); background: var(--error-bg); }
     .message-warning { color: var(--orange); background: var(--warning-bg); }
+    #version-notices { max-block-size: 25dvh; overflow-y: auto; }
+    #version-notices p { margin: 0; }
+    #version-notices p + p { margin-block-start: 6px; }
     .loading { margin: 12px 2px 0; color: var(--muted); font-size: 12px; }
     .records { display: grid; justify-items: center; gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
     .record-card, .war, .heat, .ladder-card, .empty {
@@ -1255,6 +1259,7 @@
       <button class="panel-tab" id="tab-usage" type="button" role="tab" aria-controls="usage" aria-selected="false" tabindex="-1"><span data-i18n="personal-stats"></span></button>
       <button class="panel-tab" id="tab-leaderboard" type="button" role="tab" aria-controls="leaderboard" aria-selected="false" tabindex="-1"><span data-i18n="leaderboard"></span></button>
     </div>
+    <div id="version-notices" class="message message-warning" role="status" hidden></div>
     <section class="panel-view" id="leaderboard" role="tabpanel" aria-labelledby="tab-leaderboard" tabindex="0" hidden>
       <div class="ladder-card" id="ladder-controls" hidden>
         <div class="ladder-controls-head">
@@ -1988,6 +1993,7 @@
       const retiredInstances = new Set();
       const subscriptions = [];
       let current = null, busy = false, problem = null, revision = 0, disposed = false;
+      let versionStatus, versionRevision = 0;
       let drawnRecords = '', recordNodes = new Map(), currentFrame, drawnWarnings, resetScroll = false, lastUpdatedAt;
       let animateChannelKey = null, seenRecordKeys = new Set(), suppressInsertAnimation = false;
       const CARD_STARS = [
@@ -2727,7 +2733,20 @@
         cancelAnimationFrame(currentFrame);
         cancelAnimationFrame(usageFrame);
       }
+      function renderVersionNotices() {
+        const { pluginVersion, managerVersions = [], serviceVersion } = versionStatus ?? {};
+        const notices = managerVersions.map(({ host, releaseVersion }) => host
+          ? t('notice.remote-manager-version-newer', host, releaseVersion, pluginVersion)
+          : t('notice.local-manager-version-newer', releaseVersion, pluginVersion));
+        if (serviceVersion) notices.push(t('notice.service-version-newer', serviceVersion, pluginVersion));
+        const messages = notices.filter(Boolean).map(text => el('p', { text }));
+        const container = byId('version-notices');
+        container.replaceChildren(...messages);
+        container.hidden = messages.length === 0;
+      }
+
       document.addEventListener('tps-language-changed', () => {
+        renderVersionNotices();
         suppressInsertAnimation = suppressUsageDelta = true;
         stopUsageAnimations(false);
         drawnRecords = '';
@@ -2739,6 +2758,18 @@
       }, listen);
       window.addEventListener('pagehide', cleanup, { once: true });
       if (bridge && typeof bridge.request === 'function' && typeof bridge.on === 'function') {
+        subscriptions.push(bridge.on('tps.versions.changed', next => {
+          if (disposed) return;
+          versionRevision += 1;
+          versionStatus = next;
+          renderVersionNotices();
+        }));
+        const requestedVersionRevision = versionRevision;
+        void bridge.request('tps.versions', undefined, { signal: lifetime.signal, timeoutMs: 5000 }).then(next => {
+          if (disposed || versionRevision !== requestedVersionRevision) return;
+          versionStatus = next;
+          renderVersionNotices();
+        }).catch(() => {});
         subscriptions.push(bridge.on('tps.changed', next => {
           if (!disposed && accept(next, 'push')) { revision += 1; scheduleCurrent(); }
         }));

@@ -37,11 +37,14 @@
 
 | 管家接口 | 用途 |
 | --- | --- |
-| `GET /api/tokens-manager/config` | 公开读取扫描、个人统计、上传、榜单发布和读取间隔 |
+| `GET /healthz` | 公开读取服务状态和发布版本 |
+| `GET /api/tokens-manager/config` | 公开读取服务发布版本和扫描、个人统计、上传、榜单发布及读取间隔 |
 | `GET /api/tokens-manager/account` | 用 GitHub 登录凭证获取绑定的账号 ID |
 | `POST /api/tokens-manager/packets` | 上传一台来源设备的小时、每日用量和速度样本 |
 | `GET /api/tokens-manager/snapshot` | 公开读取近 24、168、720 个完整小时的用量榜和近 24 个完整小时的速度榜 |
 | `GET /api/tokens-manager/snapshot?mode=calendar` | 公开读取北京时间今日、近 7 天、近 30 天用量榜和当日速度榜 |
+
+服务启动时从仓库根目录的 `orca-plugin.json` 读取发布号，并在接口中返回 `releaseVersion`。状态和配置请求可通过 `X-TPS-Release-Version` 请求头传入客户端版本。两端版本有效时，响应包含比较结果 `clientUpdateAvailable`。
 
 默认 8 个接收线程并行校验上报。每个线程等到 100 毫秒或攒到 32 个包就批量写入共享内存，写入后回执。一个算榜线程每 3 秒切换缓冲区，只更新收到有效上报的账号。上一轮还在算时，最多保留一个待算任务。
 

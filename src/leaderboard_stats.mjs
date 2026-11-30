@@ -37,6 +37,23 @@ export const TOKENS_DEFAULT_INTERVALS = Object.freeze({
   scanMs: 2000, personalMs: 3000, uploadMs: 3000, publishMs: 3000, readMs: 3000
 });
 export const TOKENS_LEADERBOARD = '/api/tokens-manager';
+export const RELEASE_VERSION_HEADER = 'X-TPS-Release-Version';
+
+export function releaseVersionFromManifest(version) {
+  // Orca requires SemVer. A numeric build suffix represents TPS's fourth release segment.
+  return version.replace(/^(\d+\.\d+\.\d+)\+([1-9]\d{0,8})$/, '$1.$2');
+}
+
+export function compareReleaseVersions(left, right) {
+  const release = /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2,3}$/;
+  if (typeof left !== 'string' || typeof right !== 'string' || !release.test(left) || !release.test(right)) return;
+  const a = left.split('.').map(Number), b = right.split('.').map(Number);
+  for (let index = 0; index < 4; index++) {
+    const difference = (a[index] ?? 0) - (b[index] ?? 0);
+    if (difference !== 0) return Math.sign(difference);
+  }
+  return 0;
+}
 
 export function tokensIntervals(input, previous = TOKENS_DEFAULT_INTERVALS) {
   return Object.fromEntries(Object.entries(TOKENS_DEFAULT_INTERVALS).map(([key, fallback]) => {

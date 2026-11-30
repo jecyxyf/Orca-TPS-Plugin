@@ -6,6 +6,38 @@ import { fileURLToPath } from 'node:url';
 
 const panelPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'panel.html');
 
+test('version notices identify newer managers and the leaderboard server above every tab', async () => {
+  const [html, dictionary] = await Promise.all([
+    readFile(panelPath, 'utf8'),
+    readFile(new URL('../src/locales/en.json', import.meta.url), 'utf8').then(JSON.parse)
+  ]);
+  assert.match(html, /id="panel-tabs"[\s\S]*?<\/div>\s*<div id="version-notices"[^>]+role="status"[^>]+hidden/);
+  const source = /function renderVersionNotices\(\) \{[\s\S]*?\n      \}/.exec(html)?.[0];
+  assert.ok(source);
+  const container = { hidden: true, replaceChildren(...messages) { this.messages = messages; } };
+  const render = new Function('byId', 'el', 't', `
+    let versionStatus;
+    ${source}
+    return status => { versionStatus = status; renderVersionNotices(); };
+  `)(() => container, (_tag, { text }) => text, (key, ...values) =>
+    dictionary[key].replace(/\{(\d+)\}/g, (_, index) => values[index]));
+
+  render({
+    pluginVersion: '1.6.8',
+    managerVersions: [{ host: '', releaseVersion: '1.6.9' }, { host: 'dev', releaseVersion: '1.6.10' }],
+    serviceVersion: '1.7.0'
+  });
+  assert.equal(container.hidden, false);
+  assert.deepEqual(container.messages, [
+    'This computer’s Tokens Manager is version 1.6.9 and the plugin is 1.6.8. Update the plugin.',
+    'The Tokens Manager on dev is version 1.6.10 and the plugin is 1.6.8. Update the plugin.',
+    'The leaderboard server is version 1.7.0 and the plugin is 1.6.8. Update the plugin.'
+  ]);
+  render({ pluginVersion: '1.6.8', managerVersions: [] });
+  assert.equal(container.hidden, true);
+  assert.deepEqual(container.messages, []);
+});
+
 test('upload failures keep an accessible reason without a visible notice', async () => {
   const html = await readFile(panelPath, 'utf8');
   const source = /const successfulUploadCodes[^\n]*\n[\s\S]*?(?=\n      function renderTransferStatus)/.exec(html)?.[0];

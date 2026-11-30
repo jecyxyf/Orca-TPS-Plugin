@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -14,7 +15,7 @@ import { calendarFor } from '../src/personal_stats.mjs';
 import { openTokensManagerDb, readRemoteDeviceCache } from '../src/database.mjs';
 import { normalizeComparePath } from '../src/harnesses.mjs';
 import { makePersonalPacket, mergePersonalPackets } from '../src/personal_stats.mjs';
-import { makeLeaderboardPacket, TOKENS_DEFAULT_INTERVALS } from '../src/leaderboard_stats.mjs';
+import { compareReleaseVersions, makeLeaderboardPacket, releaseVersionFromManifest, TOKENS_DEFAULT_INTERVALS } from '../src/leaderboard_stats.mjs';
 import { createPacketReceiver, createTokensRankings, validatePacket } from '../server/tokens-manager-rankings.mjs';
 import { createTokensManagerJobs } from '../server/tokens-manager-jobs.mjs';
 import { createPacketBuffer, openPacketBuffer } from '../server/tokens-manager-buffer.mjs';
@@ -22,13 +23,23 @@ import { createLeaderboardServer } from '../server/app.mjs';
 import { openLeaderboardStore } from '../server/store.mjs';
 import { runTokensManager } from '../src/token_manager.mjs';
 import { MANAGER_PROTOCOL_VERSION } from '../src/orca_connection.mjs';
-import { installTokensManagerBundle, readTokensManagerBundle } from '../src/tokens-manager-client.mjs';
+import { createTokensManagerClient, installTokensManagerBundle, readTokensManagerBundle } from '../src/tokens-manager-client.mjs';
 
 const at = Date.parse('2026-06-15T12:03:00Z');
 const day = 86_400_000, hour = day / 24;
 const entry = (id, daysAgo, tokens = 100) => ({
   id, completedAt: at - daysAgo * day, provider: 'codex', model: 'fixture', cwd: '/project',
   freshInputTokens: tokens, outputTokens: 200, tokensPerSecond: 30, isEstimatedSpeed: true
+});
+
+test('release versions compare the numeric patch segment without changing normal release order', () => {
+  assert.equal(compareReleaseVersions('1.6.8', '1.6.8.1'), -1);
+  assert.equal(compareReleaseVersions('1.6.8.1', '1.6.9'), -1);
+  assert.equal(compareReleaseVersions('1.6.8.10', '1.6.8.2'), 1);
+  assert.equal(compareReleaseVersions('1.6.8.1', '1.6.8.1'), 0);
+  assert.equal(releaseVersionFromManifest('1.6.8+1'), '1.6.8.1');
+  assert.equal(releaseVersionFromManifest('1.6.8+10'), '1.6.8.10');
+  assert.equal(releaseVersionFromManifest('1.6.9'), '1.6.9');
 });
 
 test('the manager installation keeps only the required modules and preserves data in the parent directory', async t => {
@@ -58,6 +69,186 @@ test('the manager installation keeps only the required modules and preserves dat
   await writeFile(path.join(bin, 'old-copy.mjs'), 'stale');
   await installTokensManagerBundle(root, bundle);
   assert.deepEqual((await readdir(bin)).sort(), expected);
+});
+
+test('the installer migrates a hash-only bundle and preserves a higher release', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'tps-manager-release-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const stamp = path.join(root, 'bundle-version');
+  const legacy = await readTokensManagerBundle();
+  const older = await readTokensManagerBundle('1.6.8');
+  const newer = await readTokensManagerBundle('1.6.9');
+  await installTokensManagerBundle(root, legacy);
+  assert.equal(await readFile(stamp, 'utf8'), legacy.version);
+
+  const migrated = await installTokensManagerBundle(root, older);
+  assert.equal(migrated.version, older.version);
+  assert.equal(migrated.releaseVersion, '1.6.8');
+  assert.equal(await readFile(stamp, 'utf8'), older.version);
+  await writeFile(path.join(root, 'bundles', migrated.directory, 'token_manager.mjs'), 'corrupt bundle');
+  const repaired = await installTokensManagerBundle(root, older);
+  assert.deepEqual(await readFile(path.join(root, 'bundles', repaired.directory, 'token_manager.mjs')),
+    Buffer.from(older.files['token_manager.mjs'], 'base64'));
+
+  const installed = await installTokensManagerBundle(root, newer);
+  const futureModule = path.join(root, 'bundles', installed.directory, 'added-in-new-release.mjs');
+  await writeFile(futureModule, 'newer module');
+  const kept = await installTokensManagerBundle(root, older);
+  assert.equal(kept.version, newer.version);
+  assert.equal(kept.releaseVersion, '1.6.9');
+  assert.equal(kept.directory, installed.directory);
+  assert.equal(kept.intact, false);
+  assert.equal(await readFile(stamp, 'utf8'), newer.version);
+  assert.equal(await readFile(futureModule, 'utf8'), 'newer module');
+});
+
+test('a live three-segment manager hands off to a four-segment patch and an older plugin can reconnect', { timeout: 32_000 }, async t => {
+  const home = await mkdtemp(path.join(tmpdir(), 'tps-manager-live-version-'));
+  const root = path.join(home, 'tpsplugin');
+  const previousRelease = '1.6.8', patchRelease = '1.6.8.1';
+  const fixtureEnv = ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'CODEX_HOME', 'HERMES_HOME'];
+  const originals = new Map(fixtureEnv.map(key => [key, process.env[key]]));
+  for (const key of fixtureEnv) process.env[key] = home;
+  const configurationVersions = new Set();
+  const service = createServer((req, res) => {
+    if (req.url === '/api/tokens-manager/config') configurationVersions.add(req.headers['x-tps-release-version']);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ intervals: TOKENS_DEFAULT_INTERVALS, releaseVersion: '1.6.10' }));
+  });
+  const clients = [];
+  let oldBridge, oldExit, oldHeartbeat;
+  t.after(async () => {
+    try {
+      clearInterval(oldHeartbeat);
+      if (oldBridge?.stdin.writable) oldBridge.stdin.end('{"type":"unsubscribe"}\n');
+      await Promise.all(clients.map(client => client.close()));
+      await oldExit;
+      await new Promise(resolve => service.close(resolve));
+      await rm(home, { force: true, recursive: true, maxRetries: 20, retryDelay: 25 });
+    } finally {
+      for (const [key, value] of originals) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+  await new Promise(resolve => service.listen(0, '127.0.0.1', resolve));
+  const endpoint = `http://127.0.0.1:${service.address().port}`;
+
+  const olderBundle = await readTokensManagerBundle(previousRelease);
+  const stats = 'leaderboard_stats.mjs';
+  const currentStats = Buffer.from(olderBundle.files[stats], 'base64').toString('utf8');
+  // Released 1.6.8 rejected four-part active metadata before it could release its database lock.
+  const threeSegmentParser = String.raw`
+export function compareReleaseVersions(left, right) {
+  const release = /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/;
+  if (typeof left !== 'string' || typeof right !== 'string' || !release.test(left) || !release.test(right)) return;
+  return compareBundledVersions(left, right);
+}
+`;
+  olderBundle.files[stats] = Buffer.from(currentStats.replaceAll('compareReleaseVersions', 'compareBundledVersions') +
+    threeSegmentParser).toString('base64');
+  const connection = 'orca_connection.mjs';
+  const currentConnection = Buffer.from(olderBundle.files[connection], 'base64').toString('utf8');
+  const previousConnection = currentConnection.replace(/^export async function readManagerRelease[\s\S]*?^}/m, String.raw`
+export async function readManagerRelease(directory, compareVersions) {
+  const { readFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  let metadata;
+  try { metadata = JSON.parse(await readFile(join(directory, 'release-bundle.json'), 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  const { version, releaseVersion, directory: bundle } = metadata ?? {};
+  if (compareVersions(releaseVersion, releaseVersion) !== 0 || !/^[a-f0-9]{64}$/.test(version) ||
+      !/^[a-f0-9]{64}-[a-f0-9]{32}$/.test(bundle) || !bundle.startsWith(version + '-')) {
+    throw new Error('Invalid installed manager release');
+  }
+  return { version, releaseVersion, directory: bundle };
+}
+`);
+  assert.notEqual(previousConnection, currentConnection);
+  olderBundle.files[connection] = Buffer.from(previousConnection).toString('base64');
+  olderBundle.version = createHash('sha256').update(JSON.stringify([previousRelease, olderBundle.files])).digest('hex');
+  const installed = await installTokensManagerBundle(root, olderBundle);
+  const oldEntry = path.join(root, 'bundles', installed.directory, 'token_manager.mjs');
+  oldBridge = spawn(process.execPath, [oldEntry, '--connect'], {
+    stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, ORCA_TPS_TOKENS_ROOT: root }
+  });
+  oldBridge.stdin.on('error', () => {});
+  oldExit = new Promise(resolve => oldBridge.once('exit', resolve));
+  const previousLines = createInterface({ input: oldBridge.stdout, signal: AbortSignal.timeout(5000) });
+  oldBridge.stdin.write(JSON.stringify({
+    type: 'hello', endpoint, timeZone: 'UTC', local: true, bundleVersion: installed.version,
+    bundleDirectory: installed.directory, releaseVersion: previousRelease, protocolVersion: MANAGER_PROTOCOL_VERSION
+  }) + '\n');
+  const { value: previousGreeting } = await previousLines[Symbol.asyncIterator]().next();
+  previousLines.close();
+  assert.ok(previousGreeting, 'the old manager did not become ready');
+  const previousReady = JSON.parse(previousGreeting);
+  assert.equal(previousReady.type, 'ready');
+  assert.equal(previousReady.releaseVersion, previousRelease);
+  assert.equal(previousReady.bundleVersion, olderBundle.version);
+  oldHeartbeat = setInterval(() => oldBridge.stdin.write('{"type":"heartbeat"}\n'), 1000);
+
+  const orca = { storage: { async get() {} } };
+  async function clientFor(releaseVersion) {
+    const seen = [];
+    let serverVersion;
+    const client = await createTokensManagerClient(orca, {
+      root, endpoint, releaseVersion, initialZone: 'UTC', onManagerVersion: version => seen.push(version.releaseVersion),
+      onServerVersion: version => { serverVersion = version; }
+    });
+    clients.push(client);
+    return async (expected, expectedNotice) => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        if (configurationVersions.has(expected) && seen.at(-1) === expectedNotice && serverVersion === '1.6.10' &&
+            client.summary()?.updatedAt && client.upload()) return;
+        await setTimeout(25);
+      }
+      assert.fail('manager did not become ready with release ' + expected +
+        '; observed config versions ' + JSON.stringify([...configurationVersions]) + ' and notices ' + JSON.stringify(seen));
+    };
+  }
+
+  const deviceFile = path.join(root, 'device-guid');
+  const deviceGuid = await readFile(deviceFile, 'utf8');
+  assert.equal(previousReady.deviceGuid, deviceGuid);
+  const waitNewer = await clientFor(patchRelease);
+  await waitNewer(patchRelease);
+  assert.equal(await oldExit, 0);
+  clearInterval(oldHeartbeat);
+  const waitOlder = await clientFor(previousRelease);
+  await waitOlder(patchRelease, patchRelease);
+  const newer = await readTokensManagerBundle(patchRelease);
+  assert.equal(await readFile(path.join(root, 'bundle-version'), 'utf8'), newer.version);
+  assert.equal(await readFile(deviceFile, 'utf8'), deviceGuid);
+
+  const { version: legacyHash } = await readTokensManagerBundle();
+  const legacy = spawn(process.execPath, ['src/token_manager.mjs', '--connect'], {
+    stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, ORCA_TPS_TOKENS_ROOT: root }
+  });
+  const exited = new Promise(resolve => legacy.once('exit', resolve));
+  const lines = createInterface({ input: legacy.stdout, signal: AbortSignal.timeout(5000) });
+  try {
+    legacy.stdin.write(JSON.stringify({
+      type: 'hello', timeZone: 'UTC', local: true, bundleVersion: legacyHash, protocolVersion: MANAGER_PROTOCOL_VERSION
+    }) + '\n');
+    const { value } = await lines[Symbol.asyncIterator]().next();
+    assert.ok(value, 'legacy bridge did not receive a greeting');
+    const ready = JSON.parse(value);
+    assert.equal(ready.type, 'ready');
+    assert.equal(ready.bundleVersion, legacyHash);
+    assert.equal(ready.releaseVersion, patchRelease);
+    assert.equal(ready.deviceGuid, deviceGuid);
+    legacy.stdin.end('{"type":"unsubscribe"}\n');
+    assert.equal(await exited, 0);
+  } finally {
+    lines.close();
+    if (legacy.exitCode === null) legacy.kill();
+  }
 });
 
 test('moves remote statistics into a device directory and restores the latest packet for each account', async t => {

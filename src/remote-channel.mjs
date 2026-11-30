@@ -13,6 +13,7 @@ class RemoteReadError extends Error {
 }
 
 const samePath = (a, b) => normalizeComparePath(a, 'linux') === normalizeComparePath(b, 'linux');
+const validHostId = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(value);
 
 export async function readSshTargets(targetIds) {
   const profile = await readOrcaProfile();
@@ -20,10 +21,10 @@ export async function readSshTargets(targetIds) {
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(profile.stateFile, { readOnly: true, enableExtensionLoading: false });
   try {
-    db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=100;');
+    db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=100; BEGIN;');
     // Read only the saved destination. Authentication is handled by OpenSSH.
     const query = db.prepare(
-      "SELECT json_extract(value, '$.configHost') AS alias, json_extract(value, '$.host') AS host, " +
+      "SELECT json_extract(value, '$.id') AS id, json_extract(value, '$.configHost') AS alias, json_extract(value, '$.host') AS host, " +
       "json_extract(value, '$.username') AS username, json_extract(value, '$.port') AS port, " +
       "json_extract(value, '$.generation') AS generation " +
       "FROM profile_state_documents, json_each(payload) WHERE domain = 'sshTargets' AND json_extract(value, '$.id') = ?"
@@ -102,6 +103,51 @@ function createOrcaRpc() {
   return rpc;
 }
 
+export function createConnectedSshLookup(orca, lookupSsh = readSshTargets, rpc = createOrcaRpc()) {
+  let environments = [];
+  return async signal => {
+    if (!orca.grantedCapabilities?.includes('workspace:read')) return [];
+    const result = await rpc(['host', 'list'], null, signal);
+    if (!Array.isArray(result?.hosts)) throw new RemoteReadError('api');
+    const online = result.hosts.filter(row => row?.kind === 'ssh' && row.connected === true && validHostId(row.id));
+    if (!online.length) return [];
+
+    const targetIds = [...new Set(online.map(row => row.id))];
+    const listing = Promise.resolve().then(() => rpc(['environment', 'list'], null, signal)).catch(() => null);
+    const [configured, paired] = await Promise.all([lookupSsh(targetIds), listing]);
+    signal?.throwIfAborted();
+    if (!Array.isArray(configured)) throw new RemoteReadError('ssh');
+    if (Array.isArray(paired?.environments)) environments = paired.environments;
+    const byId = new Map(configured.filter(row => validHostId(row?.id)).map(row => [row.id, row]));
+    const connected = new Map();
+    for (const row of online) {
+      const config = byId.get(row.id);
+      if (!config || connected.has(row.id) || (row.generation != null && row.generation !== config.generation)) continue;
+      const { host, port, username, alias, generation } = config;
+      if (typeof host !== 'string' || !/^[a-z\d:][a-z\d.:-]*$/i.test(host) ||
+          typeof username !== 'string' || !/^[a-z\d_][a-z\d_.-]*$/i.test(username) ||
+          !Number.isInteger(port) || port < 1 || port > 65535) continue;
+      const id = 'ssh:' + row.id;
+      const label = typeof row.name === 'string' ? row.name.trim() : '';
+      const name = label && !/[\u0000-\u001f\u007f]/.test(label) ? label.slice(0, 200) : id;
+      connected.set(row.id, { id, name, aliases: [], destination: { host, port, username, alias }, generation });
+    }
+
+    const routes = new Map();
+    for (const environment of environments) {
+      const deployment = environment?.orcadDeployment;
+      const target = connected.get(deployment?.sshTargetId);
+      if (!target || !validHostId(environment.id) ||
+          (deployment.sshTargetGeneration != null && deployment.sshTargetGeneration !== target.generation)) continue;
+      const alias = 'runtime:' + environment.id;
+      if (!routes.has(alias)) routes.set(alias, target);
+      else if (routes.get(alias) !== target) routes.set(alias, null);
+    }
+    for (const [alias, target] of routes) target?.aliases.push(alias);
+    return [...connected.values()];
+  };
+}
+
 export function createRuntimeLookup(orca, lookupSsh = readSshTargets) {
   const rpc = createOrcaRpc();
   return async (target, signal) => {
@@ -146,7 +192,8 @@ export function createRuntimeLookup(orca, lookupSsh = readSshTargets) {
     const [ssh] = await lookupSsh([targetId]);
     const generation = environment?.orcadDeployment?.sshTargetGeneration;
     if (!ssh || (generation != null && ssh.generation !== generation)) throw new RemoteReadError('ssh');
-    return { ...ssh, directory: workspace.path };
+    const { id, ...destination } = ssh;
+    return { ...destination, directory: workspace.path };
   };
 }
 

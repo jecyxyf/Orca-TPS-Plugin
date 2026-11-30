@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.6.8.1] - 2026-11-30
+
+### Fixed
+
+- Automatically replaces outdated Tokens Managers on this machine and connected SSH hosts while preserving usage history and device IDs.
+- Checks connected SSH hosts for manager updates even when no project is open. These checks do not start collecting statistics.
+
+### Added
+
+- Shows a sidebar notice when the leaderboard service or a Tokens Manager is newer than the plugin.
+
 ## [1.6.8] - 2026-11-28
 
 ### Changed
