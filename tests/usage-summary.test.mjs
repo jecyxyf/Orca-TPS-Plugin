@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, writeFile, mkdir, rm, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { openTokensManagerDb } from '../src/database.mjs';
+import { openPluginDatabase } from '../src/database.mjs';
 import { calendarFor, makePersonalPacket, mergePersonalPackets } from '../src/personal_stats.mjs';
 import { requestTokens } from '../src/leaderboard_stats.mjs';
 import { discoverUsageUnits, parseJsonl } from '../src/harness_parser.mjs';
@@ -30,12 +31,14 @@ async function fixture(t) {
   return root;
 }
 
-// Requests reach the personal summary the way the manager counts them: stored per day and hour, then merged.
+// Requests reach the personal summary the way the plugin counts them: stored per day and hour, then merged.
 async function summarize(t, records, now) {
-  const db = openTokensManagerDb(await fixture(t), { timeZone: 'UTC', now: () => now });
+  const db = openPluginDatabase(await fixture(t), { owner: randomUUID(), timeZone: 'UTC', now: () => now });
   try {
-    db.commitSource('test', 'stamp', records, now);
-    return mergePersonalPackets([makePersonalPacket(db, now)], 'UTC', now);
+    db.register(db.deviceGuid, process.platform);
+    const view = db.view(db.deviceGuid);
+    view.commitSource('test', 'stamp', records, now);
+    return mergePersonalPackets([makePersonalPacket(view, now)], 'UTC', now);
   } finally { db.close(); }
 }
 

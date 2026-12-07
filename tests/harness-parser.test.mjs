@@ -208,15 +208,27 @@ test('the manager reads all 16 harnesses and keeps native request IDs on upgrade
   ]);
 
   const script = `
+    import { randomUUID } from 'node:crypto';
     import { appendFile, mkdir, unlink, writeFile } from 'node:fs/promises';
     import path from 'node:path';
     import { DatabaseSync } from 'node:sqlite';
-    import { openTokensManagerDb } from './src/database.mjs';
-    import { scanTokens } from './src/token_manager.mjs';
+    import { openPluginDatabase } from './src/database.mjs';
+    import { HarnessParser } from './src/harness_parser.mjs';
+    import { RETENTION_DAYS } from './src/personal_stats.mjs';
     const home = process.env.TEST_HARNESS_HOME, now = Number(process.env.TEST_HARNESS_NOW);
-    const root = path.join(home, 'manager');
-    let db = openTokensManagerDb(root, { timeZone: 'UTC' });
-    db.commitSource('cc-switch', db.setting('generation'), [
+    const root = path.join(home, 'manager'), owner = randomUUID(), parser = new HarnessParser();
+    const scanInto = async db => {
+      const view = db.view(db.deviceGuid);
+      const cutoff = Date.parse(view.calendar.dayAgo(now, RETENTION_DAYS - 1)) - 86_400_000;
+      for await (const { key, stamp, records } of parser.readSince(cutoff, {
+        needsRead: source => view.sourceStamp(source.key) !== source.stamp
+      })) view.commitSource(key, stamp, records, now);
+      db.finishScan(now);
+      return view.details();
+    };
+    let db = openPluginDatabase(root, { owner, timeZone: 'UTC' });
+    db.register(db.deviceGuid, process.platform);
+    db.view(db.deviceGuid).commitSource('cc-switch', db.setting('generation'), [
       { id: 'gemini_session:gemini-old:old', provider: 'gemini', model: 'gemini-fixture', completedAt: now - 6000,
         freshInputTokens: 30, outputTokens: 220, cacheReadTokens: 12 },
       { id: 'mcode:mcode:1', provider: 'mcode', model: 'mcode-fixture', completedAt: now - 6000,
@@ -232,18 +244,15 @@ test('the manager reads all 16 harnesses and keeps native request IDs on upgrade
     ], now);
     db.finishScan(now);
     db.close();
-    db = openTokensManagerDb(root, { timeZone: 'UTC' });
-    const scan = async () => {
-      await scanTokens(root, db, { at: now });
-      return db.details();
-    };
+    db = openPluginDatabase(root, { owner, timeZone: 'UTC' });
+    const scan = () => scanInto(db);
     const first = await scan();
     const repeat = await scan();
     await appendFile(process.env.TEST_HARNESS_GEMINI, process.env.TEST_HARNESS_LINE_TAIL);
     await appendFile(process.env.TEST_HARNESS_DSH, Buffer.from(process.env.TEST_HARNESS_DSH_TAIL, 'base64'));
     const appended = await scan();
     db.close();
-    db = openTokensManagerDb(root, { timeZone: 'UTC' });
+    db = openPluginDatabase(root, { owner, timeZone: 'UTC' });
     const proxy = new DatabaseSync(process.env.CC_SWITCH_DB_PATH);
     proxy.exec('CREATE TABLE proxy_request_logs (request_id TEXT, app_type TEXT, created_at INT, status_code INT, ' +
       'data_source TEXT, input_tokens INT, output_tokens INT, model TEXT)');
@@ -390,29 +399,35 @@ test('createJsonlCursor extracts sessionId and cwd across fed chunks and scanTok
   ].map(line).join(''));
 
   const childScript = `
+    import { randomUUID } from 'node:crypto';
     import path from 'node:path';
-    import { openTokensManagerDb } from './src/database.mjs';
-    import { normalizeComparePath } from './src/harnesses.mjs';
-    import { readManagerChannel, scanTokens } from './src/token_manager.mjs';
+    import { openPluginDatabase } from './src/database.mjs';
+    import { HarnessParser, enrichChannelRecords } from './src/harness_parser.mjs';
+    import { RETENTION_DAYS } from './src/personal_stats.mjs';
     const home = process.env.TEST_CHANNEL_HOME, now = Number(process.env.TEST_CHANNEL_NOW);
     const project = process.env.TEST_CHANNEL_PROJECT;
-    const db = openTokensManagerDb(path.join(home, 'manager'), { timeZone: 'UTC' });
+    const db = openPluginDatabase(path.join(home, 'manager'), { owner: randomUUID(), timeZone: 'UTC' });
+    db.register(db.deviceGuid, process.platform);
+    const view = db.view(db.deviceGuid);
     const codexSeed = Array.from({ length: 100 }, (_, index) => ({
       id: 'codex-seed-' + index, provider: 'codex', sessionId: 'codex-old', cwd: project,
       model: 'gpt-6', completedAt: now - 60_000 - index * 1000,
       freshInputTokens: 10, outputTokens: 20, cacheReadTokens: 0, cacheCreationTokens: 0
     }));
-    db.commitSource('codex-seed', 'seed-1', codexSeed, now);
-    await scanTokens(path.join(home, 'manager'), db, { at: now });
-    const indexed = db.channelDetails(normalizeComparePath(project), [
+    view.commitSource('codex-seed', 'seed-1', codexSeed, now);
+    const parser = new HarnessParser();
+    const cutoff = Date.parse(view.calendar.dayAgo(now, RETENTION_DAYS - 1)) - 86_400_000;
+    for await (const { key, stamp, records } of parser.readSince(cutoff, {
+      needsRead: source => view.sourceStamp(source.key) !== source.stamp
+    })) view.commitSource(key, stamp, records, now);
+    db.finishScan(now);
+    const sessions = [
       { provider: 'claude', sessionId: 'claude-live' },
       { provider: 'pi', sessionId: 'pi-live' }
-    ]);
-    const channel = await readManagerChannel(db, {
-      worktreePath: project, title: 'repo',
-      sessions: [{ provider: 'claude', sessionId: 'claude-live' }, { provider: 'pi', sessionId: 'pi-live' }]
-    });
-    console.log(JSON.stringify({ indexed, channel: channel.session.records }));
+    ];
+    const indexed = view.channelDetails(project, sessions);
+    const enriched = (await enrichChannelRecords(indexed, sessions)).map(({ cwd, project, sessionId, ...record }) => record);
+    console.log(JSON.stringify({ indexed, channel: enriched }));
     db.close();
   `;
   const { stdout } = await run(process.execPath, ['--input-type=module', '-e', childScript], {

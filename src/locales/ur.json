@@ -215,8 +215,6 @@
   "notice.remote-usage-list-failed": "دور دراز استعمال کے ذرائع کی فہرست نہیں ملی۔ آخری اعداد و شمار دکھائے جا رہے ہیں۔",
   "notice.remote-usage-partial": "دور دراز استعمال کا کچھ ڈیٹا دستیاب نہیں۔ آخری اعداد و شمار دکھائے جا رہے ہیں۔",
   "notice.leaderboard-url-invalid": "درجہ بندی کا URL درست نہیں۔ ترتیبات دیکھیں۔",
-  "notice.local-manager-version-newer": "اس آلے پر Tokens Manager کا ورژن {0} ہے اور پلگ اِن کا ورژن {1}۔ پلگ اِن اپ ڈیٹ کریں۔",
-  "notice.remote-manager-version-newer": "میزبان {0} پر Tokens Manager کا ورژن {1} ہے اور پلگ اِن کا ورژن {2}۔ پلگ اِن اپ ڈیٹ کریں۔",
   "notice.service-version-newer": "لیڈر بورڈ سرور کا ورژن {0} ہے اور پلگ اِن کا ورژن {1}۔ پلگ اِن اپ ڈیٹ کریں۔",
   "notice.panel-view-save-failed": "منتخب ٹیب محفوظ نہیں ہو سکا۔",
   "notice.usage-refresh-failed": "اعداد و شمار تازہ نہیں ہو سکے: {0}",
@@ -306,5 +304,7 @@
   "pose-run": "اسپورٹس کار",
   "pose-walk": "تیز دوڑ",
   "pose-idle": "ہانپتا ہوا",
-  "pose-flat": "ساکت"
+  "pose-flat": "ساکت",
+  "remote-sync-label": "ریموٹ DB ہم آہنگی",
+  "remote-sync-tip": "آن ہونے پر مقامی ڈیٹابیس کو جڑے SSH میزبانوں سے ہم آہنگ کرتا ہے۔ بند ہونے سے مقامی ڈیٹا جمع کرنے پر اثر نہیں پڑتا۔"
 }

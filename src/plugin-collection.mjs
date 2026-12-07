@@ -3,18 +3,18 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { openRemoteCollector, transferFile, transferId } from './collection-transport.mjs';
-import { legacyDatabasePath, openPluginDatabase, pluginDatabasePath, readRemoteDeviceCache } from './database.mjs';
+import { adoptLocalPrimaryId, legacyDatabasePath, openPluginDatabase, readRemoteDeviceCache, TOKENS_ROOT } from './database.mjs';
 import { HarnessParser, enrichChannelRecords } from './harness_parser.mjs';
 import { harnessFamily } from './harnesses.mjs';
 import { createLeaderboardReporter } from './leaderboard-reporter.mjs';
 import { HOUR_MS, leaderboardPacketFromPersonal, makeLeaderboardPacket, validInstallationId } from './leaderboard_stats.mjs';
 import { sourceMessage } from './locales.mjs';
-import { MESSAGE, TOKENS_ROOT } from './orca_connection.mjs';
 import { calendarFor, inStatisticsTimeZone, makePersonalPacket, mergePersonalPackets, RETENTION_DAYS } from './personal_stats.mjs';
 import { createConnectedSshLookup } from './remote-channel.mjs';
 import { createReplicaSync } from './sqlite-replica.mjs';
 
 const PRIMARY_KEY = 'tps:database-primary';
+const REPLICA_SYNC_KEY = 'tps:replica-sync-enabled';
 const REMOTE_DISCOVERY_MS = 15_000;
 const DAY_MS = 24 * HOUR_MS;
 const cutoffFor = (view, at) => Date.parse(view.calendar.dayAgo(at, RETENTION_DAYS - 1)) - DAY_MS;
@@ -38,13 +38,15 @@ export async function createPluginCollection(orca, {
   endpoint, root = TOKENS_ROOT, deviceGuid, initialZone, releaseVersion, clock = Date.now,
   fetcher = fetch, lookup = createConnectedSshLookup(orca), openRemote = openRemoteCollector,
   copy = transferFile, parser = new HarnessParser(), scanEvery = 1000, replicaEvery = 3000,
-  onChange = () => {}, onServerVersion = () => {}
+  replicaBatchSize, replicaSend, onChange = () => {}, onServerVersion = () => {}
 }) {
   let owner = await orca.storage.get(PRIMARY_KEY);
   if (!validInstallationId(owner)) {
-    owner = randomUUID();
+    owner = adoptLocalPrimaryId(root, deviceGuid) ?? randomUUID();
     await orca.storage.set(PRIMARY_KEY, owner);
   }
+  let replicaSyncEnabled = (await orca.storage.get(REPLICA_SYNC_KEY).catch(() => undefined)) === true;
+  let replicaSyncWrite = Promise.resolve();
   let timeZone;
   try { timeZone = calendarFor(initialZone || undefined).timeZone; }
   catch { timeZone = calendarFor().timeZone; }
@@ -60,24 +62,15 @@ export async function createPluginCollection(orca, {
   let selected = [], replicaNames = new Set(), nextDiscovery = 0, discovery, roundTimer, running = false;
   let summary, status, uploaded;
   let localProgress = { done: 0, total: 0 };
-  const user = { localClient: true };
   const labels = new Map();
   const channelCache = new Map();
 
-  const reporter = createLeaderboardReporter({ clock, fetcher, releaseVersion, connection: {
-    localClients: () => [user],
-    hasAccount: accountId => user.accountId === accountId,
-    reply: (_peer, message) => reportEvent(message),
-    broadcast: reportEvent
-  } });
-
-  function reportEvent(message) {
-    switch (message.type) {
-      case MESSAGE.intervals: onServerVersion(message.serverReleaseVersion); break;
-      case MESSAGE.uploaded: uploaded = message.at; notify(); break;
-      case MESSAGE.uploadState: status = message; notify(); break;
-    }
-  }
+  const reporter = createLeaderboardReporter({
+    clock, fetcher, releaseVersion,
+    onIntervals: ({ serverReleaseVersion }) => onServerVersion(serverReleaseVersion),
+    onUploadState: next => { status = next; notify(); },
+    onUploaded: ({ at }) => { uploaded = at; notify(); }
+  });
 
   const notify = () => { for (const listener of listeners) listener(); };
 
@@ -278,15 +271,21 @@ export async function createPluginCollection(orca, {
   }
 
   const replicas = createReplicaSync({
-    filename: pluginDatabasePath(root), every: replicaEvery, copy,
-    getRevision: () => db.setting('revision', 0),
+    db, every: replicaEvery,
+    ...(replicaBatchSize ? { batchSize: replicaBatchSize } : {}),
+    ...(replicaSend ? { send: replicaSend } : {}),
     targets() {
+      if (!replicaSyncEnabled) return [];
       const matched = new Map();
-      for (const name of replicaNames) {
-        const present = [...peers.values()].filter(peer => peer.routes.some(route => name === route.id || name === route.name));
-        if (present.length !== 1) continue;
-        const peer = byDevice.get(present[0].guid);
-        if (peer?.collector && !peer.collector.closed) matched.set(peer.guid, { id: peer.guid, route: peer.destination, collector: peer.collector });
+      const candidates = replicaNames.size
+        ? [...replicaNames].flatMap(name => {
+            const present = [...peers.values()].filter(peer => peer.routes.some(route => name === route.id || name === route.name));
+            return present.length === 1 ? present : [];
+          })
+        : [...peers.values()];
+      for (const candidate of candidates) {
+        const peer = byDevice.get(candidate.guid);
+        if (peer?.collector && !peer.collector.closed) matched.set(peer.guid, { id: peer.guid, collector: peer.collector });
       }
       return [...matched.values()];
     },
@@ -317,11 +316,10 @@ export async function createPluginCollection(orca, {
   }
 
   try {
-    const cached = await readRemoteDeviceCache(root, { migrate: false });
+    const cached = await readRemoteDeviceCache(root);
     for (const packet of cached.personal.values()) db.retainArchive(packet, cached.relays.get(packet.deviceGuid));
     await setReplicaHosts();
     reporter.initialize(db, endpoint);
-    reporter.configure(db);
   } catch (error) {
     await replicas.close();
     db.close();
@@ -333,7 +331,18 @@ export async function createPluginCollection(orca, {
     replicaNames = new Set(typeof value === 'string' ? value.split(',').map(name => name.trim()).filter(Boolean) : []);
   }
 
-  const configuration = setInterval(() => reporter.configure(db), 1000);
+  async function setReplicaSyncEnabled(enabled) {
+    if (typeof enabled !== 'boolean' || signal.aborted) return { enabled: replicaSyncEnabled };
+    replicaSyncEnabled = enabled;
+    const writing = replicaSyncWrite.then(() => orca.storage.set(REPLICA_SYNC_KEY, enabled));
+    replicaSyncWrite = writing.catch(() => {});
+    const saved = await writing.then(() => true, () => false);
+    if (replicaSyncEnabled && running) replicas.tick();
+    return { enabled: replicaSyncEnabled, saved };
+  }
+
+  const configuration = setInterval(() => { if (reporter.accountId) reporter.configure(db); }, 1000);
+  configuration.unref?.();
   let scanning;
   return {
     start() {
@@ -345,6 +354,8 @@ export async function createPluginCollection(orca, {
       publishRound();
     },
     read, tick, setReplicaHosts,
+    replicaSyncEnabled: () => replicaSyncEnabled,
+    setReplicaSyncEnabled,
     setTargets(value) { selected = value ?? []; },
     summary: () => summary ?? { updatedAt: null, timeZone: db.calendar.timeZone, progress: localProgress },
     setTimeZone(value) {
@@ -359,8 +370,9 @@ export async function createPluginCollection(orca, {
       } catch { return { ok: false, timeZone: db.calendar.timeZone }; }
     },
     setCredential(value) {
-      reporter.setCredential(user, { endpoint, ...value }, db);
-      if (!reporter.accountId) { uploaded = status = undefined; notify(); }
+      reporter.setCredential({ endpoint, ...value }, db);
+      if (reporter.accountId) reporter.configure(db);
+      else { uploaded = status = undefined; notify(); }
       publishRound();
     },
     upload() {
@@ -379,7 +391,7 @@ export async function createPluginCollection(orca, {
       reporter.close();
       try {
         const closing = [...peers.values()].map(peer => peer.collector?.close());
-        await Promise.allSettled([...closing, replicas.close(), ...tasks]);
+        await Promise.allSettled([...closing, replicas.close(), replicaSyncWrite, ...tasks]);
       } finally { db.close(); }
     }
   };

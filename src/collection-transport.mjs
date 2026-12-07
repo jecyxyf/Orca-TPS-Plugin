@@ -2,8 +2,55 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import path from 'node:path';
 import { createInterface } from 'node:readline';
-import { launchSsh, launchSshCommand, openSshProgram, shellQuote, sshConnectionArgs } from './orca_connection.mjs';
+
+export const shellQuote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+
+export function sshConnectionArgs(destination) {
+  const { host, port, username, alias } = destination;
+  if (typeof host !== 'string' || !/^[a-z\d:][a-z\d.:-]*$/i.test(host) ||
+    typeof username !== 'string' || !/^[a-z\d_][a-z\d_.-]*$/i.test(username) ||
+    !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('ssh');
+  const configHost = typeof alias === 'string' && /^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u.test(alias) ? alias : host;
+  const options = ['BatchMode=yes', 'StrictHostKeyChecking=yes', 'UpdateHostKeys=no',
+    'ClearAllForwardings=yes', 'ForwardAgent=no', 'ForwardX11=no', 'PermitLocalCommand=no',
+    'ControlMaster=no', 'ControlPath=none', 'RemoteCommand=none', 'ConnectTimeout=5', 'ServerAliveInterval=15'];
+  return [...options.flatMap(option => ['-o', option]), '-o', 'HostName=' + host,
+    '-o', 'Port=' + port, '-o', 'User=' + username, configHost];
+}
+
+export function openSshProgram(name) {
+  if (process.platform !== 'win32') return { binary: name };
+  const SystemRoot = process.env.SystemRoot || 'C:\\Windows';
+  return { binary: path.join(SystemRoot, 'System32', 'OpenSSH', name + '.exe'),
+    env: { ...process.env, SystemRoot, USERPROFILE: homedir(),
+      ProgramData: process.env.ProgramData || path.join(path.parse(SystemRoot).root, 'ProgramData') } };
+}
+
+export function launchSsh(destination, token, bootstrap) {
+  const { directory } = destination;
+  const prefix = '@TPS:' + token + ':';
+  const checkNode = "require('node:sqlite');if(!require('node:zlib').zstdDecompressSync)process.exit(1)";
+  // Non-interactive SSH may skip the shell profile that normally adds Node to PATH.
+  const script = [
+    'cd ' + (directory ? shellQuote(directory) : '"$HOME"') + ' || { echo ' + prefix + 'workspace; exit 1; }',
+    'for node in node "$HOME"/.orca-remote/runtimes/node-*/bin/node "$HOME"/.local/share/nodejs/node-*/bin/node "$HOME"/.nvm/versions/node/*/bin/node; do',
+    '  if "$node" --input-type=commonjs -e ' + shellQuote(checkNode) + ' >/dev/null 2>&1; then',
+    '    exec "$node" ' + '--input-type=module -e ' + shellQuote(bootstrap),
+    '  fi',
+    'done',
+    'echo ' + prefix + 'node'
+  ].join('\n');
+  return launchSshCommand(destination, script);
+}
+
+export function launchSshCommand(destination, script, { signal, stderr = 'ignore' } = {}) {
+  const { binary, env } = openSshProgram('ssh');
+  return spawn(binary, ['-T', ...sshConnectionArgs(destination), 'sh -c ' + shellQuote(script)],
+    { env, signal, windowsHide: true, stdio: ['pipe', 'pipe', stderr] });
+}
 
 const bundleNames = ['remote-collector.mjs', 'database.mjs', 'harness_parser.mjs', 'harnesses.mjs',
   'leaderboard_stats.mjs', 'personal_stats.mjs', 'sqlite.mjs'];
@@ -151,26 +198,4 @@ export async function transferFile(destination, direction, local, remote, signal
   child.stdin.end(direction + ' ' + paths.map(sftpPath).join(' ') + '\n');
   const [status] = await result;
   if (status !== 0) throw new Error('SFTP transfer failed');
-}
-
-export async function transferChangedPages(destination, local, remote, signal, { program = 'sqlite3_rsync', launch = launchSshCommand } = {}) {
-  const command = 'PATH="$HOME/bin:/usr/local/bin:/opt/homebrew/bin:$PATH" exec sqlite3_rsync --replica tpslugin.db ' + shellQuote(remote);
-  const replica = launch(destination, command, { signal, stderr: 'pipe' });
-  const origin = spawn(program, ['--origin', local, 'tpslugin.db'], {
-    windowsHide: true, signal, stdio: ['pipe', 'pipe', 'pipe']
-  });
-  let reportedError = false;
-  for (const process of [origin, replica]) {
-    process.stderr.on('data', () => { reportedError = true; });
-    process.stdin.on('error', () => {});
-  }
-  origin.stdout.pipe(replica.stdin);
-  replica.stdout.pipe(origin.stdin);
-  try {
-    const results = await Promise.all([once(origin, 'close'), once(replica, 'close')]);
-    if (reportedError || results.some(([code]) => code !== 0)) throw new Error('SQLite page transfer failed');
-  } finally {
-    if (origin.exitCode === null) origin.kill();
-    if (replica.exitCode === null) replica.kill();
-  }
 }

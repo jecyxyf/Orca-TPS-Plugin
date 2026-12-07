@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
-  "id": "tps-plugin",
+  "id": "tps-stats",
   "name": "TPS Plugin",
   "version": "1.6.9",
   "description": "Track request speed in Orca, collect local and SSH usage into SQLite, and join a live cross-device leaderboard with GitHub.",
@@ -72,7 +72,7 @@
       {
         "key": "replicaHosts",
         "title": "Token database replica hosts",
-        "description": "Comma-separated names or SSH IDs of already connected Orca hosts. Each selected host receives a full read-only copy of your usage database.",
+        "description": "Comma-separated names or SSH IDs of connected Orca hosts to limit replica sync when Remote DB sync is turned on in Personal Stats. Leave blank to sync to all connected SSH hosts.",
         "type": "string",
         "default": "",
         "maxLength": 1024

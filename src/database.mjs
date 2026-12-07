@@ -1,22 +1,31 @@
-import { randomBytes, randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readFile, readdir } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { HOUR_MS, USAGE_COUNTER, countUsageRecord, emptyUsageCounters, validInstallationId } from './leaderboard_stats.mjs';
 import { calendarFor, RETENTION_DAYS } from './personal_stats.mjs';
 import { harnessFamily as channelProvider, normalizeComparePath } from './harnesses.mjs';
 import { openReadonlyDatabase, withTransaction } from './sqlite.mjs';
-export { channelProvider };
 
 export const DETAIL_DAYS = 32;
+export const TOKENS_ROOT = process.env.ORCA_TPS_TOKENS_ROOT || path.join(homedir(), '.orca', 'tpsplugin');
+export const SYNC_TABLES = Object.freeze(['settings', 'scan_progress', 'buckets', 'seen', 'details', 'detail_channels']);
 const DATABASE_VERSION = 5;
 const CHANNEL_DETAILS = 100;
 const LEGACY_DATABASE_VERSION = 3;
-const MERGED_DAILY_GENERATION = 'mergedDailyGeneration';
 const MAIN_DATABASE = 'tpslugin.db';
 const DAILY_DATABASE = 'daily.db';
 const DAY_MS = 24 * HOUR_MS;
+const MAX_CHANGE_LOG = 256;
+const MAX_CHANGE_ROWS = 2000;
+const MAX_SYNC_BATCH_BYTES = 512 * 1024;
+export const PRUNE_DETAILS_SQL = `DELETE FROM details WHERE id>=? AND id<? AND day < ? AND (day < ? OR id NOT IN (
+    SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY cwd ORDER BY at DESC, id) AS n FROM detail_channels WHERE cwd IS NOT NULL)
+    WHERE n <= ${CHANNEL_DETAILS}
+    UNION ALL SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY session ORDER BY at DESC, id) AS n FROM detail_channels
+    WHERE session IS NOT NULL) WHERE n <= ${CHANNEL_DETAILS}))`;
 const validTime = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
 const sessionKey = ({ provider, sessionId }) => provider && sessionId ? JSON.stringify([channelProvider(provider), sessionId]) : null;
 const keyPrefix = guid => guid + '\x1f';
@@ -26,38 +35,6 @@ function openDatabase(filename) {
   const db = new DatabaseSync(filename, { enableExtensionLoading: false });
   db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;');
   return db;
-}
-
-function checkpointDatabase(db, name) {
-  db.exec('PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;');
-  const { busy } = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
-  if (busy || db.prepare('PRAGMA journal_mode=DELETE').get().journal_mode !== 'delete') {
-    throw new Error(`Database is busy: ${name}`);
-  }
-}
-
-function migrateDatabases(root, directory) {
-  const moves = [];
-  for (const name of [MAIN_DATABASE, DAILY_DATABASE]) {
-    const source = path.join(root, name);
-    const original = lstatSync(source, { throwIfNoEntry: false });
-    if (!original) continue;
-    const target = path.join(directory, name);
-    if (!original.isFile() || lstatSync(target, { throwIfNoEntry: false })) {
-      throw new Error(`Cannot migrate ${name}: invalid source or target already exists`);
-    }
-    moves.push({ source, target, name });
-  }
-
-  // Close the WAL and put committed changes in the main file before it moves.
-  for (const { source, name } of moves) {
-    const db = new DatabaseSync(source, { enableExtensionLoading: false });
-    try { checkpointDatabase(db, name); }
-    finally { db.close(); }
-  }
-
-  // Each rename is atomic. A restart can continue if one file already moved.
-  for (const { source, target } of moves) renameSync(source, target);
 }
 
 export function readDeviceGuid(root, fallback) {
@@ -91,25 +68,17 @@ function addBucket(buckets, calendar, record, direction, prefix = '') {
   }
 }
 
-function writeBucket(queries, dimensions, delta) {
+function writeBucket(queries, dimensions, delta, record) {
   const row = queries.bucket.get(...dimensions);
   const before = row ? JSON.parse(row.counters) : emptyUsageCounters();
   const counters = before.map((value, index) => value + delta[index]);
-  if (counters[USAGE_COUNTER.requests] > 0) queries.saveBucket.run(...dimensions, JSON.stringify(counters));
-  else queries.deleteBucket.run(...dimensions);
-}
-
-export function openTokensManagerDb(root, { deviceGuid, timeZone, now = Date.now } = {}) {
-  const directory = path.join(root, 'database');
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  migrateDatabases(root, directory);
-  const guid = readDeviceGuid(root, deviceGuid);
-  const main = openDatabase(path.join(directory, MAIN_DATABASE));
-  try {
-    return initializeDatabase(main, path.join(directory, DAILY_DATABASE), guid, timeZone, now);
-  } catch (error) {
-    main.close();
-    throw error;
+  if (counters[USAGE_COUNTER.requests] > 0) {
+    const encoded = JSON.stringify(counters);
+    queries.saveBucket.run(...dimensions, encoded);
+    record?.buckets.push([...dimensions, encoded]);
+  } else {
+    queries.deleteBucket.run(...dimensions);
+    record?.deleteBuckets.push(dimensions);
   }
 }
 
@@ -120,6 +89,25 @@ export function pluginDatabasePath(root) {
 export function legacyDatabasePath(root, name = MAIN_DATABASE) {
   const modern = path.join(root, 'database', name);
   return lstatSync(modern, { throwIfNoEntry: false }) ? modern : path.join(root, name);
+}
+
+export function adoptLocalPrimaryId(root, fallbackDeviceGuid) {
+  const filename = pluginDatabasePath(root);
+  if (!lstatSync(filename, { throwIfNoEntry: false })?.isFile()) return null;
+  let localGuid = validInstallationId(fallbackDeviceGuid) ? fallbackDeviceGuid : null;
+  try {
+    const saved = readFileSync(path.join(root, 'device-guid'), 'utf8').trim();
+    if (validInstallationId(saved)) localGuid = saved;
+  } catch {}
+  if (!localGuid) return null;
+  const db = openReadonlyDatabase(filename, 5000);
+  try {
+    const get = db.prepare('SELECT value FROM settings WHERE key = ?');
+    const owner = JSON.parse(get.get('primaryId')?.value ?? 'null');
+    const guid = JSON.parse(get.get('deviceGuid')?.value ?? 'null');
+    return guid === localGuid && validInstallationId(owner) ? owner : null;
+  } catch { return null; }
+  finally { db.close(); }
 }
 
 export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Date.now } = {}) {
@@ -137,14 +125,14 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
   const main = openDatabase(filename);
   try {
     const guid = readDeviceGuid(root, deviceGuid);
-    return initializeDatabase(main, null, guid, timeZone, now, owner);
+    return initializeDatabase(main, guid, timeZone, now, owner);
   } catch (error) {
     main.close();
     throw error;
   }
 }
 
-function createSchema(main) {
+export function createSchema(main) {
   main.exec(`
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS scan_progress (source TEXT PRIMARY KEY, stamp TEXT NOT NULL, scanned_at INTEGER NOT NULL);
@@ -173,7 +161,6 @@ function createSchema(main) {
 const usageQueries = {
   setting: 'SELECT value FROM settings WHERE key = ?',
   save: 'INSERT OR REPLACE INTO settings VALUES (?, ?)',
-  deleteSetting: 'DELETE FROM settings WHERE key = ?',
   source: 'SELECT stamp FROM scan_progress WHERE source = ?',
   cursor: 'INSERT OR REPLACE INTO scan_progress VALUES (?, ?, ?)',
   seen: 'SELECT day FROM seen WHERE id = ?',
@@ -181,158 +168,123 @@ const usageQueries = {
   detail: 'SELECT record FROM details WHERE id = ?',
   addDetail: 'INSERT OR REPLACE INTO details VALUES (?, ?, ?, ?)',
   channelDetail: 'INSERT INTO detail_channels VALUES (?, ?, ?, ?)',
-  channelBackfill: `SELECT d.id, d.at, d.record FROM details AS d
-    WHERE NOT EXISTS (SELECT 1 FROM detail_channels AS c WHERE c.id = d.id)`,
   channelByCwd: `SELECT c.id, c.at, d.record FROM detail_channels AS c JOIN details AS d USING (id)
     WHERE c.cwd = ? ORDER BY c.at DESC, c.id LIMIT 100`,
   channelBySession: `SELECT c.id, c.at, d.record FROM detail_channels AS c JOIN details AS d USING (id)
     WHERE c.session = ? ORDER BY c.at DESC, c.id LIMIT 100`,
-  details: 'SELECT record FROM details WHERE at >= ? ORDER BY at DESC, id',
-  // Older details stay only while they are among the newest requests of a folder or session.
-  pruneDetails: `DELETE FROM details WHERE day < ? AND (day < ? OR id NOT IN (
-    SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY cwd ORDER BY at DESC, id) AS n FROM detail_channels WHERE cwd IS NOT NULL)
-    WHERE n <= ${CHANNEL_DETAILS}
-    UNION ALL SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY session ORDER BY at DESC, id) AS n FROM detail_channels
-    WHERE session IS NOT NULL) WHERE n <= ${CHANNEL_DETAILS}))`,
-  pruneSeen: 'DELETE FROM seen WHERE day < ?',
-  pruneProgress: 'DELETE FROM scan_progress WHERE scanned_at < ?',
   bucket: 'SELECT counters FROM buckets WHERE kind=? AND day=? AND at=? AND project=? AND provider=? AND model=?',
   saveBucket: 'INSERT OR REPLACE INTO buckets VALUES (?, ?, ?, ?, ?, ?, ?)',
-  deleteBucket: 'DELETE FROM buckets WHERE kind=? AND day=? AND at=? AND project=? AND provider=? AND model=?',
-  buckets: 'SELECT * FROM buckets WHERE kind=? AND day>=? ORDER BY day, at, project, provider, model',
-  pruneBuckets: 'DELETE FROM buckets WHERE day < ?'
+  deleteBucket: 'DELETE FROM buckets WHERE kind=? AND day=? AND at=? AND project=? AND provider=? AND model=?'
 };
 
-function mergeDaily(main, legacyDaily, m, saveSetting, generation) {
-  if (!lstatSync(legacyDaily, { throwIfNoEntry: false })?.isFile()) {
-    throw new Error('Missing legacy daily database');
-  }
-  const daily = openReadonlyDatabase(legacyDaily, 0);
-  try {
-    daily.exec('BEGIN');
-    const readSetting = daily.prepare('SELECT value FROM settings WHERE key = ?');
-    const applied = Number(readSetting.get('applied')?.value);
-    if (readSetting.get('generation')?.value !== generation || !Number.isSafeInteger(applied) || applied < 0) {
-      throw new Error('Invalid legacy daily database state');
-    }
-    const rows = daily.prepare('SELECT kind, day, at, project, provider, model, counters FROM buckets');
-    const pending = main.prepare('SELECT buckets FROM pending WHERE id > ? ORDER BY id');
-    withTransaction(main, () => {
-      for (const { kind, day, at, project, provider, model, counters } of rows.iterate()) {
-        m.saveBucket.run(kind, day, at, project, provider, model, counters);
-      }
-      // A batch can already be in the daily database even if the main database still lists it.
-      for (const row of pending.iterate(applied)) {
-        for (const [key, delta] of JSON.parse(row.buckets)) writeBucket(m, JSON.parse(key), delta);
-      }
-      main.exec('DROP TABLE pending');
-      saveSetting(MERGED_DAILY_GENERATION, generation);
-      saveSetting('version', DATABASE_VERSION);
-    });
-  } finally { daily.close(); }
-}
-
-function removeMergedDaily(legacyDaily, m, setting) {
-  const generation = setting(MERGED_DAILY_GENERATION);
-  if (!generation) return;
-  const file = lstatSync(legacyDaily, { throwIfNoEntry: false });
-  if (file) {
-    if (!file.isFile()) throw new Error('Invalid legacy daily database path');
-    const daily = new DatabaseSync(legacyDaily, { enableExtensionLoading: false });
-    try {
-      const previous = daily.prepare("SELECT value FROM settings WHERE key = 'generation'").get()?.value;
-      if (previous !== generation) throw new Error('Legacy daily database was replaced after merging');
-      checkpointDatabase(daily, DAILY_DATABASE);
-    } finally { daily.close(); }
-    unlinkSync(legacyDaily);
-  }
-  m.deleteSetting.run(MERGED_DAILY_GENERATION);
-}
-
-function initializeDatabase(main, legacyDaily, guid, timeZone, now, owner) {
+function initializeDatabase(main, guid, timeZone, now, owner) {
   createSchema(main);
   const m = prepare(main, usageQueries);
   const setting = (key, fallback) => {
     const row = m.setting.get(key);
     return row ? JSON.parse(row.value) : fallback;
   };
-  const saveSetting = (key, value) => m.save.run(key, JSON.stringify(value));
+  let activeSettings = null;
+  const pendingSettings = new Map();
+  const saveSetting = (key, value) => {
+    const encoded = JSON.stringify(value);
+    m.save.run(key, encoded);
+    if (key !== 'revision') (activeSettings ?? pendingSettings).set(key, encoded);
+  };
   let calendar = calendarFor(setting('timeZone', timeZone));
 
-  function indexDetail(id, at, record, prefix = '', platform) {
-    m.channelDetail.run(id, scoped(prefix, normalizeComparePath(record.cwd, platform)), scoped(prefix, sessionKey(record)), at);
-  }
-
-  function reset(next) {
-    withTransaction(main, () => {
-      main.exec('DELETE FROM scan_progress; DELETE FROM seen; DELETE FROM details; DELETE FROM buckets;');
-      saveSetting('timeZone', next.timeZone);
-      saveSetting('generation', randomUUID());
-      saveSetting('version', DATABASE_VERSION);
-      saveSetting('lastScanAt', 0);
-    });
-    calendar = next;
+  function indexDetail(id, at, record, prefix = '', platform, change) {
+    const cwd = scoped(prefix, normalizeComparePath(record.cwd, platform));
+    const session = scoped(prefix, sessionKey(record));
+    m.channelDetail.run(id, cwd, session, at);
+    change?.detail_channels.push([id, cwd, session, at]);
   }
 
   const generation = setting('generation');
   const version = setting('version');
-  if (owner) {
-    withTransaction(main, () => {
-      if (version === undefined && !generation && setting('primaryId') === undefined) {
-        saveSetting('timeZone', calendar.timeZone);
-        saveSetting('generation', randomUUID());
-        saveSetting('version', DATABASE_VERSION);
-        saveSetting('primaryId', owner);
-        saveSetting('revision', 0);
-      } else if (setting('primaryId') !== owner || version !== DATABASE_VERSION) {
-        throw new Error('This database belongs to another plugin instance');
-      }
-    });
-  } else if (version === LEGACY_DATABASE_VERSION && generation) mergeDaily(main, legacyDaily, m, saveSetting, generation);
-  else if (version === undefined && !generation && !lstatSync(legacyDaily, { throwIfNoEntry: false })) {
-    reset(calendar);
-  } else if (version === 4 && generation) {
-    // Version 5 keeps older request details per channel. One rescan restores them; the seen table prevents recounting.
-    withTransaction(main, () => {
-      main.exec('DELETE FROM scan_progress');
-      saveSetting('version', DATABASE_VERSION);
-    });
-  } else if (version !== DATABASE_VERSION || !generation) throw new Error('Invalid Tokens manager database version');
-
-  // The merged database is ready even if a reader is still holding the old file open.
-  // Keep the marker to retry cleanup on the next startup.
-  if (!owner) try { removeMergedDaily(legacyDaily, m, setting); } catch {}
-  saveSetting('deviceGuid', guid);
   withTransaction(main, () => {
-    if (!owner) for (const { id, at, record } of m.channelBackfill.iterate()) indexDetail(id, at, JSON.parse(record));
+    if (version === undefined && !generation && setting('primaryId') === undefined) {
+      saveSetting('timeZone', calendar.timeZone);
+      saveSetting('generation', randomUUID());
+      saveSetting('version', DATABASE_VERSION);
+      saveSetting('primaryId', owner);
+      saveSetting('revision', 0);
+    } else if (setting('primaryId') !== owner || version !== DATABASE_VERSION) {
+      throw new Error('This database belongs to another plugin instance');
+    }
   });
+  saveSetting('deviceGuid', guid);
+
+  let deltaBase = setting('revision', 0);
+  const changeLog = [];
+
+  function runChangeTransaction(body, { fullSync = false } = {}) {
+    const change = {
+      settings: [], scan_progress: [], seen: [], details: [], detail_channels: [],
+      buckets: [], deleteBuckets: [], prunes: []
+    };
+    const txSettings = new Map();
+    let nextRevision = null;
+    activeSettings = txSettings;
+    try {
+      withTransaction(main, () => {
+        const bumped = body(change);
+        if (bumped) {
+          nextRevision = setting('revision', 0) + 1;
+          m.save.run('revision', JSON.stringify(nextRevision));
+        }
+      });
+    } finally {
+      activeSettings = null;
+    }
+    if (nextRevision === null) {
+      for (const [key, value] of txSettings) pendingSettings.set(key, value);
+      return;
+    }
+    const mergedSettings = new Map(pendingSettings);
+    for (const [key, value] of txSettings) mergedSettings.set(key, value);
+    pendingSettings.clear();
+    if (fullSync) {
+      changeLog.length = 0;
+      deltaBase = nextRevision;
+      return;
+    }
+    change.settings = [...mergedSettings.entries()];
+    const rowCount = change.settings.length + change.scan_progress.length + change.seen.length +
+      change.details.length + change.detail_channels.length + change.buckets.length + change.deleteBuckets.length;
+    if (rowCount > MAX_CHANGE_ROWS) {
+      changeLog.length = 0;
+      deltaBase = nextRevision;
+      return;
+    }
+    changeLog.push({ revision: nextRevision, ...change });
+    while (changeLog.length > MAX_CHANGE_LOG) {
+      changeLog.shift();
+      deltaBase = changeLog[0].revision - 1;
+    }
+  }
 
   function setTimeZone(timeZone) {
     const next = calendarFor(timeZone);
     if (next.timeZone === calendar.timeZone) return false;
-    if (owner) {
-      withTransaction(main, () => {
-        saveSetting('timeZone', next.timeZone);
-        bumpRevision();
-      });
-      calendar = next;
-    } else reset(next);
+    runChangeTransaction(() => {
+      saveSetting('timeZone', next.timeZone);
+      return true;
+    });
+    calendar = next;
     return true;
   }
 
-  function saveDetail(id, day, record, body, prefix, platform) {
+  function saveDetail(id, day, record, body, prefix, platform, change) {
     m.addDetail.run(id, day, record.completedAt, body);
-    indexDetail(id, record.completedAt, record, prefix, platform);
-  }
-
-  function bumpRevision() {
-    if (owner) saveSetting('revision', setting('revision', 0) + 1);
+    change?.details.push([id, day, record.completedAt, body]);
+    indexDetail(id, record.completedAt, record, prefix, platform, change);
   }
 
   function commitSource(source, stamp, records, at = now(), prefix = '', sourceCalendar = calendar, platform) {
     const firstDay = sourceCalendar.dayAgo(at, RETENTION_DAYS - 1);
     const today = sourceCalendar.day(at);
-    withTransaction(main, () => {
+    runChangeTransaction(change => {
       const buckets = new Map();
       let changed = false;
       for (const sourceRecord of records) {
@@ -358,6 +310,7 @@ function initializeDatabase(main, legacyDaily, guid, timeZone, now, owner) {
           }
           if (!m.seen.get(other)) {
             m.remember.run(other, day + '~');
+            change.seen.push([other, day + '~']);
             changed = true;
           }
         }
@@ -369,42 +322,26 @@ function initializeDatabase(main, legacyDaily, guid, timeZone, now, owner) {
         const seen = previous ? null : m.seen.get(id);
         if (seen) {
           if (!seen.day.endsWith('~')) {
-            saveDetail(id, day, record, body, prefix, platform);
+            saveDetail(id, day, record, body, prefix, platform, change);
             changed = true;
           }
           continue;
         }
         if (priorRecord) addBucket(buckets, sourceCalendar, priorRecord, -1, prefix);
         m.remember.run(id, day);
-        saveDetail(id, day, record, body, prefix, platform);
+        change.seen.push([id, day]);
+        saveDetail(id, day, record, body, prefix, platform, change);
         addBucket(buckets, sourceCalendar, record, 1, prefix);
         changed = true;
       }
-      for (const { dimensions, counters } of buckets.values()) writeBucket(m, dimensions, counters);
+      for (const { dimensions, counters } of buckets.values()) writeBucket(m, dimensions, counters, change);
       const sourceKey = prefix + source;
-      if (stamp !== null && (!owner || m.source.get(sourceKey)?.stamp !== stamp)) {
+      if (stamp !== null && m.source.get(sourceKey)?.stamp !== stamp) {
         m.cursor.run(sourceKey, stamp, at);
+        change.scan_progress.push([sourceKey, stamp, at]);
         changed = true;
       }
-      if (changed) bumpRevision();
-    });
-  }
-
-  function finishScan(at = now()) {
-    if (owner) return db.pruneDevices(at);
-    const firstDay = calendar.dayAgo(at, RETENTION_DAYS - 1);
-    withTransaction(main, () => {
-      const removedBuckets = m.pruneBuckets.run(firstDay).changes;
-      const removedSeen = m.pruneSeen.run(firstDay).changes;
-      let removedDetails = 0;
-      if (setting('detailsPrunedDay') !== calendar.day(at)) {
-        removedDetails = m.pruneDetails.run(calendar.dayAgo(at, DETAIL_DAYS - 1), firstDay).changes;
-        saveSetting('detailsPrunedDay', calendar.day(at));
-      }
-      const removedProgress = m.pruneProgress.run(Date.parse(firstDay + 'T00:00:00Z') - DAY_MS).changes;
-      if (removedBuckets || removedSeen || removedDetails || removedProgress) bumpRevision();
-      saveSetting('lastScanAt', at);
-      saveSetting('lastScanError', null);
+      return changed;
     });
   }
 
@@ -417,18 +354,76 @@ function initializeDatabase(main, legacyDaily, guid, timeZone, now, owner) {
       .map(row => JSON.parse(row.record));
   }
 
+  const syncQueries = {
+    settings: {
+      first: main.prepare("SELECT key, value FROM settings WHERE key <> 'revision' ORDER BY key LIMIT ?"),
+      next: main.prepare("SELECT key, value FROM settings WHERE key <> 'revision' AND key > ? ORDER BY key LIMIT ?"),
+      row: r => [r.key, r.value], cursor: r => r.key
+    },
+    scan_progress: {
+      first: main.prepare('SELECT source, stamp, scanned_at FROM scan_progress ORDER BY source LIMIT ?'),
+      next: main.prepare('SELECT source, stamp, scanned_at FROM scan_progress WHERE source > ? ORDER BY source LIMIT ?'),
+      row: r => [r.source, r.stamp, r.scanned_at], cursor: r => r.source
+    },
+    buckets: {
+      first: main.prepare('SELECT kind, day, at, project, provider, model, counters FROM buckets ORDER BY kind, day, at, project, provider, model LIMIT ?'),
+      next: main.prepare('SELECT kind, day, at, project, provider, model, counters FROM buckets WHERE (kind, day, at, project, provider, model) > (?, ?, ?, ?, ?, ?) ORDER BY kind, day, at, project, provider, model LIMIT ?'),
+      row: r => [r.kind, r.day, r.at, r.project, r.provider, r.model, r.counters],
+      cursor: r => [r.kind, r.day, r.at, r.project, r.provider, r.model]
+    },
+    seen: {
+      first: main.prepare('SELECT id, day FROM seen ORDER BY id LIMIT ?'),
+      next: main.prepare('SELECT id, day FROM seen WHERE id > ? ORDER BY id LIMIT ?'),
+      row: r => [r.id, r.day], cursor: r => r.id
+    },
+    details: {
+      first: main.prepare('SELECT id, day, at, record FROM details ORDER BY id LIMIT ?'),
+      next: main.prepare('SELECT id, day, at, record FROM details WHERE id > ? ORDER BY id LIMIT ?'),
+      row: r => [r.id, r.day, r.at, r.record], cursor: r => r.id
+    },
+    detail_channels: {
+      first: main.prepare('SELECT id, cwd, session, at FROM detail_channels ORDER BY id LIMIT ?'),
+      next: main.prepare('SELECT id, cwd, session, at FROM detail_channels WHERE id > ? ORDER BY id LIMIT ?'),
+      row: r => [r.id, r.cwd, r.session, r.at], cursor: r => r.id
+    }
+  };
+
+  function readSyncBatch(table, cursor = null, limit = 500, maxBytes = MAX_SYNC_BATCH_BYTES) {
+    const query = syncQueries[table];
+    if (!query) throw new Error('Unknown sync table');
+    const fetched = cursor === null
+      ? query.first.all(limit)
+      : Array.isArray(cursor) ? query.next.all(...cursor, limit) : query.next.all(cursor, limit);
+    const rows = [];
+    let bytes = 0, last = null, truncated = false;
+    for (const item of fetched) {
+      const tuple = query.row(item);
+      const size = JSON.stringify(tuple).length;
+      if (rows.length && bytes + size > maxBytes) {
+        truncated = true;
+        break;
+      }
+      rows.push(tuple);
+      bytes += size;
+      last = item;
+    }
+    return { rows, nextCursor: last ? query.cursor(last) : cursor, done: !truncated && fetched.length < limit };
+  }
+
+  function changesSince(fromRevision) {
+    const current = setting('revision', 0);
+    if (fromRevision === current) return [];
+    if (!Number.isSafeInteger(fromRevision) || fromRevision < deltaBase || fromRevision > current) return null;
+    return changeLog.filter(item => item.revision > fromRevision);
+  }
+
   const db = {
     deviceGuid: guid, get calendar() { return calendar; }, setting, saveSetting, setTimeZone,
-    sourceStamp: source => m.source.get(source)?.stamp,
-    commitSource, finishScan, channelDetails,
-    details: (from = 0) => m.details.all(from).map(row => JSON.parse(row.record)),
-    buckets: (kind, from = '') => m.buckets.all(kind, from).map(({ kind, counters, ...dimensions }) => ({
-      ...dimensions, counters: JSON.parse(counters)
-    })),
+    finishScan: (at = now()) => db.pruneDevices(at),
+    readSyncBatch, changesSince,
     close() { main.close(); }
   };
-  if (owner) Object.assign(db, pluginDatabaseViews(main, m, db, { commitSource, indexDetail, bumpRevision, channelDetails }));
-  return db;
+  return Object.assign(db, pluginDatabaseViews(main, m, db, { commitSource, indexDetail, runChangeTransaction, channelDetails }));
 }
 
 function pluginDatabaseViews(main, m, db, ops) {
@@ -439,7 +434,8 @@ function pluginDatabaseViews(main, m, db, ops) {
   const buckets = main.prepare(`SELECT day, at, project, provider, model, counters FROM buckets
     WHERE kind=? AND day>=? AND project>=? AND project<? ORDER BY day, at, project, provider, model`);
   const cursors = main.prepare('SELECT source, stamp FROM scan_progress WHERE source>=? AND source<?');
-  const pruneDetails = main.prepare(usageQueries.pruneDetails.replace('WHERE day < ?', 'WHERE id>=? AND id<? AND day < ?'));
+  // Older details stay only while they are among the newest requests of a folder or session.
+  const pruneDetails = main.prepare(PRUNE_DETAILS_SQL);
   const pruneBuckets = main.prepare('DELETE FROM buckets WHERE kind=? AND day<? AND project>=? AND project<?');
   const pruneSeen = main.prepare('DELETE FROM seen WHERE day<? AND id>=? AND id<?');
   const pruneCursors = main.prepare('DELETE FROM scan_progress WHERE scanned_at<? AND source>=? AND source<?');
@@ -452,12 +448,18 @@ function pluginDatabaseViews(main, m, db, ops) {
       if (pruned.get(guid) === today) continue;
       const limits = range(guid);
       const firstDay = calendar.dayAgo(at, RETENTION_DAYS - 1);
-      withTransaction(main, () => {
+      const detailDay = calendar.dayAgo(at, DETAIL_DAYS - 1);
+      const cursorCutoff = Date.parse(firstDay + 'T00:00:00Z') - DAY_MS;
+      ops.runChangeTransaction(change => {
         const count = pruneBuckets.run(0, firstDay, ...limits).changes + pruneBuckets.run(1, firstDay, ...limits).changes +
           pruneSeen.run(firstDay, ...limits).changes +
-          pruneDetails.run(...limits, calendar.dayAgo(at, DETAIL_DAYS - 1), firstDay).changes +
-          pruneCursors.run(Date.parse(firstDay + 'T00:00:00Z') - DAY_MS, ...limits).changes;
-        if (count) ops.bumpRevision();
+          pruneDetails.run(...limits, detailDay, firstDay).changes +
+          pruneCursors.run(cursorCutoff, ...limits).changes;
+        if (count) {
+          change.prunes.push({ guid, firstDay, detailDay, cursorCutoff });
+          return true;
+        }
+        return false;
       });
       pruned.set(guid, today);
     }
@@ -467,9 +469,9 @@ function pluginDatabaseViews(main, m, db, ops) {
     if (!validInstallationId(guid)) throw new Error('Invalid source device GUID');
     if (sources.has(guid)) return;
     const next = { platform, timeZone: calendarFor(timeZone).timeZone };
-    withTransaction(main, () => {
+    ops.runChangeTransaction(() => {
       db.saveSetting('sources', { ...Object.fromEntries(sources), [guid]: next });
-      ops.bumpRevision();
+      return true;
     });
     sources.set(guid, next);
   }
@@ -524,7 +526,7 @@ function pluginDatabaseViews(main, m, db, ops) {
       const seenRows = old.prepare('SELECT id, day FROM seen');
       const bucketRows = (daily ?? old).prepare('SELECT kind, day, at, project, provider, model, counters FROM buckets');
       const cursorRows = old.prepare('SELECT source, stamp, scanned_at FROM scan_progress');
-      withTransaction(main, () => {
+      ops.runChangeTransaction(() => {
         for (const { id, day } of seenRows.iterate()) m.remember.run(prefix + id, day);
         for (const { id, day, at, record } of detailsRows.iterate()) {
           m.addDetail.run(prefix + id, day, at, record);
@@ -546,8 +548,8 @@ function pluginDatabaseViews(main, m, db, ops) {
         db.saveSetting(`imported:${guid}`, true);
         db.saveSetting(`published:${guid}`, setting('lastPublishedAt', 0));
         db.saveSetting(`account:${guid}`, setting('githubAccountId', null));
-        ops.bumpRevision();
-      });
+        return true;
+      }, { fullSync: true });
       sources.set(guid, metadata);
       return true;
     } finally { daily?.close(); old.close(); }
@@ -570,11 +572,11 @@ function pluginDatabaseViews(main, m, db, ops) {
     }
     if (!changed) return;
     const next = [...new Set([...archives, guid])];
-    withTransaction(main, () => {
+    ops.runChangeTransaction(() => {
       db.saveSetting(key, packet);
       db.saveSetting(relayKey, known);
       db.saveSetting('archivedDevices', next);
-      ops.bumpRevision();
+      return true;
     });
     archives.splice(0, archives.length, ...next);
   }
@@ -591,18 +593,7 @@ const json = async file => JSON.parse(await readFile(file, 'utf8'));
 const remoteDeviceDirectory = root => path.join(root, 'remote_device');
 const cacheFilename = (root, deviceGuid, name) => path.join(remoteDeviceDirectory(root), deviceGuid, name + '.json');
 
-async function savePacket(filename, packet) {
-  await mkdir(path.dirname(filename), { recursive: true, mode: 0o700 });
-  const next = filename + '.' + randomBytes(6).toString('hex') + '.next';
-  try {
-    await writeFile(next, JSON.stringify(packet), { flag: 'wx', mode: 0o600 });
-    await rename(next, filename);
-  } finally {
-    await unlink(next).catch(() => {});
-  }
-}
-
-export const validPersonal = packet => packet && validInstallationId(packet.deviceGuid) &&
+const validPersonal = packet => packet && validInstallationId(packet.deviceGuid) &&
   typeof packet.timeZone === 'string' && Number.isSafeInteger(packet.publishedAt) && packet.publishedAt >= 0 &&
   [packet.days, packet.hours, packet.maxima].every(Array.isArray) &&
   [packet.days, packet.hours].every(rows => rows.every(row => Array.isArray(row?.counters))) &&
@@ -615,7 +606,7 @@ const validRelay = packet => packet && validInstallationId(packet.deviceGuid) &&
   Number.isSafeInteger(packet.accountId) && packet.accountId > 0 &&
   Number.isSafeInteger(packet.publishedAt) && packet.publishedAt >= 0;
 
-export function keepLatest(packets, key, packet) {
+function keepLatest(packets, key, packet) {
   if ((packets.get(key)?.publishedAt ?? -1) >= packet.publishedAt) return false;
   packets.set(key, packet);
   return true;
@@ -627,8 +618,7 @@ function rememberRelay(relays, packet) {
   return keepLatest(accounts, packet.accountId, packet);
 }
 
-export async function readRemoteDeviceCache(root, { migrate = true } = {}) {
-  if (migrate) await mkdir(root, { recursive: true, mode: 0o700 });
+export async function readRemoteDeviceCache(root) {
   const personal = new Map(), relays = new Map();
   const devices = await readdir(remoteDeviceDirectory(root), { withFileTypes: true }).catch(() => []);
   for (const device of devices) {
@@ -654,55 +644,10 @@ export async function readRemoteDeviceCache(root, { migrate = true } = {}) {
     const legacy = /^(?:personal|leaderboard-(\d+))-([a-f0-9-]+)\.json$/.exec(file.name);
     if (!file.isFile() || !legacy || !validInstallationId(legacy[2])) continue;
     const [, account, deviceGuid] = legacy;
-    const filename = path.join(root, file.name);
-    const packet = await json(filename).catch(() => null);
+    const packet = await json(path.join(root, file.name)).catch(() => null);
     if (packet?.deviceGuid !== deviceGuid) continue;
-    let name, data;
-    if (account === undefined && validPersonal(packet)) {
-      keepLatest(personal, deviceGuid, packet);
-      name = 'personal';
-      data = personal.get(deviceGuid);
-    } else if (validRelay(packet) && account === String(packet.accountId)) {
-      rememberRelay(relays, packet);
-      name = 'leaderboard';
-      data = Object.fromEntries(relays.get(deviceGuid));
-    } else continue;
-
-    if (migrate) try {
-      await savePacket(cacheFilename(root, deviceGuid, name), data);
-      await unlink(filename);
-    } catch { /* A failed migration leaves the old cache available for the next startup. */ }
+    if (account === undefined && validPersonal(packet)) keepLatest(personal, deviceGuid, packet);
+    else if (validRelay(packet) && account === String(packet.accountId)) rememberRelay(relays, packet);
   }
   return { personal, relays };
-}
-
-export async function openRemoteDeviceCache(root) {
-  const { personal, relays } = await readRemoteDeviceCache(root);
-  const writes = new Map();
-
-  function persist(deviceGuid, name, packet) {
-    const filename = cacheFilename(root, deviceGuid, name);
-    const pending = (writes.get(filename) ?? Promise.resolve())
-      .then(() => savePacket(filename, packet))
-      .catch(() => {})
-      .finally(() => { if (writes.get(filename) === pending) writes.delete(filename); });
-    writes.set(filename, pending);
-  }
-
-  return {
-    personal, relays,
-    acceptPersonal(packet, ownDevice) {
-      if (!validPersonal(packet) || packet.deviceGuid === ownDevice ||
-          !keepLatest(personal, packet.deviceGuid, packet)) return false;
-      persist(packet.deviceGuid, 'personal', packet);
-      return true;
-    },
-    acceptLeaderboard(packet, ownDevice) {
-      if (!validRelay(packet) || packet.deviceGuid === ownDevice ||
-          !rememberRelay(relays, packet)) return false;
-      persist(packet.deviceGuid, 'leaderboard', Object.fromEntries(relays.get(packet.deviceGuid)));
-      return true;
-    },
-    flush: () => Promise.all(writes.values())
-  };
 }

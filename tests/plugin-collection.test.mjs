@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { appendFile, copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdirSync } from 'node:fs';
+import { appendFile, copyFile, mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { openRemoteCollector, transferId } from '../src/collection-transport.mjs';
-import { legacyDatabasePath, openPluginDatabase, openTokensManagerDb, pluginDatabasePath } from '../src/database.mjs';
-import { makeLeaderboardPacket } from '../src/leaderboard_stats.mjs';
+import { createSchema, legacyDatabasePath, openPluginDatabase, pluginDatabasePath, readDeviceGuid } from '../src/database.mjs';
+import { harnessFamily, normalizeComparePath } from '../src/harnesses.mjs';
+import { countUsageRecord, emptyUsageCounters, makeLeaderboardPacket } from '../src/leaderboard_stats.mjs';
 import { calendarFor, inStatisticsTimeZone, makePersonalPacket } from '../src/personal_stats.mjs';
 import { createPluginCollection } from '../src/plugin-collection.mjs';
 import { replicaRevision } from '../src/remote-collector.mjs';
@@ -29,12 +31,40 @@ async function directory(t) {
 }
 
 function seed(root, row, timeZone = 'UTC') {
-  const db = openTokensManagerDb(root, { timeZone });
+  const directory = path.join(root, 'database');
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const guid = readDeviceGuid(root);
+  const calendar = calendarFor(timeZone);
+  const day = calendar.day(row.completedAt);
+  const hour = calendar.hour(row.completedAt);
+  const counters = countUsageRecord(emptyUsageCounters(), row);
+  const id = JSON.stringify([row.provider, row.id]);
+  const db = new DatabaseSync(path.join(directory, 'tpslugin.db'));
   try {
-    db.commitSource('fixture', 'base', [row], now);
-    db.saveSetting('lastPublishedAt', now);
-    return { guid: db.deviceGuid, personal: makePersonalPacket(db, now), leaderboard: makeLeaderboardPacket(db, 47, now) };
+    createSchema(db);
+    const saveSetting = db.prepare('INSERT OR REPLACE INTO settings VALUES (?, ?)');
+    for (const [key, value] of [
+      ['timeZone', calendar.timeZone], ['generation', randomUUID()], ['version', 5],
+      ['deviceGuid', guid], ['lastPublishedAt', now]
+    ]) saveSetting.run(key, JSON.stringify(value));
+    db.prepare('INSERT INTO scan_progress VALUES (?, ?, ?)').run('fixture', 'base', now);
+    db.prepare('INSERT INTO seen VALUES (?, ?)').run(id, day);
+    db.prepare('INSERT INTO details VALUES (?, ?, ?, ?)').run(id, day, row.completedAt, JSON.stringify(row));
+    db.prepare('INSERT INTO detail_channels VALUES (?, ?, ?, ?)').run(
+      id, normalizeComparePath(row.cwd, 'linux'), JSON.stringify([harnessFamily(row.provider), row.sessionId]), row.completedAt
+    );
+    const saveBucket = db.prepare('INSERT INTO buckets VALUES (?, ?, ?, ?, ?, ?, ?)');
+    saveBucket.run(0, day, 0, row.cwd, row.provider, row.model, JSON.stringify(counters));
+    saveBucket.run(1, day, hour, row.cwd, row.provider, row.model, JSON.stringify(counters));
   } finally { db.close(); }
+  const view = {
+    deviceGuid: guid, calendar,
+    details: (from = 0) => row.completedAt >= from ? [row] : [],
+    buckets: (kind, from = '') => day >= from
+      ? [{ day, at: kind === 0 ? 0 : hour, project: row.cwd, provider: row.provider, model: row.model, counters }]
+      : []
+  };
+  return { guid, personal: makePersonalPacket(view, now), leaderboard: makeLeaderboardPacket(view, 47, now) };
 }
 
 function schema(filename) {
@@ -173,7 +203,7 @@ test('the temporary collector reads remote log deltas and skips unchanged source
   } finally { await collector.close(); }
 });
 
-test('plugin migrates both devices, preserves an interrupted replica and uploads both original identities', async t => {
+test('plugin migrates both devices, auto-creates and batches remote replica, resumes and recreates after deletion, and uploads both original identities', async t => {
   const root = await directory(t);
   const local = path.join(root, 'local'), remote = path.join(root, 'remote');
   const a = seed(local, request(150)), b = seed(remote, request(350));
@@ -182,30 +212,37 @@ test('plugin migrates both devices, preserves an interrupted replica and uploads
   await mkdir(archivedDirectory, { recursive: true });
   await writeFile(path.join(archivedDirectory, 'personal.json'), JSON.stringify(archived.personal));
   await writeFile(path.join(archivedDirectory, 'leaderboard.json'), JSON.stringify({ 47: archived.leaderboard }));
-  const store = new Map(), packets = [], errors = [];
+  const store = new Map(), packets = [], errors = [], syncLog = [], configCalls = [];
   const selected = { id: 'ssh:fixture', name: 'fixture', aliases: ['runtime:fixture'], destination: { host: 'fixture', port: 22, username: 'test' } };
   const orca = {
     storage: { get: async key => store.get(key), set: async (key, value) => store.set(key, value) },
-    settings: { get: async key => key === 'replicaHosts' ? 'fixture' : undefined },
+    // Leave replicaHosts empty to verify connected SSH hosts sync when Remote DB sync is enabled.
+    settings: { get: async () => '' },
     log: message => errors.push(message)
   };
-  let copies = 0, interrupt = false;
+  let interruptBatch = false, interruptedOnce = false;
   const plugin = await createPluginCollection(orca, {
-    root: local, initialZone: 'UTC', endpoint: 'https://example.invalid', releaseVersion: '1.6.8.1',
-    lookup: async () => [selected], scanEvery: 35, replicaEvery: 70,
+    root: local, initialZone: 'UTC', endpoint: 'https://example.invalid', releaseVersion: '1.6.9',
+    lookup: async () => [selected], scanEvery: 35, replicaEvery: 70, replicaBatchSize: 2,
     parser: { async *readSince() {} },
     openRemote: route => openRemoteCollector(route, { launch: launchFixture(remote, { USERPROFILE: remote, HOME: remote }) }),
     copy: async (_route, direction, from, to) => {
       if (direction === 'get') return copyFile(to, from);
-      copies++;
-      if (interrupt) {
-        await writeFile(to, 'partial data');
+      throw new Error('Unexpected SFTP upload');
+    },
+    replicaSend: async (collector, method, data) => {
+      syncLog.push({ method, mode: data?.mode, table: data?.table, delta: Boolean(data?.delta), reset: data?.reset });
+      if (interruptBatch && method === 'replicaBatch' && !interruptedOnce) {
+        interruptedOnce = true;
         throw new Error('Simulated disconnect');
       }
-      await copyFile(from, to);
+      return collector.request(method, data);
     },
     fetcher: async (url, options) => {
-      if (url.endsWith('/config')) return Response.json({ speedSampleWindowMs: 90_000_000 });
+      if (url.endsWith('/config')) {
+        configCalls.push(url);
+        return Response.json({ speedSampleWindowMs: 90_000_000 });
+      }
       const packet = validatePacket(options.body, 47, Date.now(), 1_000_000);
       assert.ok(packet);
       packets.push(packet);
@@ -213,28 +250,174 @@ test('plugin migrates both devices, preserves an interrupted replica and uploads
     }
   });
   try {
+    assert.equal(plugin.replicaSyncEnabled(), false);
     plugin.start();
+    // Remote token data is still collected into the local database even while remote DB sync is off.
     await waitFor(() => plugin.summary().progress.done === 3);
-    await waitFor(() => replicaRevision(pluginDatabasePath(remote)));
-    const saved = await replicaRevision(pluginDatabasePath(remote));
-    interrupt = true;
-    assert.equal(plugin.setTimeZone('Asia/Shanghai').ok, true);
-    await waitFor(() => errors.some(message => message.includes('Simulated disconnect'))).catch(async error => {
-      const here = await replicaRevision(pluginDatabasePath(local));
-      throw new Error(JSON.stringify({ recent: errors.slice(-5), here, saved, copies }), { cause: error });
+    await delay(160);
+    assert.equal(await replicaRevision(pluginDatabasePath(remote)), null,
+      'remote database must not be created while Remote DB sync is off');
+    assert.equal(syncLog.length, 0);
+    assert.equal(configCalls.length, 0, 'signed-out plugin must not fetch leaderboard /config');
+
+    // Turning on Remote DB sync creates the remote replica and syncs in batches.
+    assert.deepEqual(await plugin.setReplicaSyncEnabled(true), { enabled: true, saved: true });
+    await waitFor(async () => {
+      const localRev = (await replicaRevision(pluginDatabasePath(local)))?.revision;
+      const remoteRev = (await replicaRevision(pluginDatabasePath(remote), true))?.revision;
+      return localRev > 0 && remoteRev === localRev;
     });
+    const saved = await replicaRevision(pluginDatabasePath(remote), true);
+    assert.ok(saved.revision > 0);
+    assert.ok(syncLog.filter(entry => entry.method === 'replicaBatch' && !entry.delta).length > 6,
+      'initial creation should transfer rows across multiple batches');
+
+    // Delta sync after timezone change (keeps existing replica and syncs incrementally).
+    interruptBatch = true;
+    assert.equal(plugin.setTimeZone('Asia/Shanghai').ok, true);
+    await waitFor(() => errors.some(message => message.includes('Simulated disconnect')));
     assert.deepEqual(await replicaRevision(pluginDatabasePath(remote), true), saved);
-    interrupt = false;
+    interruptBatch = false;
     await waitFor(async () => (await replicaRevision(pluginDatabasePath(remote)))?.revision > saved.revision);
-    assert.ok(copies >= 3);
+    assert.ok(syncLog.some(entry => entry.method === 'replicaBegin' && entry.mode === 'delta'));
+
+    // Deleting the remote database triggers automatic re-creation and chunked resume even without new local writes.
+    const currentRevision = (await replicaRevision(pluginDatabasePath(remote))).revision;
+    for (const suffix of ['', '-wal', '-shm']) await unlink(pluginDatabasePath(remote) + suffix).catch(() => {});
+    interruptedOnce = false;
+    interruptBatch = true;
+    await waitFor(() => interruptedOnce);
+    interruptBatch = false;
+    await waitFor(async () => (await replicaRevision(pluginDatabasePath(remote), true))?.revision === currentRevision);
+    assert.ok(syncLog.some(entry => entry.method === 'replicaBegin' && entry.mode === 'create' && entry.reset === false),
+      'recreating after an interrupted batch should resume from the saved cursor');
+
     plugin.setTimeZone('UTC');
     plugin.setCredential({ accountId: 47, token: randomBytes(32).toString('base64url') });
     await waitFor(() => packets.some(packet => packet.deviceGuid === a.guid) && packets.some(packet => packet.deviceGuid === b.guid));
+    assert.ok(configCalls.length >= 1, 'signing in should fetch leaderboard /config');
     assert.deepEqual(packets.find(packet => packet.deviceGuid === b.guid).samples, b.leaderboard.samples);
     const archivedPacket = await waitFor(() => packets.find(packet => packet.deviceGuid === archived.guid));
     assert.deepEqual(archivedPacket.samples, archived.leaderboard.samples);
     const { session } = await plugin.read({ executionHostId: 'runtime:fixture', worktreeId: 'fixture', worktreePath: '/project',
       sessions: [{ provider: 'codex', sessionId: 'session' }] });
     assert.equal(session.records[0].freshInputTokens, 350);
+
+    // Verify all tables in the remote replica match the local primary database after chunked create + delta sync.
+    await waitFor(async () => {
+      const localRev = (await replicaRevision(pluginDatabasePath(local)))?.revision;
+      const remoteRev = (await replicaRevision(pluginDatabasePath(remote), true))?.revision;
+      return localRev && remoteRev === localRev;
+    });
+    const dumpTables = filename => {
+      const conn = openReadonlyDatabase(filename);
+      try {
+        return {
+          scan_progress: conn.prepare('SELECT * FROM scan_progress ORDER BY source').all(),
+          buckets: conn.prepare('SELECT * FROM buckets ORDER BY kind, day, at, project, provider, model').all(),
+          seen: conn.prepare('SELECT * FROM seen ORDER BY id').all(),
+          details: conn.prepare('SELECT * FROM details ORDER BY id').all(),
+          detail_channels: conn.prepare('SELECT * FROM detail_channels ORDER BY id').all()
+        };
+      } finally { conn.close(); }
+    };
+    assert.deepEqual(dumpTables(pluginDatabasePath(remote)), dumpTables(pluginDatabasePath(local)));
+
+    // Turning Remote DB sync back off stops syncing even if the remote database is removed.
+    assert.deepEqual(await plugin.setReplicaSyncEnabled(false), { enabled: false, saved: true });
+    for (const suffix of ['', '-wal', '-shm']) await unlink(pluginDatabasePath(remote) + suffix).catch(() => {});
+    const before = syncLog.length;
+    await delay(160);
+    assert.equal(await replicaRevision(pluginDatabasePath(remote)), null);
+    assert.equal(syncLog.length, before);
   } finally { await plugin.close(); }
+});
+
+test('adopts local primaryId after plugin ID migration while refusing a remote replica owned by another machine', async t => {
+  const root = await directory(t);
+  const local = path.join(root, 'local'), foreign = path.join(root, 'foreign');
+  const firstStore = new Map();
+  const makeOrca = store => ({
+    storage: { get: async key => store.get(key), set: async (key, value) => store.set(key, value) },
+    settings: { get: async () => '' },
+    log: () => {}
+  });
+  const first = await createPluginCollection(makeOrca(firstStore), {
+    root: local, initialZone: 'UTC', endpoint: 'https://example.invalid', lookup: async () => [], scanEvery: 0, replicaEvery: 0
+  });
+  await first.close();
+  const savedPrimary = firstStore.get('tps:database-primary');
+  assert.ok(savedPrimary);
+
+  // Fresh storage (as when switching plugin ID back to tps-stats) adopts this machine's own primaryId.
+  const migratedStore = new Map();
+  const second = await createPluginCollection(makeOrca(migratedStore), {
+    root: local, initialZone: 'UTC', endpoint: 'https://example.invalid', lookup: async () => [], scanEvery: 0, replicaEvery: 0
+  });
+  await second.close();
+  assert.equal(migratedStore.get('tps:database-primary'), savedPrimary);
+
+  // A database copied from another machine (different deviceGuid) must not be adopted.
+  await mkdir(path.dirname(pluginDatabasePath(foreign)), { recursive: true });
+  await copyFile(pluginDatabasePath(local), pluginDatabasePath(foreign));
+  await writeFile(path.join(foreign, 'device-guid'), randomUUID());
+  await assert.rejects(() => createPluginCollection(makeOrca(new Map()), {
+    root: foreign, initialZone: 'UTC', endpoint: 'https://example.invalid', lookup: async () => [], scanEvery: 0, replicaEvery: 0
+  }), /another plugin/);
+});
+
+test('staged full rebuild preserves the existing readable replica across an interrupted transfer', async t => {
+  const root = await directory(t);
+  const local = path.join(root, 'local'), remote = path.join(root, 'remote');
+  const owner = randomUUID();
+  const db = openPluginDatabase(local, { owner, timeZone: 'UTC' });
+  let collector, sync;
+  try {
+    db.register(db.deviceGuid, 'linux');
+    const view = db.view(db.deviceGuid);
+    view.commitSource('s1', 'v1', Array.from({ length: 5 }, (_, i) => ({ ...request(100 + i), id: 'req-' + i })), now);
+
+    collector = await openRemoteCollector({}, { launch: launchFixture(remote, { USERPROFILE: remote, HOME: remote }) });
+    const { createReplicaSync } = await import('../src/sqlite-replica.mjs');
+    let failStage = false, failedOnce = false, modes = [];
+    sync = createReplicaSync({
+      db, every: 0, batchSize: 2,
+      targets: () => [{ id: 'r1', collector }],
+      send: async (c, method, data) => {
+        if (method === 'replicaBegin') modes.push(data.mode);
+        if (failStage && method === 'replicaBatch' && !failedOnce) {
+          failedOnce = true;
+          throw new Error('Stage link lost');
+        }
+        return c.request(method, data);
+      }
+    });
+
+    // Initial create
+    sync.tick();
+    await waitFor(() => replicaRevision(pluginDatabasePath(remote), true));
+    const initial = await replicaRevision(pluginDatabasePath(remote), true);
+
+    // Force full-sync requirement via importHistory so delta cannot bridge the gap.
+    const extra = seed(path.join(root, 'extra'), { ...request(500), id: 'imported-1' });
+    db.importHistory(extra.guid, legacyDatabasePath(path.join(root, 'extra')), 'linux');
+    const targetRev = db.setting('revision');
+
+    // Interrupt staged rebuild and verify previous replica stays intact and readable.
+    failStage = true;
+    sync.tick();
+    await waitFor(() => failedOnce);
+    await delay(80);
+    assert.deepEqual(await replicaRevision(pluginDatabasePath(remote), true), initial);
+
+    // Resume succeeds via stage mode and reaches latest revision.
+    failStage = false;
+    sync.tick();
+    await waitFor(async () => (await replicaRevision(pluginDatabasePath(remote), true))?.revision === targetRev);
+    assert.ok(modes.includes('stage'));
+  } finally {
+    await sync?.close();
+    await collector?.close();
+    db.close();
+  }
 });

@@ -48,7 +48,7 @@ export function startLeaderboard(orca, {
   let nextServiceVersionCheck = 0;
   const rankingPreferenceReady = Promise.resolve().then(() => orca.storage.get(RANKING_ENABLED))
     .catch(() => undefined).then(enabled => {
-      if (enabled !== false && !lifetime.signal.aborted) rankingAccess = new AbortController();
+      if (enabled === true && !lifetime.signal.aborted) rankingAccess = new AbortController();
     });
   const secretAvailable = method => orca.grantedCapabilities?.includes('secrets:own') && host?.has(method);
 
@@ -360,15 +360,15 @@ export function startLeaderboard(orca, {
   }
 
   function tick() {
-    const currentTime = now().getTime();
-    if (releaseVersion && currentTime >= nextServiceVersionCheck) {
-      nextServiceVersionCheck = currentTime + SERVICE_VERSION_REFRESH;
-      void request('/healthz', { auth: false, versionHeader: releaseVersion }).then(result => {
-        if (!lifetime.signal.aborted && result.ok === true) onServiceVersion(result.releaseVersion);
-      });
-    }
-    void ready.then(() => {
+    void Promise.all([ready, rankingPreferenceReady]).then(() => {
       if (lifetime.signal.aborted) return;
+      const currentTime = now().getTime();
+      if (releaseVersion && (token || rankingAccess) && currentTime >= nextServiceVersionCheck) {
+        nextServiceVersionCheck = currentTime + SERVICE_VERSION_REFRESH;
+        void request('/healthz', { auth: false, versionHeader: releaseVersion }).then(result => {
+          if (!lifetime.signal.aborted && result.ok === true) onServiceVersion(result.releaseVersion);
+        });
+      }
       revokeSessions();
       bindManager();
       publishSession();

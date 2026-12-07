@@ -3,7 +3,6 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { readOrcaProfile } from './active-conversation.mjs';
-import { normalizeComparePath } from './harnesses.mjs';
 
 class RemoteReadError extends Error {
   constructor(reason) {
@@ -12,7 +11,6 @@ class RemoteReadError extends Error {
   }
 }
 
-const samePath = (a, b) => normalizeComparePath(a, 'linux') === normalizeComparePath(b, 'linux');
 const validHostId = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(value);
 
 export async function readSshTargets(targetIds) {
@@ -148,53 +146,4 @@ export function createConnectedSshLookup(orca, lookupSsh = readSshTargets, rpc =
   };
 }
 
-export function createRuntimeLookup(orca, lookupSsh = readSshTargets) {
-  const rpc = createOrcaRpc();
-  return async (target, signal) => {
-    const host = target.executionHostId;
-    const { environments } = await rpc(['environment', 'list'], null, signal);
-    const matches = (environments ?? []).filter(item => host.startsWith('runtime:')
-      ? item.id === host.slice('runtime:'.length)
-      : host === 'ssh:' + item.orcadDeployment?.sshTargetId);
-    if (matches.length > 1) throw new RemoteReadError('workspace');
-    const [environment] = matches;
-    const targetId = host.startsWith('ssh:') ? host.slice('ssh:'.length) : environment?.orcadDeployment?.sshTargetId;
-    if (!targetId) throw new RemoteReadError('ssh');
-
-    let workspace;
-    if (environment) {
-      const selectors = ['id:' + target.worktreeId];
-      if (target.worktreePath) selectors.push('path:' + target.worktreePath);
-      for (const selector of selectors) {
-        let result;
-        try {
-          result = await rpc(['worktree', 'show', '--worktree', selector], environment.id, signal);
-        } catch (error) {
-          if (error.code === 'selector_not_found') continue;
-          throw error;
-        }
-        const row = result.worktree;
-        if (row?.id && row.path && row.isArchived !== true &&
-          (!target.worktreePath || samePath(row.path, target.worktreePath))) {
-          workspace = row;
-          break;
-        }
-      }
-    } else {
-      const listing = await orca.host.call('workspace.list', undefined, { signal });
-      workspace = listing.workspaces?.find(row => row.hostId === host && row.id === target.worktreeId &&
-        (!target.worktreePath || samePath(row.path, target.worktreePath)));
-    }
-    if (!workspace?.path || !path.posix.isAbsolute(workspace.path) || /[\x00-\x1f\x7f]/.test(workspace.path)) {
-      throw new RemoteReadError('workspace');
-    }
-
-    const [ssh] = await lookupSsh([targetId]);
-    const generation = environment?.orcadDeployment?.sshTargetGeneration;
-    if (!ssh || (generation != null && ssh.generation !== generation)) throw new RemoteReadError('ssh');
-    const { id, ...destination } = ssh;
-    return { ...destination, directory: workspace.path };
-  };
-}
-
-export { launchSsh } from './orca_connection.mjs';
+export { launchSsh } from './collection-transport.mjs';

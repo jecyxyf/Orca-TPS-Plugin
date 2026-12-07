@@ -215,8 +215,6 @@
   "notice.remote-usage-list-failed": "Impossible de lister les sources d’utilisation distantes. Les dernières statistiques restent affichées.",
   "notice.remote-usage-partial": "Une partie de l’utilisation distante est indisponible. Les dernières statistiques restent affichées.",
   "notice.leaderboard-url-invalid": "L’adresse du classement est invalide. Vérifiez les réglages.",
-  "notice.local-manager-version-newer": "Le Tokens Manager de cet appareil est en version {0} et le module est en version {1}. Mettez le module à jour.",
-  "notice.remote-manager-version-newer": "Le Tokens Manager sur {0} est en version {1} et le module est en version {2}. Mettez le module à jour.",
   "notice.service-version-newer": "Le serveur du classement est en version {0} et le module est en version {1}. Mettez le module à jour.",
   "notice.panel-view-save-failed": "Impossible d’enregistrer l’onglet sélectionné.",
   "notice.usage-refresh-failed": "Impossible d’actualiser les statistiques : {0}",
@@ -306,5 +304,7 @@
   "pose-run": "En bolide",
   "pose-walk": "Sprint",
   "pose-idle": "Essoufflé",
-  "pose-flat": "À plat"
+  "pose-flat": "À plat",
+  "remote-sync-label": "Sync BD distante",
+  "remote-sync-tip": "Synchronise la base locale vers les hôtes SSH connectés si activé. Désactivé n'affecte pas la collecte locale."
 }

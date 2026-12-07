@@ -215,8 +215,6 @@
   "notice.remote-usage-list-failed": "Impossibile elencare le fonti di utilizzo remoto. Vengono mostrate le ultime statistiche.",
   "notice.remote-usage-partial": "Parte dell’utilizzo remoto non è disponibile. Vengono mostrate le ultime statistiche.",
   "notice.leaderboard-url-invalid": "L’URL della classifica non è valido. Controlla le impostazioni.",
-  "notice.local-manager-version-newer": "Il Tokens Manager su questo dispositivo è alla versione {0} e il plugin alla {1}. Aggiorna il plugin.",
-  "notice.remote-manager-version-newer": "Il Tokens Manager su {0} è alla versione {1} e il plugin alla {2}. Aggiorna il plugin.",
   "notice.service-version-newer": "Il server della classifica è alla versione {0} e il plugin alla {1}. Aggiorna il plugin.",
   "notice.panel-view-save-failed": "Impossibile salvare la scheda selezionata.",
   "notice.usage-refresh-failed": "Impossibile aggiornare le statistiche ({0}).",
@@ -306,5 +304,7 @@
   "pose-run": "In auto sportiva",
   "pose-walk": "Scatto",
   "pose-idle": "Ansima",
-  "pose-flat": "Piatto"
+  "pose-flat": "Piatto",
+  "remote-sync-label": "Sync DB remoto",
+  "remote-sync-tip": "Sincronizza il database locale sugli host SSH connessi se attivo. Spento non influisce sulla raccolta locale."
 }

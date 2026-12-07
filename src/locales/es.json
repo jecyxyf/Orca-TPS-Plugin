@@ -215,8 +215,6 @@
   "notice.remote-usage-list-failed": "No se pudieron enumerar las fuentes de uso remotas. Se muestran los últimos datos.",
   "notice.remote-usage-partial": "Parte del uso remoto no está disponible. Se muestran los últimos datos.",
   "notice.leaderboard-url-invalid": "La URL de la clasificación no es válida. Revisa los ajustes.",
-  "notice.local-manager-version-newer": "El Tokens Manager de este dispositivo está en la versión {0} y el complemento en la {1}. Actualiza el complemento.",
-  "notice.remote-manager-version-newer": "El Tokens Manager de {0} está en la versión {1} y el complemento en la {2}. Actualiza el complemento.",
   "notice.service-version-newer": "El servidor de la clasificación está en la versión {0} y el complemento en la {1}. Actualiza el complemento.",
   "notice.panel-view-save-failed": "No se pudo guardar la pestaña seleccionada.",
   "notice.usage-refresh-failed": "No se pudieron actualizar las estadísticas: {0}",
@@ -306,5 +304,7 @@
   "pose-run": "En deportivo",
   "pose-walk": "Esprintando",
   "pose-idle": "Jadeando",
-  "pose-flat": "Plana"
+  "pose-flat": "Plana",
+  "remote-sync-label": "Sincronizar BD remota",
+  "remote-sync-tip": "Sincroniza la base local con hosts SSH conectados al activarlo. Desactivado no afecta la recopilación local."
 }

@@ -215,8 +215,6 @@
   "notice.remote-usage-list-failed": "Gagal mencantumkan sumber penggunaan jarak jauh. Menampilkan statistik terakhir.",
   "notice.remote-usage-partial": "Sebagian penggunaan jarak jauh tidak tersedia. Menampilkan statistik terakhir.",
   "notice.leaderboard-url-invalid": "URL papan peringkat tidak valid. Periksa pengaturan.",
-  "notice.local-manager-version-newer": "Tokens Manager di perangkat ini menggunakan versi {0}, sedangkan plugin menggunakan versi {1}. Perbarui plugin.",
-  "notice.remote-manager-version-newer": "Tokens Manager di {0} menggunakan versi {1}, sedangkan plugin menggunakan versi {2}. Perbarui plugin.",
   "notice.service-version-newer": "Server papan peringkat menggunakan versi {0}, sedangkan plugin menggunakan versi {1}. Perbarui plugin.",
   "notice.panel-view-save-failed": "Gagal menyimpan tab terpilih.",
   "notice.usage-refresh-failed": "Gagal memperbarui statistik: {0}",
@@ -306,5 +304,7 @@
   "pose-run": "Naik Mobil",
   "pose-walk": "Lari Kencang",
   "pose-idle": "Terengah",
-  "pose-flat": "Rebahan"
+  "pose-flat": "Rebahan",
+  "remote-sync-label": "Sinkron DB jarak jauh",
+  "remote-sync-tip": "Menyinkronkan basis data lokal ke host SSH terhubung saat aktif. Mati tidak memengaruhi pengumpulan lokal."
 }

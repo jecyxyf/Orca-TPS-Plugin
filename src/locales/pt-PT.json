@@ -215,8 +215,6 @@
   "notice.remote-usage-list-failed": "Não foi possível listar as fontes de utilização remota. São apresentadas as últimas estatísticas.",
   "notice.remote-usage-partial": "Parte dos dados de utilização remota está indisponível. São apresentadas as últimas estatísticas.",
   "notice.leaderboard-url-invalid": "O URL da classificação é inválido. Verifique as definições.",
-  "notice.local-manager-version-newer": "O Tokens Manager deste dispositivo está na versão {0} e o plugin na {1}. Atualiza o plugin.",
-  "notice.remote-manager-version-newer": "O Tokens Manager em {0} está na versão {1} e o plugin na {2}. Atualiza o plugin.",
   "notice.service-version-newer": "O servidor da classificação está na versão {0} e o plugin na {1}. Atualiza o plugin.",
   "notice.panel-view-save-failed": "Não foi possível guardar o separador selecionado.",
   "notice.usage-refresh-failed": "Não foi possível atualizar as estatísticas: {0}",
@@ -306,5 +304,7 @@
   "pose-run": "No desportivo",
   "pose-walk": "Em sprint",
   "pose-idle": "Ofegante",
-  "pose-flat": "No chão"
+  "pose-flat": "No chão",
+  "remote-sync-label": "Sinc. BD remota",
+  "remote-sync-tip": "Sincroniza a base local para anfitriões SSH ligados quando ativo. Desligado não afeta a recolha local."
 }

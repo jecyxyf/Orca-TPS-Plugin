@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, writeFile, mkdir, rm, readFile, appendFile, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { discoverUsageUnits } from '../src/harness_parser.mjs';
+import { discoverUsageUnits, enrichChannelRecords } from '../src/harness_parser.mjs';
 import { defaultRoots } from '../src/harnesses.mjs';
 import { createTpsController } from '../src/controller.mjs';
-import { openTokensManagerDb } from '../src/database.mjs';
-import { readManagerChannel } from '../src/token_manager.mjs';
+import { openPluginDatabase } from '../src/database.mjs';
 
 let DatabaseSync;
 try { ({ DatabaseSync } = await import('node:sqlite')); }
@@ -31,13 +31,24 @@ async function usageRecords(roots, providers) {
   return (await Promise.all(units.map(unit => unit.read()))).flatMap(result => result.records);
 }
 
-/** Current Data for a channel, served from the manager database after one scan. */
+/** Current Data for a channel, served from the plugin database after one scan. */
 async function managerChannel(t, root, records, target) {
-  const db = openTokensManagerDb(path.join(root, 'manager'), { timeZone: 'UTC' });
+  const db = openPluginDatabase(path.join(root, 'manager'), { owner: randomUUID(), timeZone: 'UTC' });
   // Close before the fixture's cleanup: Windows cannot delete an open database file.
   try {
-    db.commitSource('fixture', 'stamp', records, Math.max(...records.map(record => record.completedAt)) + 1000);
-    return await readManagerChannel(db, target);
+    db.register(db.deviceGuid, process.platform);
+    const view = db.view(db.deviceGuid);
+    view.commitSource('fixture', 'stamp', records, Math.max(...records.map(record => record.completedAt)) + 1000);
+    const sessions = target.sessions ?? (target.sessionId ? [{ provider: target.provider, sessionId: target.sessionId }] : []);
+    const matched = view.channelDetails(target.worktreePath, sessions);
+    const display = (await enrichChannelRecords(matched, sessions)).map(({ cwd, project, sessionId, ...record }) => record);
+    return {
+      session: {
+        id: `channel:${target.worktreeId || target.key || 'active'}`, provider: 'channel', title: target.title,
+        updatedAt: Date.now(), records: display
+      },
+      warnings: []
+    };
   } finally { db.close(); }
 }
 

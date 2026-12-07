@@ -215,8 +215,6 @@
   "notice.remote-usage-list-failed": "リモートの使用量データの取得元を一覧表示できませんでした。直近の統計を表示しています。",
   "notice.remote-usage-partial": "一部のリモート使用量を取得できません。直近の統計を表示しています。",
   "notice.leaderboard-url-invalid": "ランキングの URL が無効です。設定を確認してください。",
-  "notice.local-manager-version-newer": "この端末の Tokens Manager はバージョン {0}、プラグインは {1} です。プラグインを更新してください。",
-  "notice.remote-manager-version-newer": "{0} の Tokens Manager はバージョン {1}、プラグインは {2} です。プラグインを更新してください。",
   "notice.service-version-newer": "ランキングサーバーはバージョン {0}、プラグインは {1} です。プラグインを更新してください。",
   "notice.panel-view-save-failed": "選択したタブを保存できませんでした。",
   "notice.usage-refresh-failed": "統計を更新できませんでした（{0}）。",
@@ -306,5 +304,7 @@
   "pose-run": "スポーツカー",
   "pose-walk": "全力疾走",
   "pose-idle": "息切れ",
-  "pose-flat": "ゴロ寝"
+  "pose-flat": "ゴロ寝",
+  "remote-sync-label": "リモートDB同期",
+  "remote-sync-tip": "オンでローカルDBを接続中のSSHホストへ同期します。オフでもリモート使用量のローカル収集には影響しません。"
 }

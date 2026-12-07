@@ -315,7 +315,7 @@ test('the 7-day and 30-day curves survive an offline restart', async t => {
   const snapshot = leaderboardSnapshotForMode(ranking, 'calendar');
   let handle;
   const launch = fetcher => startLeaderboard({
-    storage: { get: async () => undefined, set: async () => {} },
+    storage: { get: async key => key === 'leaderboard:ranking-enabled' ? true : undefined, set: async () => {} },
     panels: { handle(_, callback) { handle = callback; return { dispose() {} }; } }
   }, { endpoint: ORIGIN, now: () => new Date(at), manager: managerClient(), localDb, fetcher });
 
@@ -372,12 +372,12 @@ test('viewer replaces invalid recent samples with zero in downloaded and cached 
   assert.deepEqual(cached.rows, expected);
 });
 
-test('the ranking switch blocks public reads while login and uploads stay available', async t => {
-  const api = await fixture(t);
+test('the ranking switch defaults to off, makes no idle network calls, and stays independent from login', async t => {
+  const api = await fixture(t, [], { releaseVersion: '1.7.0' });
   const manager = managerClient();
-  const enabledKey = 'leaderboard:ranking-enabled';
-  const storage = new Map([[enabledKey, false]]), secrets = new Map(), handlers = new Map();
-  const rankingReads = [];
+  const storage = new Map(), secrets = new Map(), handlers = new Map();
+  const calls = [];
+  const versions = [];
   let nextRead;
   const orca = {
     storage: { get: async key => storage.get(key), set: async (key, value) => storage.set(key, value) },
@@ -390,9 +390,10 @@ test('the ranking switch blocks public reads while login and uploads stay availa
   };
   const launch = () => startLeaderboard(orca, {
     endpoint: api.endpoint, now: () => new Date(api.clock()), manager,
+    releaseVersion: '1.6.9', onServiceVersion: v => versions.push(v),
     fetcher(url, options) {
+      calls.push(url.pathname);
       if (url.pathname === '/api/tokens-manager/snapshot') {
-        rankingReads.push(url.pathname);
         if (nextRead) {
           const { started, reply } = nextRead;
           nextRead = undefined;
@@ -407,11 +408,15 @@ test('the ranking switch blocks public reads while login and uploads stay availa
   t.after(() => stop());
   const run = (action, fields = {}) => handlers.get('tps.leaderboard')({ action, ...fields });
   const setEnabled = enabled => run('ranking-preference', { enabled });
+  const rankingReads = () => calls.filter(p => p === '/api/tokens-manager/snapshot');
 
+  // Default state: switch is off, signed out -> zero network calls (not even /healthz).
   assert.deepEqual(await run('ranking-preference'), { enabled: false });
   assert.deepEqual(await run('window-state'), {});
   assert.deepEqual(await run('window-cache'), {});
-  assert.deepEqual(rankingReads, []);
+  await delay(30);
+  assert.deepEqual(calls, []);
+
   assert.deepEqual(await setEnabled(true), { enabled: true, saved: true });
   const guest = await run('window-state');
   assert.deepEqual(guest.boards[24].rows, []);
@@ -422,7 +427,9 @@ test('the ranking switch blocks public reads while login and uploads stay availa
   const signedIn = await run('poll');
   assert.equal(signedIn.code, 'signed_in');
   assert.equal((await run('sync')).code, 'sync_queued');
-  assert.equal(rankingReads.length, 1);
+  // Signed in with switch off still blocks public leaderboard reads.
+  assert.deepEqual(await run('window-state'), {});
+  assert.equal(rankingReads().length, 1);
 
   await setEnabled(true);
   const blocked = { started: Promise.withResolvers(), reply: Promise.withResolvers() };
@@ -439,15 +446,16 @@ test('the ranking switch blocks public reads while login and uploads stay availa
   assert.deepEqual(await old, {});
   assert.deepEqual(await queued, {});
   assert.deepEqual((await fresh).boards[168].rows, []);
-  assert.equal(rankingReads.length, 3);
+  assert.equal(rankingReads().length, 3);
 
   await setEnabled(false);
   stop();
   stop = launch();
   assert.deepEqual(await run('ranking-preference'), { enabled: false });
   assert.equal((await run('session')).signedIn, true);
+  assert.equal(versions.at(-1) ?? '1.7.0', '1.7.0');
   assert.deepEqual(await run('window-state'), {});
-  assert.equal(rankingReads.length, 3);
+  assert.equal(rankingReads().length, 3);
 });
 
 test('avatar downloads are bounded and reject non-image or oversized replies', async () => {
@@ -638,7 +646,7 @@ test('login retries a lost authorization response and logout does not wait for t
   const started = new Promise(resolve => { rankingStarted = resolve; });
   const acknowledged = new Promise(resolve => { ackReceived = resolve; });
   const stop = startLeaderboard({
-    storage: { get: async () => undefined, set: async () => {} },
+    storage: { get: async key => key === 'leaderboard:ranking-enabled' ? true : undefined, set: async () => {} },
     panels: { handle: (_, callback) => { handle = callback; return { dispose() {} }; } }
   }, {
     endpoint: api.endpoint, now: () => new Date(api.clock()), manager: managerClient(),

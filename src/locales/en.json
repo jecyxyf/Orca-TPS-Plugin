@@ -215,8 +215,6 @@
   "notice.remote-usage-list-failed": "Could not list remote usage sources. Showing the last stats.",
   "notice.remote-usage-partial": "Some remote usage is unavailable. Showing the last stats.",
   "notice.leaderboard-url-invalid": "The leaderboard URL is invalid. Check the settings.",
-  "notice.local-manager-version-newer": "This computer’s Tokens Manager is version {0} and the plugin is {1}. Update the plugin.",
-  "notice.remote-manager-version-newer": "The Tokens Manager on {0} is version {1} and the plugin is {2}. Update the plugin.",
   "notice.service-version-newer": "The leaderboard server is version {0} and the plugin is {1}. Update the plugin.",
   "notice.panel-view-save-failed": "Could not save the selected tab.",
   "notice.usage-refresh-failed": "Could not refresh stats: {0}",
@@ -306,5 +304,7 @@
   "pose-run": "Sports Car",
   "pose-walk": "Sprinting",
   "pose-idle": "Panting",
-  "pose-flat": "Flatline"
+  "pose-flat": "Flatline",
+  "remote-sync-label": "Remote DB sync",
+  "remote-sync-tip": "Syncs your local database to connected SSH hosts when on. Off does not affect collecting remote usage locally."
 }

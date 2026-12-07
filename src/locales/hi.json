@@ -215,8 +215,6 @@
   "notice.remote-usage-list-failed": "दूरस्थ उपयोग स्रोतों की सूची नहीं मिल सकी। आखिरी आँकड़े दिख रहे हैं।",
   "notice.remote-usage-partial": "कुछ दूरस्थ उपयोग डेटा उपलब्ध नहीं है। आखिरी आँकड़े दिख रहे हैं।",
   "notice.leaderboard-url-invalid": "रैंकिंग का URL अमान्य है। सेटिंग देखें।",
-  "notice.local-manager-version-newer": "इस डिवाइस पर Tokens Manager का संस्करण {0} है और प्लगइन का संस्करण {1} है। प्लगइन अपडेट करें।",
-  "notice.remote-manager-version-newer": "{0} पर Tokens Manager का संस्करण {1} है और प्लगइन का संस्करण {2} है। प्लगइन अपडेट करें।",
   "notice.service-version-newer": "लीडरबोर्ड सर्वर का संस्करण {0} है और प्लगइन का संस्करण {1} है। प्लगइन अपडेट करें।",
   "notice.panel-view-save-failed": "चुना गया टैब सहेजा नहीं जा सका।",
   "notice.usage-refresh-failed": "आँकड़े रीफ़्रेश नहीं हो सके: {0}",
@@ -306,5 +304,7 @@
   "pose-run": "स्पोर्ट्स कार",
   "pose-walk": "तेज़ दौड़",
   "pose-idle": "हांफता हुआ",
-  "pose-flat": "निश्चल"
+  "pose-flat": "निश्चल",
+  "remote-sync-label": "रिमोट DB सिंक",
+  "remote-sync-tip": "चालू होने पर स्थानीय डेटाबेस को जुड़े SSH होस्ट से सिंक करता है। बंद होने से स्थानीय डेटा संग्रह प्रभावित नहीं होता।"
 }

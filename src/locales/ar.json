@@ -215,8 +215,6 @@
   "notice.remote-usage-list-failed": "تعذّر سرد مصادر الاستخدام البعيدة. تُعرض آخر الإحصاءات.",
   "notice.remote-usage-partial": "بعض بيانات الاستخدام البعيد غير متاحة. تُعرض آخر الإحصاءات.",
   "notice.leaderboard-url-invalid": "رابط لوحة المتصدرين غير صالح. راجع الإعدادات.",
-  "notice.local-manager-version-newer": "إصدار Tokens Manager على هذا الجهاز هو {0}، وإصدار الإضافة هو {1}. حدّث الإضافة.",
-  "notice.remote-manager-version-newer": "إصدار Tokens Manager على المضيف {0} هو {1}، وإصدار الإضافة هو {2}. حدّث الإضافة.",
   "notice.service-version-newer": "إصدار خادم لوحة الصدارة هو {0}، وإصدار الإضافة هو {1}. حدّث الإضافة.",
   "notice.panel-view-save-failed": "تعذّر حفظ علامة التبويب المحددة.",
   "notice.usage-refresh-failed": "تعذّر تحديث الإحصاءات: {0}",
@@ -306,5 +304,7 @@
   "pose-run": "في سيارة سباق",
   "pose-walk": "انطلاق سريع",
   "pose-idle": "يلهث",
-  "pose-flat": "خط مسطح"
+  "pose-flat": "خط مسطح",
+  "remote-sync-label": "مزامنة قاعدة البيانات البعيدة",
+  "remote-sync-tip": "يزامن قاعدة البيانات المحلية إلى مضيفي SSH المتصلين عند التفعيل. الإيقاف لا يؤثر على الجمع المحلي."
 }

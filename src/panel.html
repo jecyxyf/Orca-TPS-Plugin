@@ -432,6 +432,8 @@
     html:is(:lang(zh-CN), :lang(zh-TW)) .ladder-tabs { grid-template-columns: minmax(0, 1.2fr) repeat(3, minmax(0, 1fr)); }
     .ladder-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
     .ladder-control { min-height: 28px; padding: 4px 10px; border-radius: 10px; font-size: 12px; font-weight: 700; }
+    .ladder-login-btn { display: inline-flex; align-items: center; gap: 5px; flex: none; }
+    .ladder-login-icon { width: 14px; height: 14px; flex: none; display: block; }
     .ladder-secondary { color: var(--muted); background: var(--tag-bg); }
     .ladder-note { margin: 6px 0 0; color: var(--muted); font-size: 11px; }
     .ladder-notice p { margin: 0; }
@@ -491,6 +493,7 @@
     .ladder-status { margin: 8px 0 0; font-size: 12px; overflow-wrap: anywhere; }
     .ladder-status:empty, .ladder-mine:empty { display: none; }
     .ladder-identity { display: flex; justify-content: space-between; gap: 8px; align-items: center; min-width: 0; }
+    #ladder-sign-in .ladder-identity { justify-content: flex-start; flex-wrap: wrap; gap: 6px 8px; }
     .ladder-account-name { display: flex; align-items: center; gap: 9px; min-width: 0; min-height: 34px; }
     .ladder-avatar {
       display: inline-grid; place-items: center; flex: none; width: 22px; height: 22px;
@@ -903,6 +906,18 @@
     .war, .heat { padding: 10px 16px; }
     .war-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 3px; border-radius: 13px; background: color-mix(in srgb, var(--speed-bg) var(--record-card-opacity, 100%), transparent); }
     .war-controls { display: grid; gap: 6px; justify-items: start; min-width: 0; }
+    .war-controls-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-width: 0; }
+    .usage-remote-sync { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+    .usage-remote-sync-label { font-size: 11px; font-weight: 600; color: var(--tab-unselected, var(--muted)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .usage-sync-toggle { grid-area: auto; width: 28px; height: 24px; flex: none; }
+    .usage-sync-tip {
+      display: inline-grid; place-items: center; flex: none;
+      width: 16px; height: 16px; border-radius: 50%;
+      color: var(--icon-color, var(--muted)); opacity: .78; cursor: help;
+      transition: opacity .15s ease, color .15s ease;
+    }
+    .usage-sync-tip:hover { opacity: 1; color: var(--ink); }
+    .usage-sync-tip svg { width: 13px; height: 13px; display: block; }
     .war-period-tabs { width: 100%; min-width: 0; grid-template-columns: repeat(4, minmax(0, 1fr)); }
     .war-tab { min-width: 0; padding: 5px 4px; border: 0; border-radius: 10px; background: transparent; color: var(--tab-unselected, var(--muted)); font-size: 11px; font-weight: 650; cursor: pointer; }
     .war-period-tabs .war-tab { padding: 6px 4px; font-size: 13px; }
@@ -1267,7 +1282,12 @@
             <div id="ladder-sign-in" hidden>
               <div class="ladder-identity">
                 <p class="ladder-mine"><span data-i18n="signed-out-label"></span></p>
-                <button class="refresh ladder-control" id="ladder-login" type="button" aria-describedby="ladder-login-notice" disabled><span data-i18n="github-login"></span></button>
+                <button class="refresh ladder-control ladder-login-btn" id="ladder-login" type="button" aria-describedby="ladder-login-notice" disabled>
+                  <svg class="ladder-login-icon" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                    <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+                  </svg>
+                  <span data-i18n="github-login"></span>
+                </button>
               </div>
               <div class="ladder-note ladder-notice" id="ladder-login-notice" dir="auto">
                 <p class="ladder-notice-title"><span aria-hidden="true">ℹ️</span> <strong data-i18n="leaderboard-notice-title"></strong></p>
@@ -1391,21 +1411,35 @@
     <section class="panel-view" id="usage" role="tabpanel" aria-labelledby="tab-usage" tabindex="0" data-testid="usage-group" hidden>
       <section class="war" id="war" data-i18n-aria-label="usage-overview">
         <div class="war-controls">
-          <div class="war-tabs war-mode-tabs usage-mode-tabs" role="group" data-i18n-aria-label="usage-update-mode">
-            <button class="war-tab" type="button" data-usage-mode="calendar" aria-pressed="true"
-                    data-i18n-title="usage-update-daily" data-i18n-aria-label="usage-update-daily">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="3" y="4" width="18" height="17" rx="2"/>
-                <path d="M8 2v4M16 2v4M3 10h18"/>
-              </svg>
-            </button>
-            <button class="war-tab" type="button" data-usage-mode="hourly" aria-pressed="false"
-                    data-i18n-title="usage-update-hourly" data-i18n-aria-label="usage-update-hourly">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="9"/>
-                <path d="M12 7v5l3.2 2"/>
-              </svg>
-            </button>
+          <div class="war-controls-top">
+            <div class="war-tabs war-mode-tabs usage-mode-tabs" role="group" data-i18n-aria-label="usage-update-mode">
+              <button class="war-tab" type="button" data-usage-mode="calendar" aria-pressed="true"
+                      data-i18n-title="usage-update-daily" data-i18n-aria-label="usage-update-daily">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="17" rx="2"/>
+                  <path d="M8 2v4M16 2v4M3 10h18"/>
+                </svg>
+              </button>
+              <button class="war-tab" type="button" data-usage-mode="hourly" aria-pressed="false"
+                      data-i18n-title="usage-update-hourly" data-i18n-aria-label="usage-update-hourly">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9"/>
+                  <path d="M12 7v5l3.2 2"/>
+                </svg>
+              </button>
+            </div>
+            <div class="usage-remote-sync">
+              <span class="usage-remote-sync-label" id="usage-remote-sync-label" data-i18n="remote-sync-label"></span>
+              <button class="ladder-rank-toggle usage-sync-toggle" id="usage-remote-sync" data-testid="usage-remote-sync" type="button" role="switch" aria-checked="false"
+                      aria-labelledby="usage-remote-sync-label" data-i18n-title="remote-sync-tip" disabled><span aria-hidden="true"></span></button>
+              <span class="usage-sync-tip" id="usage-remote-sync-tip" role="img" tabindex="0" data-i18n-title="remote-sync-tip" data-i18n-aria-label="remote-sync-tip">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="8" cy="8" r="6.5"/>
+                  <path d="M8 7.2v3.6"/>
+                  <circle cx="8" cy="4.8" r=".6" fill="currentColor" stroke="none"/>
+                </svg>
+              </span>
+            </div>
           </div>
           <div class="war-tabs war-period-tabs" role="tablist" data-i18n-aria-label="usage-period">
             <button class="war-tab" type="button" role="tab" data-range="today" data-days="1" aria-selected="true" data-testid="range-today"><span data-localized-text></span></button>
@@ -2734,11 +2768,8 @@
         cancelAnimationFrame(usageFrame);
       }
       function renderVersionNotices() {
-        const { pluginVersion, managerVersions = [], serviceVersion } = versionStatus ?? {};
-        const notices = managerVersions.map(({ host, releaseVersion }) => host
-          ? t('notice.remote-manager-version-newer', host, releaseVersion, pluginVersion)
-          : t('notice.local-manager-version-newer', releaseVersion, pluginVersion));
-        if (serviceVersion) notices.push(t('notice.service-version-newer', serviceVersion, pluginVersion));
+        const { pluginVersion, serviceVersion } = versionStatus ?? {};
+        const notices = serviceVersion ? [t('notice.service-version-newer', serviceVersion, pluginVersion)] : [];
         const messages = notices.filter(Boolean).map(text => el('p', { text }));
         const container = byId('version-notices');
         container.replaceChildren(...messages);
@@ -2779,6 +2810,33 @@
           usageSummary = next;
           scheduleUsage();
         }));
+        const syncToggle = byId('usage-remote-sync');
+        let replicaSyncEnabled = false, replicaSyncBusy = false;
+        const renderReplicaSync = enabled => {
+          replicaSyncEnabled = enabled === true;
+          syncToggle.setAttribute('aria-checked', String(replicaSyncEnabled));
+          syncToggle.disabled = replicaSyncBusy;
+        };
+        subscriptions.push(bridge.on('tps.replica-sync.changed', next => {
+          if (!disposed && typeof next?.enabled === 'boolean') renderReplicaSync(next.enabled);
+        }));
+        void bridge.request('tps.replica-sync', undefined, { signal: lifetime.signal, timeoutMs: 5000 }).then(next => {
+          if (!disposed) renderReplicaSync(next?.enabled === true);
+        }).catch(() => {
+          if (!disposed) renderReplicaSync(false);
+        });
+        syncToggle.addEventListener('click', async () => {
+          if (disposed || replicaSyncBusy) return;
+          replicaSyncBusy = true;
+          syncToggle.disabled = true;
+          try {
+            const next = await bridge.request('tps.replica-sync', { enabled: !replicaSyncEnabled }, { signal: lifetime.signal, timeoutMs: 5000 });
+            if (!disposed && typeof next?.enabled === 'boolean') replicaSyncEnabled = next.enabled;
+          } catch {} finally {
+            replicaSyncBusy = false;
+            if (!disposed) renderReplicaSync(replicaSyncEnabled);
+          }
+        }, listen);
         if (typeof window.orca.on === 'function') {
           subscriptions.push(window.orca.on('theme', theme => {
             if (disposed || !['light', 'dark'].includes(theme?.colorScheme)) return;

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const panelPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'panel.html');
 
-test('version notices identify newer managers and the leaderboard server above every tab', async () => {
+test('version notices identify a newer leaderboard server above every tab', async () => {
   const [html, dictionary] = await Promise.all([
     readFile(panelPath, 'utf8'),
     readFile(new URL('../src/locales/en.json', import.meta.url), 'utf8').then(JSON.parse)
@@ -22,20 +22,22 @@ test('version notices identify newer managers and the leaderboard server above e
   `)(() => container, (_tag, { text }) => text, (key, ...values) =>
     dictionary[key].replace(/\{(\d+)\}/g, (_, index) => values[index]));
 
-  render({
-    pluginVersion: '1.6.8',
-    managerVersions: [{ host: '', releaseVersion: '1.6.9' }, { host: 'dev', releaseVersion: '1.6.10' }],
-    serviceVersion: '1.7.0'
-  });
+  render({ pluginVersion: '1.6.9', serviceVersion: '1.7.0' });
   assert.equal(container.hidden, false);
   assert.deepEqual(container.messages, [
-    'This computer’s Tokens Manager is version 1.6.9 and the plugin is 1.6.8. Update the plugin.',
-    'The Tokens Manager on dev is version 1.6.10 and the plugin is 1.6.8. Update the plugin.',
-    'The leaderboard server is version 1.7.0 and the plugin is 1.6.8. Update the plugin.'
+    'The leaderboard server is version 1.7.0 and the plugin is 1.6.9. Update the plugin.'
   ]);
-  render({ pluginVersion: '1.6.8', managerVersions: [] });
+  render({ pluginVersion: '1.6.9', serviceVersion: null });
   assert.equal(container.hidden, true);
   assert.deepEqual(container.messages, []);
+});
+
+test('personal stats places a default-off Remote DB sync toggle with tooltip icon beside the mode switch', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  assert.match(html, /class="war-controls-top"[\s\S]*?data-usage-mode="hourly"[\s\S]*?id="usage-remote-sync"[^>]+role="switch"[^>]+aria-checked="false"[^>]+data-i18n-title="remote-sync-tip"[\s\S]*?id="usage-remote-sync-tip"[^>]+data-i18n-title="remote-sync-tip"/);
+  assert.match(html, /id="ladder-sign-in"[\s\S]*?id="ladder-login"[\s\S]*?class="ladder-login-icon"[\s\S]*?data-i18n="github-login"/);
+  assert.match(html, /bridge\.request\('tps\.replica-sync'/);
+  assert.match(html, /bridge\.on\('tps\.replica-sync\.changed'/);
 });
 
 test('upload failures keep an accessible reason without a visible notice', async () => {
@@ -189,7 +191,9 @@ test('Personal Stats and the Leaderboard show calendar mode first and select it 
   assert.deepEqual([...toolbar.matchAll(/data-usage-mode="([^"]+)" aria-pressed="([^"]+)"/g)]
     .map(match => match.slice(1)), expectedModes);
   assert.match(toolbar, /usage-mode-tabs/);
-  assert.equal((toolbar.match(/<svg\b/g) ?? []).length, 2);
+  const modeTabs = /class="war-tabs war-mode-tabs usage-mode-tabs"[\s\S]*?<\/div>/.exec(toolbar)?.[0] ?? '';
+  assert.equal((modeTabs.match(/<svg\b/g) ?? []).length, 2);
+  assert.equal((toolbar.match(/<svg\b/g) ?? []).length, 3);
   const warTotals = /<div class="war-totals">([\s\S]*?)<\/div>\s*<\/section>/.exec(html)?.[1] ?? '';
   assert.equal((warTotals.match(/class="war-stat-icon\b/g) ?? []).length, 3);
   assert.doesNotMatch(warTotals, /class="war-label"/);

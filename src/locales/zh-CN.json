@@ -215,8 +215,6 @@
   "notice.remote-usage-list-failed": "暂时无法枚举远端用量来源，保留上次统计。",
   "notice.remote-usage-partial": "部分远端用量暂不可读，保留上次统计。",
   "notice.leaderboard-url-invalid": "天梯榜地址无效，请检查配置。",
-  "notice.local-manager-version-newer": "本机 Tokens 管家版本为 {0}，当前插件为 {1}。请更新插件。",
-  "notice.remote-manager-version-newer": "远程主机 {0} 的 Tokens 管家版本为 {1}，当前插件为 {2}。请更新插件。",
   "notice.service-version-newer": "天梯榜服务版本为 {0}，当前插件为 {1}。请更新插件。",
   "notice.panel-view-save-failed": "未能保存面板分栏。",
   "notice.usage-refresh-failed": "统计刷新失败：{0}",
@@ -306,5 +304,7 @@
   "pose-run": "坐在跑车上",
   "pose-walk": "狂奔",
   "pose-idle": "喘息",
-  "pose-flat": "躺平"
+  "pose-flat": "躺平",
+  "remote-sync-label": "远程数据同步",
+  "remote-sync-tip": "开启后将本机数据库同步到已连接的 SSH 主机；关闭时不影响拉取远程数据到本地。"
 }

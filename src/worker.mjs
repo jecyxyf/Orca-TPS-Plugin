@@ -36,7 +36,6 @@ export default async function activate(orca) {
   let serviceVersion;
   const versionStatus = () => ({
     pluginVersion,
-    managerVersions: [],
     serviceVersion: serviceVersion ?? null
   });
   const publishVersions = () => {
@@ -64,7 +63,13 @@ export default async function activate(orca) {
     return result;
   }
   registrations.push(orca.panels.handle('tps.summary', client.summary),
-    orca.panels.handle('tps.timezone', setTimeZone));
+    orca.panels.handle('tps.timezone', setTimeZone),
+    orca.panels.handle('tps.replica-sync', async payload => {
+      if (typeof payload?.enabled !== 'boolean') return { enabled: client.replicaSyncEnabled() };
+      const result = await client.setReplicaSyncEnabled(payload.enabled);
+      try { orca.panels.post('tps.replica-sync.changed', { enabled: result.enabled }); } catch {}
+      return result;
+    }));
   if (orca.settings?.onDidChange) registrations.push(orca.settings.onDidChange(({ key }) => {
     if (key === 'timeZone') void Promise.resolve(setZoneFromSettings()).then(client.setTimeZone).catch(() => {});
     if (key === 'replicaHosts') void client.setReplicaHosts().catch(() => {});
