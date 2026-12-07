@@ -1,4 +1,4 @@
-import { HOUR_MS, USAGE_COUNTER, usageCounterTokens } from './leaderboard_stats.mjs';
+import { countUsageRecord, emptyUsageCounters, HOUR_MS, USAGE_COUNTER, usageCounterTokens } from './leaderboard_stats.mjs';
 
 const WINDOWS = [['today', 1], ['week', 7], ['month', 30], ['year', 365]];
 const ROW_LIMIT = 30;
@@ -46,6 +46,48 @@ export function makePersonalPacket(db, publishedAt) {
   }
   return { deviceGuid: db.deviceGuid, publishedAt, timeZone: calendar.timeZone,
     days: db.buckets(0, oldest), hours: db.buckets(1, oldest), maxima: [...maxima.values()] };
+}
+
+// Hourly aggregates can only move intact when both time zones share the hour boundaries.
+export function inStatisticsTimeZone(source, calendar) {
+  if (source.calendar.timeZone === calendar.timeZone) return source;
+  const hours = new Map(), days = new Map(), split = new Map();
+  const dimensions = ({ project, provider, model }) => [project, provider, model];
+  function add(map, row, at) {
+    const key = JSON.stringify([row.day, at, ...dimensions(row)]);
+    if (!map.has(key)) map.set(key, { ...row, at, counters: emptyUsageCounters() });
+    const target = map.get(key).counters;
+    for (let i = 0; i < target.length; i++) target[i] += row.counters[i];
+  }
+  function rebucket(row, start) {
+    const hour = calendar.hour(start);
+    const projected = { ...row, day: calendar.day(start) };
+    add(hours, projected, hour);
+    add(days, projected, 0);
+  }
+
+  let firstSplit = Infinity;
+  for (const row of source.buckets(1)) {
+    if (calendar.hour(row.at) === calendar.hour(row.at + HOUR_MS - 1)) rebucket(row, row.at);
+    else {
+      split.set(JSON.stringify([row.at, ...dimensions(row)]), { row, counted: emptyUsageCounters() });
+      firstSplit = Math.min(firstSplit, row.at);
+    }
+  }
+  if (split.size) {
+    for (const record of source.details(firstSplit)) {
+      const project = record.cwd ?? record.project ?? '';
+      const model = record.model ?? '';
+      const hour = source.calendar.hour(record.completedAt);
+      const data = split.get(JSON.stringify([hour, project, record.provider, model]));
+      if (!data) continue;
+      countUsageRecord(data.counted, record);
+      rebucket({ project, provider: record.provider, model, counters: countUsageRecord(emptyUsageCounters(), record) }, record.completedAt);
+    }
+    if ([...split.values()].some(({ row, counted }) => row.counters.some((expected, i) =>
+      Math.abs(expected - counted[i]) > Number.EPSILON * Math.max(1, Math.abs(expected)) * 32))) return;
+  }
+  return { ...source, calendar, buckets: (kind, from = '') => [...(kind === 0 ? days : hours).values()].filter(row => row.day >= from) };
 }
 
 function group(rows) {

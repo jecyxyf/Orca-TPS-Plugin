@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "tps-plugin",
   "name": "TPS Plugin",
-  "version": "1.6.8+1",
-  "description": "Track request speed in Orca, combine personal token usage from local and SSH workspaces, and join a live cross-device leaderboard with GitHub.",
+  "version": "1.6.9",
+  "description": "Track request speed in Orca, collect local and SSH usage into SQLite, and join a live cross-device leaderboard with GitHub.",
   "author": {
     "name": "jecyxyf",
     "url": "https://github.com/jecyxyf"
@@ -68,6 +68,14 @@
         "type": "string",
         "default": "",
         "maxLength": 100
+      },
+      {
+        "key": "replicaHosts",
+        "title": "Token database replica hosts",
+        "description": "Comma-separated names or SSH IDs of already connected Orca hosts. Each selected host receives a full read-only copy of your usage database.",
+        "type": "string",
+        "default": "",
+        "maxLength": 1024
       }
     ],
     "statusBarItems": [

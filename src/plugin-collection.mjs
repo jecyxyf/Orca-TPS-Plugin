@@ -1,0 +1,386 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { openRemoteCollector, transferFile, transferId } from './collection-transport.mjs';
+import { legacyDatabasePath, openPluginDatabase, pluginDatabasePath, readRemoteDeviceCache } from './database.mjs';
+import { HarnessParser, enrichChannelRecords } from './harness_parser.mjs';
+import { harnessFamily } from './harnesses.mjs';
+import { createLeaderboardReporter } from './leaderboard-reporter.mjs';
+import { HOUR_MS, leaderboardPacketFromPersonal, makeLeaderboardPacket, validInstallationId } from './leaderboard_stats.mjs';
+import { sourceMessage } from './locales.mjs';
+import { MESSAGE, TOKENS_ROOT } from './orca_connection.mjs';
+import { calendarFor, inStatisticsTimeZone, makePersonalPacket, mergePersonalPackets, RETENTION_DAYS } from './personal_stats.mjs';
+import { createConnectedSshLookup } from './remote-channel.mjs';
+import { createReplicaSync } from './sqlite-replica.mjs';
+
+const PRIMARY_KEY = 'tps:database-primary';
+const REMOTE_DISCOVERY_MS = 15_000;
+const DAY_MS = 24 * HOUR_MS;
+const cutoffFor = (view, at) => Date.parse(view.calendar.dayAgo(at, RETENTION_DAYS - 1)) - DAY_MS;
+const sourceAddress = ({ host, port, username }) => JSON.stringify([host.toLowerCase(), port, username]);
+
+function collectRoots(targets, platform) {
+  const api = platform === 'win32' ? path.win32 : path.posix;
+  const roots = {};
+  for (const { sessions } of targets) for (const { provider, dbPath, transcriptPath } of sessions ?? []) {
+    const family = harnessFamily(provider);
+    const file = family === 'opencode' ? dbPath : transcriptPath;
+    if (typeof file !== 'string' || !api.isAbsolute(file) || !['codex', 'claude', 'opencode', 'pi', 'antigravity'].includes(family)) continue;
+    const folder = family === 'opencode' ? file : api.resolve(file, family === 'antigravity' ? '../../../..' : '..');
+    roots[family] ??= [];
+    if (!roots[family].includes(folder) && roots[family].length < 32) roots[family].push(folder);
+  }
+  return roots;
+}
+
+export async function createPluginCollection(orca, {
+  endpoint, root = TOKENS_ROOT, deviceGuid, initialZone, releaseVersion, clock = Date.now,
+  fetcher = fetch, lookup = createConnectedSshLookup(orca), openRemote = openRemoteCollector,
+  copy = transferFile, parser = new HarnessParser(), scanEvery = 1000, replicaEvery = 3000,
+  onChange = () => {}, onServerVersion = () => {}
+}) {
+  let owner = await orca.storage.get(PRIMARY_KEY);
+  if (!validInstallationId(owner)) {
+    owner = randomUUID();
+    await orca.storage.set(PRIMARY_KEY, owner);
+  }
+  let timeZone;
+  try { timeZone = calendarFor(initialZone || undefined).timeZone; }
+  catch { timeZone = calendarFor().timeZone; }
+  const db = openPluginDatabase(root, { owner, deviceGuid, timeZone, now: clock });
+  const abort = new AbortController();
+  const { signal } = abort;
+  const peers = new Map();
+  const byDevice = new Map();
+  const tasks = new Set();
+  const listeners = new Set();
+  const advance = new Map();
+  const local = { guid: db.deviceGuid, platform: process.platform };
+  let selected = [], replicaNames = new Set(), nextDiscovery = 0, discovery, roundTimer, running = false;
+  let summary, status, uploaded;
+  let localProgress = { done: 0, total: 0 };
+  const user = { localClient: true };
+  const labels = new Map();
+  const channelCache = new Map();
+
+  const reporter = createLeaderboardReporter({ clock, fetcher, releaseVersion, connection: {
+    localClients: () => [user],
+    hasAccount: accountId => user.accountId === accountId,
+    reply: (_peer, message) => reportEvent(message),
+    broadcast: reportEvent
+  } });
+
+  function reportEvent(message) {
+    switch (message.type) {
+      case MESSAGE.intervals: onServerVersion(message.serverReleaseVersion); break;
+      case MESSAGE.uploaded: uploaded = message.at; notify(); break;
+      case MESSAGE.uploadState: status = message; notify(); break;
+    }
+  }
+
+  const notify = () => { for (const listener of listeners) listener(); };
+
+  function log(scope, error) {
+    if (!signal.aborted) orca.log?.('TPS ' + scope + ': ' + (error?.message || 'unavailable'));
+  }
+
+  function track(job) {
+    tasks.add(job);
+    void job.finally(() => tasks.delete(job)).catch(() => {});
+    return job;
+  }
+
+  function latest(guid) {
+    return advance.get(guid) ?? db.setting('published:' + guid, 0);
+  }
+
+  function scanned(guid) {
+    const stamp = Math.max(clock(), latest(guid) + 1);
+    advance.set(guid, stamp);
+    // Preserve monotonic publication across reloads independently of the replica revision.
+    db.saveSetting('published:' + guid, stamp);
+    if (!summary && guid === local.guid) publishRound();
+  }
+
+  async function scanLocal() {
+    if (!db.view(local.guid)) {
+      db.importHistory(local.guid, legacyDatabasePath(root), local.platform, legacyDatabasePath(root, 'daily.db'));
+      db.register(local.guid, local.platform);
+    }
+    const view = db.view(local.guid);
+    const at = clock();
+    const roots = collectRoots(selected.filter(target => !target.executionHostId), local.platform);
+    for await (const { key, stamp, records } of parser.readSince(cutoffFor(view, at), {
+      signal, roots, needsRead: source => view.sourceStamp(source.key) !== source.stamp,
+      progress: value => { localProgress = value; }
+    })) view.commitSource(key, stamp, records, at);
+    signal.throwIfAborted();
+    db.finishScan(at);
+    scanned(local.guid);
+  }
+
+  async function importRemote(peer, identity) {
+    if (!identity.hasHistory || db.setting('imported:' + peer.guid)) return;
+    const key = transferId();
+    const directory = await mkdtemp(path.join(tmpdir(), 'orca-tps-history-'));
+    try {
+      const localFile = path.join(directory, 'tpslugin.db');
+      const remote = await peer.collector.request('history', { key });
+      await copy(peer.destination, 'get', localFile, remote.filename, signal);
+      if (remote.daily) await copy(peer.destination, 'get', path.join(directory, 'daily.db'), remote.daily, signal);
+      signal.throwIfAborted();
+      db.importHistory(peer.guid, localFile, peer.platform);
+    } finally {
+      await peer.collector.request('release', { key }).catch(() => {});
+      await rm(directory, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async function connect(peer) {
+    const collector = await openRemote(peer.destination, { signal });
+    if (signal.aborted || peers.get(peer.key) !== peer) {
+      await collector.close();
+      throw new Error('Collection closed');
+    }
+    peer.collector = collector;
+    const identity = await collector.request('identify');
+    if (!validInstallationId(identity.guid) || !['linux', 'darwin', 'win32'].includes(identity.platform)) {
+      throw new Error('Remote device identity is unavailable');
+    }
+    peer.guid = identity.guid;
+    peer.platform = identity.platform;
+    const existing = byDevice.get(peer.guid);
+    if (peer.guid === local.guid || existing && existing !== peer && !existing.collector?.closed) {
+      await collector.close();
+      peer.duplicate = true;
+      return;
+    }
+    byDevice.set(peer.guid, peer);
+    await importRemote(peer, identity);
+    if (db.setting('archive:' + peer.guid) && !db.setting('imported:' + peer.guid)) {
+      await collector.close();
+      peer.retryAt = clock() + REMOTE_DISCOVERY_MS;
+      return;
+    }
+    db.register(peer.guid, peer.platform);
+    await collector.request('seed', { entries: db.view(peer.guid).cursors() });
+  }
+
+  async function scanRemote(peer) {
+    try {
+      if (!peer.collector || peer.collector.closed) await connect(peer);
+      if (!peer.collector || peer.collector.closed || peer.duplicate) return;
+      const view = db.view(peer.guid);
+      const at = clock();
+      const routes = new Set(peer.routes.flatMap(({ id, aliases }) => [id, ...aliases]));
+      const matching = selected.filter(target => routes.has(target.executionHostId) || labels.get(target.executionHostId)?.guid === peer.guid);
+      const roots = collectRoots(matching, peer.platform);
+      let records = [];
+      await peer.collector.request('scan', { cutoff: cutoffFor(view, at), roots }, event => {
+        if (event.records) records.push(...event.records);
+        if (event.unit) {
+          view.commitSource(event.unit.key, event.unit.stamp, records, at);
+          records = [];
+        }
+      });
+      db.finishScan(at);
+      scanned(peer.guid);
+    } catch (error) {
+      await peer.collector?.close();
+      peer.retryAt = clock() + 3000;
+      log('SSH', error);
+    }
+  }
+
+  async function discover() {
+    const online = await lookup(signal);
+    signal.throwIfAborted();
+    const byAddress = new Map();
+    for (const route of online) {
+      const address = sourceAddress(route.destination);
+      if (!byAddress.has(address)) byAddress.set(address, []);
+      byAddress.get(address).push(route);
+    }
+    labels.clear();
+    for (const [key, routes] of byAddress) {
+      const peer = peers.get(key) ?? { key, destination: routes[0].destination };
+      peer.routes = routes;
+      peers.set(key, peer);
+      for (const route of routes) for (const label of [route.id, ...route.aliases]) labels.set(label, peer);
+    }
+    for (const [key, peer] of peers) if (!byAddress.has(key)) {
+      peers.delete(key);
+      if (byDevice.get(peer.guid) === peer) byDevice.delete(peer.guid);
+      if (peer.collector) track(peer.collector.close());
+    }
+  }
+
+  function startScan(peer, run) {
+    if (peer.job || (peer.retryAt ?? 0) > clock()) return;
+    if (peer.duplicate) {
+      const active = byDevice.get(peer.guid);
+      if (peer.guid === local.guid || active?.collector && !active.collector.closed) return;
+      peer.duplicate = false;
+    }
+    const job = run().catch(error => log('database', error)).finally(() => { peer.job = undefined; });
+    peer.job = track(job);
+  }
+
+  function tick() {
+    if (signal.aborted) return;
+    startScan(local, scanLocal);
+    for (const peer of peers.values()) startScan(peer, () => scanRemote(peer));
+    if (!discovery && clock() >= nextDiscovery) {
+      nextDiscovery = clock() + REMOTE_DISCOVERY_MS;
+      discovery = track(discover().catch(error => log('SSH discovery', error)).finally(() => { discovery = undefined; }));
+    }
+  }
+
+  function publishRound() {
+    clearTimeout(roundTimer);
+    if (signal.aborted) return;
+    roundTimer = setTimeout(publishRound, reporter.intervals.personalMs);
+    roundTimer.unref?.();
+    const now = clock();
+    const accountId = reporter.accountId;
+    const sources = [];
+    const reports = [];
+    for (const guid of db.devices()) {
+      const publishedAt = latest(guid);
+      if (!publishedAt) continue;
+      const oldAccount = db.setting('account:' + guid);
+      if (accountId && guid !== local.guid && oldAccount && oldAccount !== accountId) continue;
+      const view = inStatisticsTimeZone(db.view(guid), db.calendar);
+      if (!view) continue;
+      sources.push(makePersonalPacket(view, publishedAt));
+      if (accountId) reports.push(makeLeaderboardPacket(view, accountId, publishedAt));
+    }
+    for (const archive of db.archived()) {
+      if (archive.timeZone !== db.calendar.timeZone) continue;
+      if (accountId) {
+        const relays = db.archiveRelays(archive.deviceGuid);
+        const previous = relays[accountId];
+        if (!archive.ranking && Object.keys(relays).length && !previous) continue;
+        const matchingRelay = previous?.publishedAt === archive.publishedAt && previous.timeZone === archive.timeZone ? previous : null;
+        const report = archive.ranking ?? matchingRelay ?? leaderboardPacketFromPersonal(archive, accountId);
+        if (!report || report.accountId && report.accountId !== accountId) continue;
+        reports.push({ ...report, accountId });
+      }
+      sources.push(archive);
+    }
+    const value = mergePersonalPackets(sources, db.calendar.timeZone, now);
+    if (JSON.stringify(value) !== JSON.stringify(summary)) {
+      summary = value;
+      onChange(value);
+    }
+    if (accountId) track(reporter.upload(reports));
+  }
+
+  const replicas = createReplicaSync({
+    filename: pluginDatabasePath(root), every: replicaEvery, copy,
+    getRevision: () => db.setting('revision', 0),
+    targets() {
+      const matched = new Map();
+      for (const name of replicaNames) {
+        const present = [...peers.values()].filter(peer => peer.routes.some(route => name === route.id || name === route.name));
+        if (present.length !== 1) continue;
+        const peer = byDevice.get(present[0].guid);
+        if (peer?.collector && !peer.collector.closed) matched.set(peer.guid, { id: peer.guid, route: peer.destination, collector: peer.collector });
+      }
+      return [...matched.values()];
+    },
+    onError: (_, error) => log('replica', error)
+  });
+
+  async function read(target) {
+    const peer = target.executionHostId ? labels.get(target.executionHostId) : local;
+    const connection = peer && byDevice.get(peer.guid);
+    const view = peer && db.view(peer.guid);
+    if (!view) return { session: null, warnings: [sourceMessage(peer === local ? 'notice.channel-empty' : 'notice.remote-read-failed')] };
+    const sessions = target.sessions ?? [];
+    const records = view.channelDetails(target.worktreePath, sessions);
+    const signature = JSON.stringify([records, sessions]);
+    let cached = channelCache.get(target.key);
+    if (!cached || cached.signature !== signature || clock() - cached.at >= 1000) {
+      if (channelCache.size >= 64) channelCache.delete(channelCache.keys().next().value);
+      const at = clock();
+      const enriched = peer === local ? enrichChannelRecords(records, sessions)
+        : connection?.collector && !connection.collector.closed
+          ? connection.collector.request('enrich', { records, sessions })
+          : Promise.resolve(records);
+      cached = { signature, at, records: enriched.catch(() => records) };
+      channelCache.set(target.key, cached);
+    }
+    return { session: { id: 'channel:' + target.worktreeId, title: target.title, provider: 'channel', updatedAt: cached.at,
+      records: (await cached.records).map(({ cwd, project, sessionId, ...record }) => record) }, warnings: [] };
+  }
+
+  try {
+    const cached = await readRemoteDeviceCache(root, { migrate: false });
+    for (const packet of cached.personal.values()) db.retainArchive(packet, cached.relays.get(packet.deviceGuid));
+    await setReplicaHosts();
+    reporter.initialize(db, endpoint);
+    reporter.configure(db);
+  } catch (error) {
+    await replicas.close();
+    db.close();
+    throw error;
+  }
+
+  async function setReplicaHosts() {
+    const value = await orca.settings?.get('replicaHosts');
+    replicaNames = new Set(typeof value === 'string' ? value.split(',').map(name => name.trim()).filter(Boolean) : []);
+  }
+
+  const configuration = setInterval(() => reporter.configure(db), 1000);
+  let scanning;
+  return {
+    start() {
+      if (running) return;
+      running = true;
+      tick();
+      if (scanEvery > 0) scanning = setInterval(tick, scanEvery);
+      scanning?.unref?.();
+      publishRound();
+    },
+    read, tick, setReplicaHosts,
+    setTargets(value) { selected = value ?? []; },
+    summary: () => summary ?? { updatedAt: null, timeZone: db.calendar.timeZone, progress: localProgress },
+    setTimeZone(value) {
+      try {
+        const chosen = calendarFor(value || undefined);
+        if (db.devices().some(guid => !inStatisticsTimeZone(db.view(guid), chosen))) {
+          return { ok: false, timeZone: db.calendar.timeZone };
+        }
+        db.setTimeZone(chosen.timeZone);
+        publishRound();
+        return { ok: true, timeZone: db.calendar.timeZone };
+      } catch { return { ok: false, timeZone: db.calendar.timeZone }; }
+    },
+    setCredential(value) {
+      reporter.setCredential(user, { endpoint, ...value }, db);
+      if (!reporter.accountId) { uploaded = status = undefined; notify(); }
+      publishRound();
+    },
+    upload() {
+      if (!reporter.accountId) return false;
+      publishRound();
+      return true;
+    },
+    lastUploaded: () => uploaded,
+    uploadStatus: () => status,
+    onUploadState(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    async close() {
+      abort.abort();
+      clearInterval(scanning);
+      clearInterval(configuration);
+      clearTimeout(roundTimer);
+      reporter.close();
+      try {
+        const closing = [...peers.values()].map(peer => peer.collector?.close());
+        await Promise.allSettled([...closing, replicas.close(), ...tasks]);
+      } finally { db.close(); }
+    }
+  };
+}

@@ -9,14 +9,14 @@ import { openLocalUsageDb } from './local-usage-db.mjs';
 import { localUsageDatabasePath } from './harnesses.mjs';
 import { startLeaderboard } from './leaderboard.mjs';
 import { compareReleaseVersions, releaseVersionFromManifest, validInstallationId } from './leaderboard_stats.mjs';
-import { createTokensManagerClient } from './tokens-manager-client.mjs';
+import { createPluginCollection } from './plugin-collection.mjs';
 
 const PANEL_VIEW_KEY = 'panel-view';
 const PANEL_VIEWS = new Set(['current-data', 'usage', 'leaderboard']);
 
 const INSTALLATION_KEY = 'leaderboard:installation-id';
 const pluginVersion = releaseVersionFromManifest(manifest.version);
-let controller, manager, stopLeaderboard, stopPanelView, db, locales;
+let controller, collection, stopLeaderboard, stopPanelView, db, locales;
 let registrations = [];
 
 export default async function activate(orca) {
@@ -33,11 +33,10 @@ export default async function activate(orca) {
   stopPanelView = registerPanelView(orca, language.t);
   const localEnv = await readFile(new URL('../.env.leaderboard.local', import.meta.url), 'utf8').catch(() => '');
   const endpoint = process.env.ORCA_TPS_LEADERBOARD_URL || parseEnv(localEnv).ORCA_TPS_LEADERBOARD_URL || 'https://itps8.com';
-  const managerVersions = new Map();
   let serviceVersion;
   const versionStatus = () => ({
     pluginVersion,
-    managerVersions: [...managerVersions.values()],
+    managerVersions: [],
     serviceVersion: serviceVersion ?? null
   });
   const publishVersions = () => {
@@ -51,15 +50,8 @@ export default async function activate(orca) {
   }
   registrations.push(orca.panels.handle('tps.versions', versionStatus));
   const setZoneFromSettings = () => orca.settings?.get('timeZone').catch(() => undefined);
-  const client = manager = await createTokensManagerClient(orca, {
+  const client = collection = await createPluginCollection(orca, {
     endpoint, deviceGuid, initialZone: await setZoneFromSettings(), releaseVersion: pluginVersion,
-    onManagerVersion({ host, name, releaseVersion }) {
-      const newerVersion = compareReleaseVersions(releaseVersion, pluginVersion) === 1 ? releaseVersion : undefined;
-      if (managerVersions.get(host)?.releaseVersion === newerVersion) return;
-      if (newerVersion) managerVersions.set(host, { host: name || host, releaseVersion: newerVersion });
-      else managerVersions.delete(host);
-      publishVersions();
-    },
     onServerVersion: updateServiceVersion,
     onChange(summary) {
       try { orca.panels.post('tps.usage.changed', summary); } catch {}
@@ -68,13 +60,14 @@ export default async function activate(orca) {
   async function setTimeZone(input) {
     const requested = typeof input === 'string' ? input : input?.timeZone;
     const result = await client.setTimeZone(requested);
-    await orca.settings?.set('timeZone', requested || '');
+    if (result.ok) await orca.settings?.set('timeZone', requested || '');
     return result;
   }
   registrations.push(orca.panels.handle('tps.summary', client.summary),
     orca.panels.handle('tps.timezone', setTimeZone));
   if (orca.settings?.onDidChange) registrations.push(orca.settings.onDidChange(({ key }) => {
     if (key === 'timeZone') void Promise.resolve(setZoneFromSettings()).then(client.setTimeZone).catch(() => {});
+    if (key === 'replicaHosts') void client.setReplicaHosts().catch(() => {});
   }));
   controller = createTpsController(orca, {
     cache: createChannelCache(db), locales: language,
@@ -91,6 +84,7 @@ export default async function activate(orca) {
       onServiceVersion: updateServiceVersion
     });
   } catch { orca.log(language.t('notice.leaderboard-url-invalid')); }
+  client.start();
 }
 
 function registerPanelView(orca, t) {
@@ -120,8 +114,8 @@ export async function deactivate() {
   registrations = [];
   controller?.stop();
   controller = undefined;
-  const closings = [locales?.flush(), stopPanelView?.(), stopLeaderboard?.(), manager?.close()];
-  locales = stopPanelView = stopLeaderboard = manager = undefined;
+  const closings = [locales?.flush(), stopPanelView?.(), stopLeaderboard?.(), collection?.close()];
+  locales = stopPanelView = stopLeaderboard = collection = undefined;
   const database = db;
   db = undefined;
   try { await Promise.allSettled(closings); }

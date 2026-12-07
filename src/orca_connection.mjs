@@ -330,14 +330,31 @@ export async function bridgeOrca(root, entry) {
   process.stdin.destroy();
 }
 
-const shellQuote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+export const shellQuote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
-export function launchSsh(destination, token, bootstrap) {
-  const { host, port, username, alias, directory } = destination;
+export function sshConnectionArgs(destination) {
+  const { host, port, username, alias } = destination;
   if (typeof host !== 'string' || !/^[a-z\d:][a-z\d.:-]*$/i.test(host) ||
     typeof username !== 'string' || !/^[a-z\d_][a-z\d_.-]*$/i.test(username) ||
     !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('ssh');
   const configHost = typeof alias === 'string' && /^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u.test(alias) ? alias : host;
+  const options = ['BatchMode=yes', 'StrictHostKeyChecking=yes', 'UpdateHostKeys=no',
+    'ClearAllForwardings=yes', 'ForwardAgent=no', 'ForwardX11=no', 'PermitLocalCommand=no',
+    'ControlMaster=no', 'ControlPath=none', 'RemoteCommand=none', 'ConnectTimeout=5', 'ServerAliveInterval=15'];
+  return [...options.flatMap(option => ['-o', option]), '-o', 'HostName=' + host,
+    '-o', 'Port=' + port, '-o', 'User=' + username, configHost];
+}
+
+export function openSshProgram(name) {
+  if (process.platform !== 'win32') return { binary: name };
+  const SystemRoot = process.env.SystemRoot || 'C:\\Windows';
+  return { binary: path.join(SystemRoot, 'System32', 'OpenSSH', name + '.exe'),
+    env: { ...process.env, SystemRoot, USERPROFILE: homedir(),
+      ProgramData: process.env.ProgramData || path.join(path.parse(SystemRoot).root, 'ProgramData') } };
+}
+
+export function launchSsh(destination, token, bootstrap) {
+  const { directory } = destination;
   const prefix = '@TPS:' + token + ':';
   const checkNode = "require('node:sqlite');if(!require('node:zlib').zstdDecompressSync)process.exit(1)";
   // Non-interactive SSH may skip the shell profile that normally adds Node to PATH.
@@ -350,20 +367,13 @@ export function launchSsh(destination, token, bootstrap) {
     'done',
     'echo ' + prefix + 'node'
   ].join('\n');
-  const options = ['BatchMode=yes', 'StrictHostKeyChecking=yes', 'UpdateHostKeys=no',
-    'ClearAllForwardings=yes', 'ForwardAgent=no', 'ForwardX11=no', 'PermitLocalCommand=no',
-    'ControlMaster=no', 'ControlPath=none', 'RemoteCommand=none', 'ConnectTimeout=5', 'ServerAliveInterval=15'];
-  let binary = 'ssh', env;
-  if (process.platform === 'win32') {
-    const SystemRoot = process.env.SystemRoot || 'C:\\Windows';
-    binary = path.join(SystemRoot, 'System32', 'OpenSSH', 'ssh.exe');
-    // The plugin worker can omit Windows variables OpenSSH needs even with an absolute executable path.
-    env = { ...process.env, SystemRoot, USERPROFILE: homedir(),
-      ProgramData: process.env.ProgramData || path.join(path.parse(SystemRoot).root, 'ProgramData') };
-  }
-  return spawn(binary, ['-T', ...options.flatMap(option => ['-o', option]),
-    '-o', 'HostName=' + host, '-p', String(port), '-l', username, configHost, 'sh -c ' + shellQuote(script)
-  ], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  return launchSshCommand(destination, script);
+}
+
+export function launchSshCommand(destination, script, { signal, stderr = 'ignore' } = {}) {
+  const { binary, env } = openSshProgram('ssh');
+  return spawn(binary, ['-T', ...sshConnectionArgs(destination), 'sh -c ' + shellQuote(script)],
+    { env, signal, windowsHide: true, stdio: ['pipe', 'pipe', stderr] });
 }
 
 async function runInstalledBridge(readRelease, compareVersions, verify, digest) {

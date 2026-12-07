@@ -16,7 +16,7 @@ const localHost = '';
 const timezoneKey = 'tokens-manager:timezone';
 const SSH_DISCOVERY_MS = 15_000;
 const managerFiles = [
-  'database.mjs', 'harness_parser.mjs', 'harnesses.mjs', 'leaderboard_stats.mjs', 'orca_connection.mjs',
+  'database.mjs', 'harness_parser.mjs', 'harnesses.mjs', 'leaderboard-reporter.mjs', 'leaderboard_stats.mjs', 'orca_connection.mjs',
   'personal_stats.mjs', 'sqlite.mjs', TOKEN_MANAGER_ENTRY
 ];
 

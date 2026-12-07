@@ -90,7 +90,7 @@ export function selectActiveConversation(state, options = {}) {
       if (!object(record) || record.paneKey !== paneKey || record.worktreeId !== w || (record.tabId != null && record.tabId !== tabId)) {
         continue;
       }
-      const sameSshHost = record.connectionId != null && host === `ssh:${record.connectionId}`;
+      const sameSshHost = record.connectionId != null && (host === `ssh:${record.connectionId}` || host === `runtime:${record.connectionId}`);
       if (record.executionHostId != null && record.executionHostId !== host) continue;
       const sameRemoteHost = sameSshHost || record.executionHostId === host ||
         (record.connectionId == null && tab.executionHostId === host);
@@ -277,7 +277,7 @@ export async function readActiveConversation(options = {}) {
     db = openReadonlyDatabase(stateFile);
     // One read transaction so the stamp, the legacy document and its parts come from the same commit.
     db.exec('BEGIN');
-    const domains = options.includeOpen ? ['workspaceSession', 'workspaceSessionsByHostId'] : ['workspaceSession'];
+    const domains = options.includeOpen || options.includeRemote ? ['workspaceSession', 'workspaceSessionsByHostId'] : ['workspaceSession'];
     const revision = workspaceStamp(db, domains);
     const cacheKey = revision && JSON.stringify([userDataPath, profileId, options.platform || process.platform,
       Boolean(options.includeRemote), Boolean(options.includeOpen), revision]);
@@ -286,10 +286,21 @@ export async function readActiveConversation(options = {}) {
     if (!state) return empty('notice.workspace-unsaved');
     if (!object(state)) return empty('notice.workspace-invalid');
     const selectionOptions = { ...options, userDataPath, profileId };
-    const result = selectActiveConversation(state, selectionOptions);
-    if (options.includeOpen) {
-      let byHost;
+    let byHost;
+    if (options.includeOpen || options.includeRemote) {
       try { byHost = workspaceDocument(db, 'workspaceSessionsByHostId'); } catch { /* Older profiles may omit host workspaces. */ }
+    }
+    const host = text(state.activeWorkspaceExecutionHostId);
+    const hostWorkspace = host && own(byHost, host);
+    const worktree = text(state.activeWorktreeId);
+    const useHostWorkspace = options.includeRemote && host !== 'local' && worktree && object(hostWorkspace) &&
+      (hostWorkspace.activeWorktreeId === worktree || own(hostWorkspace.tabsByWorktree, worktree));
+    const scopedState = useHostWorkspace
+      ? { ...hostWorkspace, activeWorktreeId: state.activeWorktreeId, activeWorkspaceKey: state.activeWorkspaceKey,
+          activeWorkspaceExecutionHostId: host }
+      : state;
+    const result = selectActiveConversation(scopedState, selectionOptions);
+    if (options.includeOpen) {
       result.openTargets = selectOpenChannels(state, byHost, selectionOptions, result.target);
     }
     lastSelection = cacheKey ? { key: cacheKey, result: copySelection(result) } : null;

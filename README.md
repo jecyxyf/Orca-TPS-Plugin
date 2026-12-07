@@ -12,7 +12,7 @@
 >
 > Just a fun side-project plugin — spaghetti code, if it works, it works.
 >
-> - **Background collection**: To aggregate token usage across all your devices and keep server load low, a Token Manager script runs in the background on each device. Please skip this plugin if that bothers you.
+> - **Collection in this development branch.** The desktop plugin reads local usage and uses a temporary SSH process to read usage on connected hosts.
 > - **In-memory only**: The leaderboard server has no database, runs purely in memory, and stores no user data.
 > - **Directory listing**: For reasons unknown, this version still hasn’t been picked up by the official plugin directory yet.
 > - **Roadmap**: Maintenance fixes only from here on — no new features until **1,000 stars**.
@@ -78,7 +78,7 @@ Open **TPS Plugin** in Orca’s right sidebar to switch between **Current Data**
 - **1 day** calculates live activity BPM from uploads in the last 5 minutes, pairing animated royal characters (rocket, sports car, sprinting, panting, flatline) with tier-colored live ECG heartbeat waves.
 - **7 days** draws tier-colored glowing curves with a light sweep and pulsing tip; **30 days** displays a tier-colored animated dot-matrix equalizer.
 - **Speed** compares each account’s best average generation speed, marks the top three with `S` tier badges, and shows the model, Harness icon, and token count.
-- In 1.6.8.1, the sidebar shows an update notice when the leaderboard server or a Tokens Manager is running a newer release than the plugin.
+- The sidebar shows an update notice when the leaderboard server is running a newer release than the plugin.
 
 <p align="center">
   <img src="./assets/readme/en/leaderboard.jpg" width="270" alt="English Leaderboard tab showing royal tier badges, character poses, and live ECG heartbeat waves">
@@ -115,12 +115,9 @@ Click the palette button in the top-right header to open the live **Theme** pane
 
 ## 5. How it works
 
-<p align="center">
-  <img src="./assets/readme/tokens-manager-architecture.jpg" width="640" alt="Local and remote Tokens Managers exchange statistics over SSH. The local manager updates Personal Stats and submits summaries to the leaderboard.">
-</p>
-
-- Each local or remote device collects and stores its own token usage.
-- Tokens Managers sync usage over SSH. Personal Stats and leaderboard submissions use the same totals.
+- The desktop plugin scans local and connected SSH sources every second and stores the results in one SQLite database under `~/.orca/tpsplugin/sync/tpslugin.db`.
+- Every three seconds the plugin checks for updates to send to selected SSH replica hosts. Each host keeps a complete copy at the same relative path. Interrupted transfers leave the previous copy available.
+- The plugin builds Personal Stats and sends per-device usage and speed samples to the leaderboard using the same local database.
 - The leaderboard server calculates rankings in memory and keeps usage and speed data in memory only. [Server guide](./server/README.md)
 - The leaderboard server runs without a database. Raw session logs stay on your devices, and GitHub account and sign-in data are stored in a file on the server.
 
@@ -135,6 +132,6 @@ Click the palette button in the top-right header to open the live **Theme** pane
 - **Install from the plugin directory.** In Orca, open **Settings → Plugins**, search for **TPS** by **jecyxyf**, then install it and review the permissions. [View the plugin listing](https://api.onorca.dev/plugins/jecyxyf/orca-tps-plugin)
 - **Install the 1.6.8.1 patch from GitHub.** Download and extract the [source ZIP](https://github.com/jecyxyf/Orca-TPS-Plugin/archive/refs/tags/v1.6.8.1.zip), or check out `v1.6.8.1`. In Orca, open **Settings → Plugins → Development folders…**, add the folder containing `orca-plugin.json`, and enable the plugin. Orca’s plugin settings show `1.6.8+1`. The TPS sidebar shows `1.6.8.1`.
 - **Open the plugin.** Select **TPS Plugin** in Orca’s right sidebar.
-- **Tokens Manager updates.** The 1.6.8.1 patch automatically updates older managers on this machine and on connected Orca SSH hosts, including hosts with no open project. Existing statistics and device identity are preserved.
+- **Test this development branch.** Open the current checkout as a development folder to use plugin-owned collection. To sync the database, set **Token database replica hosts** to a comma-separated list of connected host names or SSH IDs. Existing manager databases are read during migration and remain available for comparison.
 
 [MIT License](./LICENSE) · [Third-party notices](./THIRD_PARTY_NOTICES.md)

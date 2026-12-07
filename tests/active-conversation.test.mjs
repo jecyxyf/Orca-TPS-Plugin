@@ -296,6 +296,27 @@ test('split workspace parts win over the stale legacy document', sqlite, async t
   assert.equal((await readActiveConversation({ userDataPath: root, platform: 'linux' })).target.worktreePath, '/workspace/live');
 });
 
+test('loads the focused remote sessions from the host workspace and rejects another host', sqlite, async t => {
+  const root = await fixture(t), file = path.join(root, 'profiles', 'selected', 'profile-state.db');
+  const db = new DatabaseSync(file);
+  const worktree = 'repo-1::/Workspace/Remote';
+  const remote = state(worktree);
+  const host = 'runtime:host-one';
+  remote.activeWorkspaceExecutionHostId = host;
+  remote.sleepingAgentSessionsByPaneKey['a:leaf'].connectionId = 'host-one';
+  remote.sleepingAgentSessionsByPaneKey['b:leaf'].connectionId = 'host-two';
+  const global = { ...remote, tabsByWorktree: {}, sleepingAgentSessionsByPaneKey: {} };
+  try {
+    db.exec('CREATE TABLE profile_state_documents(domain TEXT PRIMARY KEY,payload TEXT)');
+    const write = db.prepare('INSERT INTO profile_state_documents VALUES(?,?)');
+    write.run('workspaceSession', JSON.stringify(global));
+    write.run('workspaceSessionsByHostId', JSON.stringify({ [host]: remote }));
+  } finally { db.close(); }
+  const { target } = await readActiveConversation({ userDataPath: root, platform: 'win32', includeRemote: true });
+  assert.equal(target.worktreePath, '/Workspace/Remote');
+  assert.deepEqual(target.sessions.map(session => session.sessionId), ['session-a']);
+});
+
 test('split parts based on another legacy revision are ignored', sqlite, async t => {
   const root = await fixture(t), db = new DatabaseSync(path.join(root, 'profiles', 'selected', 'profile-state.db'));
   try {
