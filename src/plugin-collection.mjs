@@ -8,7 +8,7 @@ import {
   adoptLocalPrimaryId, cleanupLegacyManager, legacyDatabasePath,
   mergeFromDatabaseFile, openPluginDatabase, PluginDatabaseReinitialized,
   readRemoteDeviceCache, readSyncPeersConfig, refreshSyncStateConfig, replicaDatabasePath,
-  saveSyncPeersConfig, syncFromSource, syncStateFingerprint, TOKENS_ROOT, whenMergesIdle
+  saveSyncPeersConfig, serializedMerge, syncFromSource, syncStateFingerprint, TOKENS_ROOT, whenMergesIdle
 } from './database.mjs';
 import { HarnessParser, enrichChannelRecords } from './harness_parser.mjs';
 import { harnessFamily } from './harnesses.mjs';
@@ -171,7 +171,11 @@ export async function createPluginCollection(orca, {
       syncedSources: [...syncedSources]
     });
     if (mergedAny) {
-      db.pruneDuplicateDevices(new Set([local.guid, ...byDevice.keys()]), generation);
+      await serializedMerge(db, () => {
+        if (signal.aborted) return;
+        db.ensureCurrent(generation);
+        db.pruneDuplicateDevices(new Set([local.guid, ...byDevice.keys()]), generation);
+      });
       await refreshLocalSyncState().catch(() => {});
       publishRound();
     }
@@ -285,7 +289,11 @@ export async function createPluginCollection(orca, {
         ...(saved?.pushedRevision !== undefined ? { pushedRevision: saved.pushedRevision } : {})
       });
       if (mergedAny) {
-        db.pruneDuplicateDevices(new Set([local.guid, peerGuid, ...byDevice.keys()]), generation);
+        await serializedMerge(db, () => {
+          if (signal.aborted) return;
+          db.ensureCurrent(generation);
+          db.pruneDuplicateDevices(new Set([local.guid, peerGuid, ...byDevice.keys()]), generation);
+        });
         await refreshLocalSyncState().catch(() => {});
         publishRound();
       }
@@ -381,7 +389,11 @@ export async function createPluginCollection(orca, {
     const previousGuid = peerDevices[peer.key];
     if (previousGuid && previousGuid !== peer.guid && previousGuid !== local.guid &&
         ![...peers.values()].some(other => other !== peer && other.guid === previousGuid)) {
-      db.retireDevice(previousGuid, generation);
+      await serializedMerge(db, () => {
+        signal.throwIfAborted();
+        db.ensureCurrent(generation);
+        db.retireDevice(previousGuid, generation);
+      });
       advance.delete(previousGuid);
     }
     if (previousGuid !== peer.guid) {
@@ -594,11 +606,16 @@ export async function createPluginCollection(orca, {
       const saved = peersConfig.peers[id];
       return Boolean(backupKey) && saved?.localGeneration === db.setting('generation') && saved.ownBackupKey === backupKey;
     },
-    // A push only records what was written; it never marks the peer's data as pulled.
-    onSynced: async ({ id }, { writtenFile, revision }) => {
+    lastPushedRevision: (id, dbGen) => {
+      const saved = peersConfig.peers[id];
+      return saved?.localGeneration === dbGen && Number.isSafeInteger(saved.pushedRevision) ? saved.pushedRevision : null;
+    },
+    // A push only records what was written; it never marks the peer's data as pulled and avoids idle disk churn.
+    onSynced: async ({ id }, { writtenFile, revision, pushed = false }) => {
       const localGen = db.setting('generation');
       const saved = peersConfig.peers[id];
       const sameGeneration = saved?.localGeneration === localGen;
+      if (!pushed && !writtenFile && sameGeneration && saved.pushedRevision === revision) return;
       const nextRecord = {
         localGeneration: localGen,
         fingerprint: sameGeneration ? (saved.fingerprint ?? '') : '',
@@ -608,10 +625,10 @@ export async function createPluginCollection(orca, {
         ...(sameGeneration && saved.ownBackupKey ? { ownBackupKey: saved.ownBackupKey } : {}),
         ...(writtenFile ? { writtenFile } : (saved?.writtenFile ? { writtenFile: saved.writtenFile } : {})),
         pushedRevision: revision,
-        pushedAt: clock()
+        pushedAt: pushed || !sameGeneration || saved.pushedRevision !== revision ? clock() : (saved.pushedAt ?? clock())
       };
       await savePeerSyncRecord(id, nextRecord);
-      await refreshLocalSyncState().catch(() => {});
+      if (pushed || writtenFile) await refreshLocalSyncState().catch(() => {});
     },
     onError: (_, error) => log('replica', error)
   });
@@ -643,6 +660,15 @@ export async function createPluginCollection(orca, {
     const cached = await readRemoteDeviceCache(root);
     for (const packet of cached.personal.values()) db.retainArchive(packet, cached.relays.get(packet.deviceGuid));
     peersConfig = await readSyncPeersConfig(root);
+    // If sync-peers.json proves this generation already pushed a higher revision before, the local DB was
+    // rolled back; rotate generation immediately so no peer receives a diverged same-generation delta.
+    const startupGen = db.setting('generation');
+    const startupRev = db.setting('revision', 0);
+    const rolledBack = Object.values(peersConfig.peers ?? {}).some(
+      entry => entry?.localGeneration === startupGen &&
+        Number.isSafeInteger(entry.pushedRevision) && entry.pushedRevision > startupRev
+    );
+    if (rolledBack) db.rotateGeneration(db.generation);
     db.pruneDuplicateDevices(new Set([local.guid]), db.generation);
     // Replicas pushed to this machine are merged by the first tick in the background, so startup never
     // waits for a large first merge.

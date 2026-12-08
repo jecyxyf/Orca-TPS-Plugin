@@ -37,7 +37,7 @@ function splitDeltaBatches(changes, maxRows = MAX_DELTA_BATCH_ROWS, maxBytes = M
 export function createReplicaSync({
   db, targets, enabled = () => true, onError = () => {}, every = 3000, batchSize = DEFAULT_BATCH_ROWS,
   send = (collector, method, data) => collector.request(method, data),
-  onRemoteSyncState, onSynced, canReplace
+  onRemoteSyncState, onSynced, canReplace, lastPushedRevision
 }) {
   const states = new Map();
   const abort = new AbortController();
@@ -169,14 +169,21 @@ export function createReplicaSync({
     try {
       checkSync(generation);
       const owner = db.setting('primaryId');
-      const dbGeneration = db.setting('generation');
+      let dbGeneration = db.setting('generation');
       if (typeof owner !== 'string' || !owner || typeof dbGeneration !== 'string' || !dbGeneration) return;
       const remote = await send(collector, 'replicaStatus', { owner });
       checkSync(generation);
-      const generationMatches = remote.generation === dbGeneration;
+      let generationMatches = remote.generation === dbGeneration;
       // Capture whether remote is ahead BEFORE pulling, since recovery merges advance local revision.
+      const lastPushed = lastPushedRevision ? lastPushedRevision(id, dbGeneration) : null;
       const remoteAhead = remote.exists && remote.syncCursor === null && generationMatches &&
-        remote.revision > db.setting('revision', 0);
+        (remote.revision > db.setting('revision', 0) || (lastPushed !== null && remote.revision > lastPushed));
+      // Permanently rotate local generation when a same-generation remote replica is ahead (rollback detected),
+      // so retries and restarts can never fall back to syncDelta onto diverged history.
+      if (remoteAhead && typeof db.rotateGeneration === 'function') {
+        dbGeneration = db.rotateGeneration(generation);
+        generationMatches = false;
+      }
       // A completed replica from another generation, or one ahead of us, is our only backup of data this
       // database may have lost. Merge it back first and never overwrite it before that succeeded.
       const replacesBackup = remote.exists && remote.syncCursor === null && (!generationMatches || remoteAhead);
@@ -206,7 +213,7 @@ export function createReplicaSync({
       } else if (!generationMatches) {
         // Remote holds a completed replica from a previous primary generation; rebuild into a stage file
         // so the existing readable replica remains intact if the transfer is interrupted.
-        const result = await syncFull(collector, owner, 'stage', { generation });
+        const result = await syncFull(collector, owner, 'stage', { generation, replace: remoteAhead });
         if (typeof result === 'number') syncedRevision = result;
         else { syncedRevision = result.revision; lastResult = result; }
       } else if (remoteAhead || syncedRevision > db.setting('revision', 0)) {
@@ -243,7 +250,8 @@ export function createReplicaSync({
         await onSynced({ id, collector }, {
           syncState: lastResult?.syncState ?? remote?.syncState ?? null,
           writtenFile: lastResult?.writtenFile ?? null,
-          revision: syncedRevision
+          revision: syncedRevision,
+          pushed: lastResult !== null
         });
       }
     } catch (error) {

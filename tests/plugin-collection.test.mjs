@@ -2330,3 +2330,123 @@ test('mixed-timezone peers converge streaming token upgrades to exact ground tru
     }
   } finally { for (const db of dbs) db.close(); }
 });
+
+test('same-generation rollback rotates generation permanently so a failed stage retry never sends a diverged delta', async t => {
+  const dir = await directory(t);
+  const owner = randomUUID(), dev = randomUUID();
+  const db = openPluginDatabase(dir, { owner, deviceGuid: dev, timeZone: 'UTC', now: () => now });
+  try {
+    const oldGen = db.setting('generation');
+    db.register(dev, 'linux', 'UTC');
+    let failFirstStage = true;
+    const modes = [];
+    const sync = createReplicaSync({
+      db, every: 0,
+      targets: () => [{ id: 'peer-1', collector: {} }],
+      send: async (_c, method, data) => {
+        if (method === 'replicaStatus') {
+          return {
+            exists: true, owner, generation: oldGen, revision: 2, syncCursor: null, syncBase: null,
+            syncState: { fingerprint: 'x', files: {} }
+          };
+        }
+        if (method === 'replicaBegin') {
+          modes.push(data.mode);
+          if (failFirstStage) {
+            failFirstStage = false;
+            throw new Error('transient stage failure');
+          }
+          return { alreadyReady: true, revision: db.setting('revision', 0) };
+        }
+        return {};
+      },
+      onRemoteSyncState: async () => {
+        // Bump local revision well past remote.revision=2 during first tick.
+        if (db.view(dev).details().length === 0) {
+          for (let i = 0; i < 3; i++) db.view(dev).commitSource('r' + i, 'v1', [syncRecord('rec-' + i, now - 1000 + i)], now);
+        }
+      },
+      canReplace: async () => true
+    });
+    // Tick 1: detects remoteAhead, rotates generation, attempts stage -> fails transiently.
+    sync.tick();
+    await waitFor(() => modes.length === 1);
+    assert.notEqual(db.setting('generation'), oldGen, 'generation rotated permanently on rollback detection');
+    // Tick 2: local revision is now > 2, yet retry MUST still use stage (never delta!).
+    await waitFor(() => { sync.tick(); return modes.length >= 2; });
+    await sync.close();
+    assert.deepEqual(modes, ['stage', 'stage']);
+  } finally { db.close(); }
+});
+
+test('normal incremental growth transfers only the new request IDs without full-day detail scans', async t => {
+  const pair = openSyncPair(await directory(t));
+  const shared = randomUUID();
+  const dayAt = now - 86_400_000;
+  try {
+    const existing = Array.from({ length: 100 }, (_, i) => syncRecord('base-' + String(i).padStart(3, '0'), dayAt + i * 1000, 100));
+    pair.src.register(shared, 'linux', 'UTC');
+    pair.src.view(shared).commitSource('s1', 'v1', existing, now);
+    pair.dst.register(shared, 'linux', 'UTC');
+    pair.dst.view(shared).commitSource('s1', 'v1', existing, now);
+    // Add 1 new earlier request on src (so afterAt=0 and r.tokens > l.tokens!).
+    pair.src.view(shared).commitSource('s2', 'v2', [syncRecord('new-early', dayAt - 1000, 250)], now);
+
+    const fileSrc = pluginDatabasePath(pair.srcRoot);
+    const exports = [];
+    await syncFromSource(pair.dst, readDatabaseSyncManifest(fileSrc, { includeDays: false }), {
+      fetchDeviceDays: guid => readDatabaseSyncManifest(fileSrc, { guids: [guid] })?.devices?.[guid] ?? null,
+      fetchBatch: req => {
+        exports.push({ kind: req.kind, afterAt: req.afterAt ?? null, idCount: req.ids?.length ?? null });
+        return exportDatabaseDeviceBatch(fileSrc, req);
+      },
+      localGuid: pair.dst.deviceGuid, allowLocal: true, now
+    });
+    assert.equal(pair.dst.view(shared).details().length, 101);
+    assert.equal(exports.some(e => e.kind === 'day_details' && e.afterAt === 0), false, 'must not scan full day details on normal 1-request growth');
+    assert.ok(exports.some(e => e.kind === 'day_details_by_ids' && e.idCount === 1), 'fetched only the 1 missing ID');
+  } finally { pair.close(); }
+});
+
+test('a concurrently retired device is never resurrected during incremental sync, and idle ticks do not rewrite sync-peers.json', async t => {
+  const pair = openSyncPair(await directory(t));
+  const doomed = randomUUID();
+  const at = now - 5000;
+  try {
+    pair.src.register(doomed, 'linux', 'UTC');
+    pair.src.view(doomed).commitSource('s', '1', [syncRecord('a', at), syncRecord('b', at + 1000)], now);
+    pair.dst.register(doomed, 'linux', 'UTC');
+    pair.dst.view(doomed).commitSource('s', '1', [syncRecord('a', at)], now);
+    const fileSrc = pluginDatabasePath(pair.srcRoot);
+    await syncFromSource(pair.dst, readDatabaseSyncManifest(fileSrc, { includeDays: false }), {
+      fetchDeviceDays: guid => readDatabaseSyncManifest(fileSrc, { guids: [guid] })?.devices?.[guid] ?? null,
+      fetchBatch: req => {
+        // Retire doomed right while incremental sync is fetching batches.
+        if (req.kind === 'day_details_by_ids') pair.dst.retireDevice(doomed);
+        return exportDatabaseDeviceBatch(fileSrc, req);
+      },
+      localGuid: pair.dst.deviceGuid, allowLocal: true, now
+    });
+    assert.equal(pair.dst.view(doomed), undefined, 'retired device must stay retired');
+  } finally { pair.close(); }
+
+  // Idle replicaSync ticks must not churn sync-peers.json on disk.
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini');
+  const owner1 = randomUUID();
+  seedLocalDeviceData(pc1, owner1, [syncRecord('idle-1', now - 5000)]);
+  seedLocalDeviceData(mini, randomUUID(), [syncRecord('mini-1', now - 4000)]);
+  const p1 = await makeTestCollection(pc1, {
+    routes: miniOnlyRoute, hosts: { 'mini.local': mini },
+    store: new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]])
+  });
+  try {
+    p1.start();
+    await waitFor(async () => (await readSyncPeersConfig(pc1)).peers && Object.keys((await readSyncPeersConfig(pc1)).peers).length >= 2);
+    await delay(300);
+    const before = await readFile(syncPeersPath(pc1), 'utf8');
+    await delay(500);
+    const after = await readFile(syncPeersPath(pc1), 'utf8');
+    assert.equal(after, before, 'idle ticks must not rewrite sync-peers.json');
+  } finally { await p1.close(); }
+});

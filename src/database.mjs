@@ -233,6 +233,10 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
       ensureCurrent(expectedGeneration);
       database.saveSetting(key, value, options);
     },
+    rotateGeneration(expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.rotateGeneration();
+    },
     setTimeZone: (...args) => forWrite().setTimeZone(...args),
     finishScan(at, expectedGeneration) {
       ensureCurrent(expectedGeneration);
@@ -261,6 +265,8 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
       return database.markDirectDevice(guid);
     },
     dayDetailCount: (guid, day) => current().dayDetailCount(guid, day),
+    dayTokens: (guid, day) => current().dayTokens(guid, day),
+    deviceTokens: guid => current().deviceTokens(guid),
     missingDetailIds: (guid, ids) => current().missingDetailIds(guid, ids),
     findDuplicateDevice: remote => current().findDuplicateDevice(remote),
     pruneDuplicateDevices(activeGuids, expectedGeneration) {
@@ -282,13 +288,13 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
       ensureCurrent(expectedGeneration);
       return database.finishDeviceFullImport(guid, metadata);
     },
-    replaceDeviceDay(guid, day, data, metadata, expectedGeneration) {
+    replaceDeviceDay(guid, day, data, metadata, expectedGeneration, options) {
       ensureCurrent(expectedGeneration);
-      return database.replaceDeviceDay(guid, day, data, metadata);
+      return database.replaceDeviceDay(guid, day, data, metadata, options);
     },
-    mergeDeviceDetails(guid, rows, metadata, expectedGeneration) {
+    mergeDeviceDetails(guid, rows, metadata, expectedGeneration, options) {
       ensureCurrent(expectedGeneration);
-      return database.mergeDeviceDetails(guid, rows, metadata);
+      return database.mergeDeviceDetails(guid, rows, metadata, options);
     },
     mergeDeviceAliases(guid, rows, expectedGeneration) {
       ensureCurrent(expectedGeneration);
@@ -673,8 +679,17 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
     return changeLog.filter(item => item.revision > fromRevision);
   }
 
+  function rotateGeneration() {
+    const next = randomUUID();
+    runChangeTransaction(() => {
+      saveSetting('generation', next);
+      return true;
+    }, { fullSync: true });
+    return next;
+  }
+
   const db = {
-    deviceGuid: guid, get calendar() { return calendar; }, setting, saveSetting, setTimeZone,
+    deviceGuid: guid, get calendar() { return calendar; }, setting, saveSetting, rotateGeneration, setTimeZone,
     get revision() { return revision; },
     finishScan: (at = now()) => db.pruneDevices(at),
     readSyncBatch, changesSince,
@@ -1012,9 +1027,29 @@ function pluginDatabaseViews(main, m, db, ops) {
   const daySeenIdsQuery = main.prepare("SELECT id FROM seen WHERE day=? AND id>=? AND id<?");
   const deviceSeenCountQuery = main.prepare("SELECT COUNT(*) AS n FROM seen WHERE id>=? AND id<? AND substr(day,-1)<>'~'");
   const dayBucketsQuery = main.prepare('SELECT kind, day, at, project, provider, model FROM buckets WHERE kind IN (0, 1) AND day=? AND project>=? AND project<?');
+  const dayBucketCountersQuery = main.prepare('SELECT counters FROM buckets WHERE kind=0 AND day=? AND project>=? AND project<?');
+  const deviceBucketCountersQuery = main.prepare('SELECT counters FROM buckets WHERE kind=0 AND project>=? AND project<?');
   const deleteDayBuckets = main.prepare('DELETE FROM buckets WHERE kind IN (0, 1) AND day=? AND project>=? AND project<?');
   // Delete only primary seen rows on a replaced day so ~ alias rows left on oldDay by timezone reprojection survive.
   const deleteDaySeen = main.prepare('DELETE FROM seen WHERE day=? AND id>=? AND id<?');
+
+  function dayTokens(guid, day) {
+    if (!validInstallationId(guid) || typeof day !== 'string') return 0;
+    let total = 0;
+    for (const row of dayBucketCountersQuery.iterate(day, ...range(guid))) {
+      try { total += usageCounterTokens(JSON.parse(row.counters)); } catch {}
+    }
+    return total;
+  }
+
+  function deviceTokens(guid) {
+    if (!validInstallationId(guid)) return 0;
+    let total = 0;
+    for (const row of deviceBucketCountersQuery.iterate(...range(guid))) {
+      try { total += usageCounterTokens(JSON.parse(row.counters)); } catch {}
+    }
+    return total;
+  }
 
   function missingDetailIds(guid, ids) {
     if (!validInstallationId(guid) || !Array.isArray(ids) || !ids.length) return [];
@@ -1196,8 +1231,9 @@ function pluginDatabaseViews(main, m, db, ops) {
     return true;
   }
 
-  function replaceDeviceDay(guid, day, { buckets: bucketRows = [], seen: seenRows = [], details: detailRows = [] } = {}, metadata) {
+  function replaceDeviceDay(guid, day, { buckets: bucketRows = [], seen: seenRows = [], details: detailRows = [] } = {}, metadata, { requireRegistered = false } = {}) {
     if (!validInstallationId(guid) || typeof day !== 'string' || !day) return 0;
+    if (requireRegistered && !sources.has(guid)) return 0;
     const source = ensureSourceRegistered(guid, metadata);
     // Reject stale-timezone day replacements if setTimeZone changed the local device timezone concurrently.
     if (metadata?.timeZone && source.timeZone !== metadata.timeZone) return 0;
@@ -1306,8 +1342,9 @@ function pluginDatabaseViews(main, m, db, ops) {
     return applied;
   }
 
-  function mergeDeviceDetails(guid, detailRows, metadata) {
+  function mergeDeviceDetails(guid, detailRows, metadata, { requireRegistered = false } = {}) {
     if (!validInstallationId(guid) || !Array.isArray(detailRows) || !detailRows.length) return { applied: 0 };
+    if (requireRegistered && !sources.has(guid)) return { applied: 0 };
     const source = ensureSourceRegistered(guid, metadata);
     const sourceCalendar = calendarFor(source.timeZone);
     const prefix = keyPrefix(guid);
@@ -1359,7 +1396,7 @@ function pluginDatabaseViews(main, m, db, ops) {
   }
 
   function mergeDeviceAliases(guid, aliasRows) {
-    if (!validInstallationId(guid) || !Array.isArray(aliasRows) || !aliasRows.length) return 0;
+    if (!validInstallationId(guid) || !sources.has(guid) || !Array.isArray(aliasRows) || !aliasRows.length) return 0;
     const prefix = keyPrefix(guid);
     let applied = 0;
     ops.runChangeTransaction(change => {
@@ -1390,7 +1427,7 @@ function pluginDatabaseViews(main, m, db, ops) {
   }
 
   function mergeDeviceCursors(guid, cursorRows, { isLocal = false, preserveExisting = isLocal } = {}) {
-    if (!validInstallationId(guid) || !Array.isArray(cursorRows) || !cursorRows.length) return 0;
+    if (!validInstallationId(guid) || !sources.has(guid) || !Array.isArray(cursorRows) || !cursorRows.length) return 0;
     const prefix = keyPrefix(guid);
     let applied = 0;
     ops.runChangeTransaction(change => {
@@ -1483,7 +1520,7 @@ function pluginDatabaseViews(main, m, db, ops) {
 
   return {
     register, retireDevice, view, importHistory, retainArchive, pruneDevices, planReprojection,
-    syncManifest, dayDetailCount, missingDetailIds, findDuplicateDevice, pruneDuplicateDevices,
+    syncManifest, dayDetailCount, dayTokens, deviceTokens, missingDetailIds, findDuplicateDevice, pruneDuplicateDevices,
     isSyncedDevice, markDirectDevice,
     beginDeviceFullImport, cancelDeviceFullImport, applyDeviceFullBatch, finishDeviceFullImport,
     replaceDeviceDay, mergeDeviceDetails, mergeDeviceAliases, syncDeviceMetadata, mergeDeviceCursors,
@@ -1964,15 +2001,15 @@ export function planDeviceSync(localDevices = {}, remoteDevices = {}, { findDupl
       if (localEmpty) {
         if (r.details > 0 && r.details >= r.seen) {
           detailSlices.push({
-            day, afterAt: 0, expectedDetails: r.details, diffIds: true,
-            refreshExisting: !sameZone && remoteDeviceTokensDiff
+            day, afterAt: 0, expectedDetails: r.details, expectedTokens: r.tokens ?? 0,
+            diffIds: true, sameZone
           });
         } else if (sameZone) {
           replaceDays.push(day);
         } else if (r.details > 0) {
           detailSlices.push({
-            day, afterAt: 0, expectedDetails: r.details, diffIds: true,
-            refreshExisting: remoteDeviceTokensDiff
+            day, afterAt: 0, expectedDetails: r.details, expectedTokens: r.tokens ?? 0,
+            diffIds: true, sameZone: false
           });
         }
         continue;
@@ -1983,35 +2020,56 @@ export function planDeviceSync(localDevices = {}, remoteDevices = {}, { findDupl
         continue;
       }
       const sameRequests = r.seen === l.seen && (r.hash ?? 0) === (l.hash ?? 0);
-      // Compare per-day tokens when zones match; across different timezones, gate refresh on device-level token mismatch.
-      const remoteRicherTokens = sameZone ? (r.tokens ?? 0) > (l.tokens ?? 0) : remoteDeviceTokensDiff;
-      if (sameRequests && r.details <= l.details && r.maxAt <= l.maxAt && !remoteRicherTokens) continue;
-      if (r.details > 0) {
-        if (!sameRequests || r.details > l.details) {
-          // Diff request IDs first so disjoint older requests are never missed and subsets cost zero details.
+      const dayTokensHigher = (r.tokens ?? 0) > (l.tokens ?? 0);
+      if (sameZone) {
+        if (sameRequests && r.details <= l.details && r.maxAt <= l.maxAt && !dayTokensHigher) continue;
+        if (r.details > 0) {
+          if (!sameRequests || r.details > l.details) {
+            // Diff request IDs first so normal incremental growth transfers only new IDs (O(delta)),
+            // falling back to a full day scan only if day tokens remain below expectedTokens afterward.
+            detailSlices.push({
+              day,
+              afterAt: r.maxAt > l.maxAt && l.maxAt > 0 ? l.maxAt : 0,
+              expectedDetails: r.details,
+              expectedTokens: r.tokens ?? 0,
+              diffIds: true,
+              sameZone: true
+            });
+            if (r.details < r.seen && r.seen > l.seen) replaceDays.push(day);
+          } else {
+            detailSlices.push({
+              day,
+              afterAt: dayTokensHigher ? 0 : l.maxAt,
+              expectedDetails: r.details,
+              expectedTokens: r.tokens ?? 0,
+              diffIds: false,
+              sameZone: true
+            });
+          }
+        } else if (r.seen > l.seen) {
+          replaceDays.push(day);
+        }
+      } else {
+        // Across different timezones, skip days with identical IDs and equal day tokens; only scan differing days
+        // by ID first, and refresh existing details only if device-level token totals still disagree afterward.
+        if (sameRequests && (r.tokens ?? 0) === (l.tokens ?? 0) && r.details <= l.details && r.maxAt <= l.maxAt) continue;
+        if (r.details > 0 && (!sameRequests || r.details > l.details || r.maxAt > l.maxAt || remoteDeviceTokensDiff)) {
           detailSlices.push({
             day,
             afterAt: r.maxAt > l.maxAt && l.maxAt > 0 ? l.maxAt : 0,
             expectedDetails: r.details,
+            expectedTokens: r.tokens ?? 0,
             diffIds: true,
-            refreshExisting: remoteRicherTokens
-          });
-          if (r.details < r.seen && sameZone && r.seen > l.seen) replaceDays.push(day);
-        } else {
-          detailSlices.push({
-            day,
-            afterAt: remoteRicherTokens ? 0 : l.maxAt,
-            expectedDetails: r.details,
-            diffIds: false,
-            refreshExisting: remoteRicherTokens
+            sameZone: false
           });
         }
-      } else if (r.seen > l.seen && sameZone) {
-        replaceDays.push(day);
       }
     }
     if (replaceDays.length || detailSlices.length) {
-      plans.push({ guid, mode: 'incremental', replaceDays, detailSlices, metadata });
+      plans.push({
+        guid, mode: 'incremental', replaceDays, detailSlices, metadata,
+        sameZone, remoteTokens: remote.tokens ?? 0, checkMixedZoneTokens: !sameZone && remoteDeviceTokensDiff
+      });
     }
   }
   return plans;
@@ -2188,25 +2246,48 @@ export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, g
     }
 
     let deviceChanged = false;
+    let retiredMidPlan = false;
     const replacedDays = new Set();
+    const fetchDayDetails = async (day, afterAt) => {
+      let appliedTotal = 0;
+      let cursor = null;
+      while (true) {
+        const { rows, nextCursor, done } = await fetchBatch({
+          guid: plan.guid, kind: 'day_details', day, afterAt, cursor, limit: batchSize
+        });
+        if (rows?.length) {
+          if (!db.view(plan.guid)) { retiredMidPlan = true; return appliedTotal; }
+          const { applied } = db.mergeDeviceDetails(plan.guid, rows, plan.metadata, generation, { requireRegistered: true });
+          appliedTotal += applied;
+        }
+        if (done) break;
+        cursor = nextCursor;
+      }
+      return appliedTotal;
+    };
     for (const day of plan.replaceDays ?? []) {
+      if (!db.view(plan.guid)) { retiredMidPlan = true; break; }
       const [buckets, seen, details] = await Promise.all([
         readAllBatches({ guid: plan.guid, kind: 'day_buckets', day }),
         readAllBatches({ guid: plan.guid, kind: 'day_seen', day }),
         readAllBatches({ guid: plan.guid, kind: 'day_details', day, afterAt: 0 })
       ]);
-      const count = db.replaceDeviceDay(plan.guid, day, { buckets, seen, details }, plan.metadata, generation);
+      if (!db.view(plan.guid)) { retiredMidPlan = true; break; }
+      const count = db.replaceDeviceDay(plan.guid, day, { buckets, seen, details }, plan.metadata, generation, { requireRegistered: true });
       if (count > 0) {
         rowsApplied += count;
         deviceChanged = true;
         replacedDays.add(day);
       }
     }
+    const mixedZoneDaysToCheck = [];
     for (const slice of plan.detailSlices ?? []) {
+      if (retiredMidPlan || !db.view(plan.guid)) { retiredMidPlan = true; break; }
       if (replacedDays.has(slice.day)) continue;
       let sliceApplied = 0;
       if (slice.diffIds) {
         const seenRows = await readAllBatches({ guid: plan.guid, kind: 'day_seen', day: slice.day });
+        if (!db.view(plan.guid)) { retiredMidPlan = true; break; }
         const remoteIds = [];
         const aliasRows = [];
         for (const row of seenRows) {
@@ -2217,82 +2298,44 @@ export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, g
         if (aliasRows.length) {
           sliceApplied += db.mergeDeviceAliases(plan.guid, aliasRows, generation);
         }
-        if (slice.refreshExisting) {
-          // Remote day has higher token totals on existing IDs (streaming completion or audit upgrade):
-          // scan the day's details so shouldReplaceRecord upgrades strictly richer records.
-          let cursor = null;
-          while (true) {
-            const { rows, nextCursor, done } = await fetchBatch({
-              guid: plan.guid, kind: 'day_details', day: slice.day, afterAt: 0, cursor, limit: batchSize
-            });
-            if (rows?.length) {
-              const { applied } = db.mergeDeviceDetails(plan.guid, rows, plan.metadata, generation);
-              sliceApplied += applied;
-            }
-            if (done) break;
-            cursor = nextCursor;
-          }
-        } else {
-          const missing = db.missingDetailIds(plan.guid, remoteIds);
-          if (missing.length) {
-            const idChunkSize = Math.max(1, Math.min(batchSize, MAX_EXPORT_LIMIT));
-            for (let offset = 0; offset < missing.length; offset += idChunkSize) {
-              const chunk = missing.slice(offset, offset + idChunkSize);
-              let cursor = null;
-              while (true) {
-                const { rows, nextCursor, done } = await fetchBatch({
-                  guid: plan.guid, kind: 'day_details_by_ids', day: slice.day, ids: chunk, cursor, limit: idChunkSize
-                });
-                if (rows?.length) {
-                  const { applied } = db.mergeDeviceDetails(plan.guid, rows, plan.metadata, generation);
-                  sliceApplied += applied;
-                }
-                if (done) break;
-                cursor = nextCursor;
-              }
-            }
-          }
-          if (slice.afterAt > 0) {
+        const missing = db.missingDetailIds(plan.guid, remoteIds);
+        if (missing.length) {
+          const idChunkSize = Math.max(1, Math.min(batchSize, MAX_EXPORT_LIMIT));
+          for (let offset = 0; offset < missing.length; offset += idChunkSize) {
+            const chunk = missing.slice(offset, offset + idChunkSize);
             let cursor = null;
             while (true) {
               const { rows, nextCursor, done } = await fetchBatch({
-                guid: plan.guid, kind: 'day_details', day: slice.day, afterAt: slice.afterAt, cursor, limit: batchSize
+                guid: plan.guid, kind: 'day_details_by_ids', day: slice.day, ids: chunk, cursor, limit: idChunkSize
               });
               if (rows?.length) {
-                const { applied } = db.mergeDeviceDetails(plan.guid, rows, plan.metadata, generation);
+                if (!db.view(plan.guid)) { retiredMidPlan = true; break; }
+                const { applied } = db.mergeDeviceDetails(plan.guid, rows, plan.metadata, generation, { requireRegistered: true });
                 sliceApplied += applied;
               }
               if (done) break;
               cursor = nextCursor;
             }
+            if (retiredMidPlan) break;
           }
+        }
+        if (retiredMidPlan) break;
+        if (slice.afterAt > 0) {
+          sliceApplied += await fetchDayDetails(slice.day, slice.afterAt);
+          if (retiredMidPlan) break;
+        }
+        // Only fall back to scanning all details of the day if same-zone day tokens still lag behind
+        // after merging missing IDs (an in-place streaming completion or audit upgrade on an earlier ID).
+        if (slice.sameZone !== false && (slice.expectedTokens ?? 0) > 0 &&
+            db.dayTokens(plan.guid, slice.day) < slice.expectedTokens) {
+          sliceApplied += await fetchDayDetails(slice.day, 0);
+        } else if (slice.sameZone === false) {
+          mixedZoneDaysToCheck.push(slice.day);
         }
       } else {
-        let cursor = null;
-        while (true) {
-          const { rows, nextCursor, done } = await fetchBatch({
-            guid: plan.guid, kind: 'day_details', day: slice.day, afterAt: slice.afterAt, cursor, limit: batchSize
-          });
-          if (rows?.length) {
-            const { applied } = db.mergeDeviceDetails(plan.guid, rows, plan.metadata, generation);
-            sliceApplied += applied;
-          }
-          if (done) break;
-          cursor = nextCursor;
-        }
-        if (slice.afterAt > 0 && db.dayDetailCount(plan.guid, slice.day) < slice.expectedDetails) {
-          let fullCursor = null;
-          while (true) {
-            const { rows, nextCursor, done } = await fetchBatch({
-              guid: plan.guid, kind: 'day_details', day: slice.day, afterAt: 0, cursor: fullCursor, limit: batchSize
-            });
-            if (rows?.length) {
-              const { applied } = db.mergeDeviceDetails(plan.guid, rows, plan.metadata, generation);
-              sliceApplied += applied;
-            }
-            if (done) break;
-            fullCursor = nextCursor;
-          }
+        sliceApplied += await fetchDayDetails(slice.day, slice.afterAt);
+        if (!retiredMidPlan && slice.afterAt > 0 && db.dayDetailCount(plan.guid, slice.day) < slice.expectedDetails) {
+          sliceApplied += await fetchDayDetails(slice.day, 0);
         }
       }
       if (sliceApplied > 0) {
@@ -2300,9 +2343,22 @@ export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, g
         deviceChanged = true;
       }
     }
-    if (deviceChanged) {
+    // Across different timezones, only scan full details for in-place token upgrades if device-level
+    // totals still disagree AFTER all missing IDs have been merged.
+    if (!retiredMidPlan && plan.checkMixedZoneTokens && mixedZoneDaysToCheck.length &&
+        db.view(plan.guid) && db.deviceTokens(plan.guid) !== plan.remoteTokens) {
+      for (const day of mixedZoneDaysToCheck) {
+        if (retiredMidPlan || !db.view(plan.guid)) { retiredMidPlan = true; break; }
+        const applied = await fetchDayDetails(day, 0);
+        if (applied > 0) {
+          rowsApplied += applied;
+          deviceChanged = true;
+        }
+      }
+    }
+    if (!retiredMidPlan && deviceChanged && db.view(plan.guid)) {
       const cursors = await readAllBatches({ guid: plan.guid, kind: 'scan_progress' });
-      if (cursors.length) {
+      if (cursors.length && db.view(plan.guid)) {
         const preserveExisting = plan.guid === localGuid || !db.isSyncedDevice(plan.guid);
         db.mergeDeviceCursors(plan.guid, cursors, { preserveExisting }, generation);
       }
@@ -2316,7 +2372,7 @@ export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, g
 // Merges into one database run one at a time: two concurrent imports of the same device would interleave
 // rows from different snapshots and leave rollups out of step with requests.
 const mergeQueues = new WeakMap();
-function serializedMerge(db, operation) {
+export function serializedMerge(db, operation) {
   const job = (mergeQueues.get(db) ?? Promise.resolve()).then(operation);
   mergeQueues.set(db, job.catch(() => {}));
   return job;
