@@ -18,8 +18,8 @@
       "releases": [
         {
           "version": "1.6.9",
-          "commit": "5caa7bd0c10cf2536ce8b41c49f8ad63f5d60778",
-          "contentHash": "c06439ee489f13c3f0660a1c07057e948e5c8e6807396b2c078b313374d9b5cc",
+          "commit": "2218ee7fc1e467dc8273d96de5d3d76cd3832d1e",
+          "contentHash": "35b8405a0e55fdfb2caa2aab823033d997da403a5afcf5c4a459c02367fd1aac",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.260",
           "name": "TPS Plugin",
