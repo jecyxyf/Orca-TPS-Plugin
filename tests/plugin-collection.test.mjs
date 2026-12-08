@@ -2585,3 +2585,110 @@ test('live restore of an older same-generation snapshot rotates generation, and 
     assert.equal(pair.dst.view(retiring), undefined, 'retired device was skipped instead of resurrected as full import');
   } finally { pair.close(); }
 });
+
+test('rollback detection catches diverged syncBase and unverified in-changeLog revisions while keeping normal upgrades delta-only', async t => {
+  // Case 1: unverified remote.revision > deltaBase (lastPushed=null after rollback) rotates generation instead of sending delta.
+  const dir1 = await directory(t);
+  const owner1 = randomUUID(), dev1 = randomUUID();
+  const db1 = openPluginDatabase(dir1, { owner: owner1, deviceGuid: dev1, timeZone: 'UTC', now: () => now });
+  try {
+    const g1 = db1.setting('generation');
+    db1.register(dev1, 'linux', 'UTC');
+    for (let i = 0; i < 5; i++) db1.view(dev1).commitSource('s' + i, '1', [syncRecord('r' + i, now - 5000 + i)], now);
+    // deltaBase is 0, localRev is 6, remote claims rev=3 with lastPushed=null -> unverified rollback!
+    const modes1 = [];
+    const sync1 = createReplicaSync({
+      db: db1, every: 0,
+      targets: () => [{ id: 'p', collector: {} }],
+      lastPushedRevision: () => null,
+      send: async (_c, method, data) => {
+        if (method === 'replicaStatus') return { exists: true, owner: owner1, generation: g1, revision: 3, syncCursor: null, syncBase: null };
+        if (method === 'replicaBegin') { modes1.push(data.mode); return { alreadyReady: true, revision: db1.setting('revision', 0) }; }
+        return {};
+      }
+    });
+    sync1.tick();
+    await waitFor(() => modes1.length > 0);
+    await sync1.close();
+    assert.notEqual(db1.setting('generation'), g1, 'unverified in-changeLog replica rotated generation');
+    assert.deepEqual(modes1, ['stage']);
+  } finally { db1.close(); }
+
+  // Case 2: normal upgrade (remote.revision === deltaBase, lastPushed=null) sends delta WITHOUT rotating!
+  const dir2 = await directory(t);
+  const owner2 = randomUUID(), dev2 = randomUUID();
+  let db2 = openPluginDatabase(dir2, { owner: owner2, deviceGuid: dev2, timeZone: 'UTC', now: () => now });
+  db2.register(dev2, 'linux', 'UTC');
+  db2.view(dev2).commitSource('s0', '1', [syncRecord('r0', now - 6000)], now);
+  const preUpgradeRev = db2.setting('revision', 0);
+  const g2 = db2.setting('generation');
+  db2.close();
+  // Reopen fresh process: deltaBase === preUpgradeRev; commit 1 new request -> rev = preUpgradeRev + 1.
+  db2 = openPluginDatabase(dir2, { owner: owner2, deviceGuid: dev2, timeZone: 'UTC', now: () => now });
+  try {
+    db2.view(dev2).commitSource('s1', '1', [syncRecord('r1', now - 5000)], now);
+    const modes2 = [];
+    const sync2 = createReplicaSync({
+      db: db2, every: 0,
+      targets: () => [{ id: 'p', collector: {} }],
+      lastPushedRevision: () => null,
+      send: async (_c, method, data) => {
+        if (method === 'replicaStatus') return { exists: true, owner: owner2, generation: g2, revision: preUpgradeRev, syncCursor: null, syncBase: null };
+        if (method === 'replicaBegin') { modes2.push(data.mode); return { ok: true }; }
+        if (method === 'replicaEnd') return { revision: data.revision };
+        return { ok: true };
+      }
+    });
+    sync2.tick();
+    await waitFor(() => modes2.length > 0);
+    await sync2.close();
+    assert.equal(db2.setting('generation'), g2, 'normal upgrade must NOT rotate generation');
+    assert.deepEqual(modes2, ['delta']);
+  } finally { db2.close(); }
+
+  // Case 3: interrupted create with diverged syncBase > lastPushed rotates generation and resets create instead of resuming.
+  const dir3 = await directory(t);
+  const owner3 = randomUUID(), dev3 = randomUUID();
+  const db3 = openPluginDatabase(dir3, { owner: owner3, deviceGuid: dev3, timeZone: 'UTC', now: () => now });
+  try {
+    const g3 = db3.setting('generation');
+    db3.register(dev3, 'linux', 'UTC');
+    for (let i = 0; i < 4; i++) db3.view(dev3).commitSource('c' + i, '1', [syncRecord('c' + i, now - 4000 + i)], now);
+    const begins = [];
+    const sync3 = createReplicaSync({
+      db: db3, every: 0,
+      targets: () => [{ id: 'p', collector: {} }],
+      lastPushedRevision: () => 1,
+      send: async (_c, method, data) => {
+        if (method === 'replicaStatus') return { exists: true, owner: owner3, generation: g3, revision: 0, syncCursor: { table: 'seen', cursor: null }, syncBase: 3 };
+        if (method === 'replicaBegin') { begins.push({ mode: data.mode, reset: data.reset }); return { alreadyReady: true, revision: db3.setting('revision', 0) }; }
+        return {};
+      }
+    });
+    sync3.tick();
+    await waitFor(() => begins.length > 0);
+    await sync3.close();
+    assert.notEqual(db3.setting('generation'), g3, 'diverged partial create rotated generation');
+    assert.deepEqual(begins, [{ mode: 'create', reset: true }]);
+  } finally { db3.close(); }
+});
+
+test('replaceDeviceDay refuses to promote a local alias (~) back to a primary request', async t => {
+  const pair = openSyncPair(await directory(t));
+  const guid = randomUUID();
+  const at = now - 5000;
+  const day = calendarFor('UTC').day(at);
+  try {
+    pair.dst.register(guid, 'linux', 'UTC');
+    pair.dst.view(guid).commitSource('s', '1', [{ ...syncRecord('idA', at, 200), alternateId: 'idB' }], now);
+    const prefix = guid + '\x1f';
+    const keyOf = id => prefix + JSON.stringify(['codex', id]);
+    const applied = pair.dst.replaceDeviceDay(guid, day, {
+      seen: [[keyOf('idA'), day], [keyOf('idB'), day]],
+      buckets: [[0, day, 0, prefix + '/project', 'codex', 'fixture', JSON.stringify([2, 400, 1200, 0, 0, 2, 60, 0])]],
+      details: []
+    }, { platform: 'linux', timeZone: 'UTC', publishedAt: now });
+    assert.equal(applied, 0, 'refuses to promote local ~ alias to primary and double-count');
+    assert.equal(pair.dst.view(guid).buckets(0).reduce((s, b) => s + b.counters[0], 0), 1);
+  } finally { pair.close(); }
+});

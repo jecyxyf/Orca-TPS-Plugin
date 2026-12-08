@@ -195,11 +195,24 @@ export function createReplicaSync({
       let generationMatches = remote.generation === dbGeneration;
       // Capture whether remote is ahead BEFORE pulling, since recovery merges advance local revision.
       const lastPushed = lastPushedRevision ? lastPushedRevision(id, dbGeneration) : null;
-      const remoteAhead = remote.exists && remote.syncCursor === null && generationMatches &&
-        (remote.revision > db.setting('revision', 0) || (lastPushed !== null && remote.revision > lastPushed));
-      // Permanently rotate local generation when a same-generation remote replica is ahead (rollback detected),
-      // so retries and restarts can never fall back to syncDelta onto diverged history.
-      if (remoteAhead && typeof db.rotateGeneration === 'function') {
+      const localRev = db.setting('revision', 0);
+      const localDeltaBase = Number.isSafeInteger(db.deltaBase) ? db.deltaBase : localRev;
+      const unverifiedInChangeLog = Boolean(lastPushedRevision) && lastPushed === null;
+      const remoteAhead = remote.exists && remote.syncCursor === null && generationMatches && (
+        remote.revision > localRev ||
+        (lastPushed !== null && remote.revision > lastPushed) ||
+        (unverifiedInChangeLog && remote.revision > localDeltaBase)
+      );
+      const partialAhead = remote.exists && remote.syncCursor !== null && generationMatches &&
+        Number.isSafeInteger(remote.syncBase) && (
+          remote.syncBase > localRev ||
+          (lastPushed !== null && remote.syncBase > lastPushed) ||
+          (unverifiedInChangeLog && remote.syncBase > localDeltaBase)
+        );
+      // Permanently rotate local generation when a same-generation remote replica (completed or partial)
+      // holds a revision/syncBase this process never pushed (rollback detected), so retries and restarts
+      // can never resume or apply deltas onto diverged history.
+      if ((remoteAhead || partialAhead) && typeof db.rotateGeneration === 'function') {
         dbGeneration = db.rotateGeneration(generation);
         generationMatches = false;
       }
@@ -220,8 +233,10 @@ export function createReplicaSync({
 
       if (!remote.exists || remote.syncCursor !== null) {
         const localRevision = db.setting('revision', 0);
+        const verifiedSyncBase = !lastPushedRevision ||
+          (lastPushed !== null ? remote.syncBase <= lastPushed : remote.syncBase <= localDeltaBase);
         const canResume = remote.exists && remote.syncCursor !== null && generationMatches &&
-          validSyncCursor(remote.syncCursor) &&
+          validSyncCursor(remote.syncCursor) && verifiedSyncBase &&
           Number.isSafeInteger(remote.syncBase) && remote.syncBase <= localRevision &&
           db.changesSince(remote.syncBase) !== null;
         const result = await syncFull(id, collector, owner, 'create', {

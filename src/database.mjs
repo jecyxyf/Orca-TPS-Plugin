@@ -227,6 +227,7 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
     get deviceGuid() { return current().deviceGuid; },
     get calendar() { return current().calendar; },
     get generation() { return generation; },
+    get deltaBase() { return current().deltaBase; },
     ensureCurrent,
     setting: (...args) => current().setting(...args),
     saveSetting(key, value, expectedGeneration, options) {
@@ -697,6 +698,7 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
   const db = {
     deviceGuid: guid, get calendar() { return calendar; }, setting, saveSetting, rotateGeneration, setTimeZone,
     get revision() { return revision; },
+    get deltaBase() { return deltaBase; },
     finishScan: (at = now()) => db.pruneDevices(at),
     readSyncBatch, changesSince,
     checkpoint() { main.exec('PRAGMA wal_checkpoint(TRUNCATE)'); },
@@ -1270,10 +1272,11 @@ function pluginDatabaseViews(main, m, db, ops) {
       // Replacing a day is only safe when every primary request counted locally is also primary in incoming.
       if (daySeenIdsQuery.all(day, ...limits).some(row => !incomingPrimary.has(row.id))) return 0;
     }
-    // Never insert a day's buckets or aliases if any incoming ID already lives as a primary on a different day.
+    // Never insert a day's buckets or aliases if any incoming primary ID is already a local alias (~)
+    // or already lives as a primary on a different day.
     for (const id of incomingPrimary) {
       const existing = m.seen.get(id);
-      if (existing && existing.day !== day && !existing.day.endsWith('~')) return 0;
+      if (existing && (existing.day.endsWith('~') || existing.day !== day)) return 0;
     }
     for (const id of incomingAliases) {
       if (incomingPrimary.has(id)) continue;

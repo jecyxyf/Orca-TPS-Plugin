@@ -374,6 +374,9 @@ export async function createPluginCollection(orca, {
   }
 
   async function connect(peer, generation) {
+    // Clear prior connection readiness before attaching a new collector so replicas.tick() never uses it mid-handshake.
+    peer.scannedGeneration = undefined;
+    peer.seededGeneration = undefined;
     const collector = await openRemote(peer.destination, { signal });
     if (signal.aborted || peers.get(peer.key) !== peer) {
       await collector.close();
@@ -385,6 +388,8 @@ export async function createPluginCollection(orca, {
     if (!validInstallationId(identity.guid) || !['linux', 'darwin', 'win32'].includes(identity.platform)) {
       throw new Error('Remote device identity is unavailable');
     }
+    const prevGuid = peer.guid;
+    if (prevGuid && prevGuid !== identity.guid && byDevice.get(prevGuid) === peer) byDevice.delete(prevGuid);
     peer.guid = identity.guid;
     peer.platform = identity.platform;
     const existing = byDevice.get(peer.guid);
@@ -691,11 +696,8 @@ export async function createPluginCollection(orca, {
   }
 
   try {
-    const cached = await readRemoteDeviceCache(root);
-    for (const packet of cached.personal.values()) db.retainArchive(packet, cached.relays.get(packet.deviceGuid));
     peersConfig = await readSyncPeersConfig(root);
-    // If sync-peers.json proves this generation already pushed a higher revision before, the local DB was
-    // rolled back; rotate generation immediately so no peer receives a diverged same-generation delta.
+    // Check for a rolled-back local DB BEFORE retainArchive or any other write can bump revision.
     const startupGen = db.setting('generation');
     const startupRev = db.setting('revision', 0);
     const rolledBack = Object.values(peersConfig.peers ?? {}).some(entry => {
@@ -704,6 +706,8 @@ export async function createPluginCollection(orca, {
       return vals.length > 0 && Math.max(...vals) > startupRev;
     });
     if (rolledBack) db.rotateGeneration(db.generation);
+    const cached = await readRemoteDeviceCache(root);
+    for (const packet of cached.personal.values()) db.retainArchive(packet, cached.relays.get(packet.deviceGuid));
     db.pruneDuplicateDevices(new Set([local.guid]), db.generation);
     // Replicas pushed to this machine are merged by the first tick in the background, so startup never
     // waits for a large first merge.
