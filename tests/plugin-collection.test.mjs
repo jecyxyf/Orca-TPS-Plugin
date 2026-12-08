@@ -286,9 +286,12 @@ test('plugin removes legacy manager files while keeping old databases, collects 
 
     // Deleting the remote replica triggers automatic re-creation and chunked resume even without new local writes.
     const currentRevision = (await replicaRevision(remoteReplica)).revision;
-    for (const suffix of ['', '-wal', '-shm']) await unlink(remoteReplica + suffix).catch(() => {});
     interruptedOnce = false;
     interruptBatch = true;
+    await waitFor(async () => {
+      for (const suffix of ['', '-wal', '-shm']) await unlink(remoteReplica + suffix).catch(() => {});
+      return !existsSync(remoteReplica) || interruptedOnce;
+    });
     await waitFor(() => interruptedOnce);
     interruptBatch = false;
     await waitFor(async () => (await completedReplica(remote, primaryOwner))?.revision === currentRevision);
@@ -325,7 +328,10 @@ test('plugin removes legacy manager files while keeping old databases, collects 
 
     // Turning Remote DB sync back off stops syncing even if the remote database is removed.
     assert.deepEqual(await plugin.setReplicaSyncEnabled(false), { enabled: false, saved: true });
-    for (const suffix of ['', '-wal', '-shm']) await unlink(remoteReplica + suffix).catch(() => {});
+    await waitFor(async () => {
+      for (const suffix of ['', '-wal', '-shm']) await unlink(remoteReplica + suffix).catch(() => {});
+      return !existsSync(remoteReplica);
+    });
     const before = syncLog.length;
     await delay(160);
     assert.equal(await replicaRevision(remoteReplica), null);
@@ -532,10 +538,11 @@ test('staged full rebuild preserves the existing readable replica across an inte
     view.commitSource('s1', 'v1', Array.from({ length: 5 }, (_, i) => ({ ...request(100 + i), id: 'req-' + i })), now);
 
     collector = await openRemoteCollector({}, { launch: launchFixture(remote, { USERPROFILE: remote, HOME: remote }) });
-    let failStage = false, failedOnce = false, modes = [];
+    let failStage = false, failedOnce = false, errorCount = 0, modes = [];
     sync = createReplicaSync({
       db, every: 0, batchSize: 2,
       targets: () => [{ id: 'r1', collector }],
+      onError: () => { errorCount += 1; },
       send: async (c, method, data) => {
         if (method === 'replicaBegin') modes.push(data.mode);
         if (failStage && method === 'replicaBatch' && !failedOnce) {
@@ -547,8 +554,10 @@ test('staged full rebuild preserves the existing readable replica across an inte
     });
 
     // Initial create
-    sync.tick();
-    await waitFor(() => completedReplica(remote, owner));
+    await waitFor(() => {
+      sync.tick();
+      return completedReplica(remote, owner);
+    });
     const remoteFile = replicaDatabasePath(remote, owner);
     const initial = await replicaRevision(remoteFile, true);
 
@@ -559,15 +568,18 @@ test('staged full rebuild preserves the existing readable replica across an inte
 
     // Interrupt staged rebuild and verify previous replica stays intact and readable.
     failStage = true;
-    sync.tick();
-    await waitFor(() => failedOnce);
-    await delay(80);
+    await waitFor(() => {
+      sync.tick();
+      return failedOnce && errorCount >= 1;
+    });
     assert.deepEqual(await replicaRevision(remoteFile, true), initial);
 
     // Resume succeeds via stage mode and reaches latest revision.
     failStage = false;
-    sync.tick();
-    await waitFor(async () => (await replicaRevision(remoteFile, true))?.revision === targetRev);
+    await waitFor(async () => {
+      sync.tick();
+      return (await replicaRevision(remoteFile, true))?.revision === targetRev;
+    });
     assert.ok(modes.includes('stage'));
   } finally {
     await sync?.close();
@@ -882,8 +894,10 @@ test('remote replica coexists with a remote primary DB, checks delta baseRevisio
     await utimes(staleDir, oldTime, oldTime);
 
     sync = createReplicaSync({ db: dbA, every: 0, targets: () => [{ id: 'b', collector: collectorB }] });
-    sync.tick();
-    await waitFor(async () => (await completedReplica(hostB, ownerA))?.revision === dbA.setting('revision'));
+    await waitFor(async () => {
+      sync.tick();
+      return (await completedReplica(hostB, ownerA))?.revision === dbA.setting('revision');
+    });
     assert.equal(existsSync(staleDir), false, 'stale stage folder must be cleaned automatically');
 
     // Host B's own primary database is completely untouched and operational.
@@ -902,8 +916,10 @@ test('remote replica coexists with a remote primary DB, checks delta baseRevisio
     try {
       w.prepare('INSERT OR REPLACE INTO settings VALUES (?, ?)').run('revision', JSON.stringify(dbA.setting('revision') + 10));
     } finally { w.close(); }
-    sync.tick();
-    await waitFor(async () => (await completedReplica(hostB, ownerA))?.revision === dbA.setting('revision'));
+    await waitFor(async () => {
+      sync.tick();
+      return (await completedReplica(hostB, ownerA))?.revision === dbA.setting('revision');
+    });
   } finally {
     await sync?.close();
     await opsB.close();
