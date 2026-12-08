@@ -428,7 +428,7 @@
     #ladder-ranking-content > :not(.ladder-ranking-scroll) { flex: none; }
     .ladder-ranking-scroll { flex: 1; min-block-size: 0; }
     .war-tabs.ladder-tabs { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 8px; }
-    .ladder-tabs .war-tab { min-width: 0; padding: 6px 4px; font-size: 13px; overflow-wrap: anywhere; }
+    .ladder-tabs .war-tab { min-width: 0; padding: 6px 4px; font-size: 14px; overflow-wrap: anywhere; }
     html:is(:lang(zh-CN), :lang(zh-TW)) .ladder-tabs { grid-template-columns: minmax(0, 1.2fr) repeat(3, minmax(0, 1fr)); }
     .ladder-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
     .ladder-control { min-height: 28px; padding: 4px 10px; border-radius: 10px; font-size: 12px; font-weight: 700; }
@@ -519,12 +519,12 @@
     .ladder-user-stat-top {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 4px; min-width: 0;
     }
-    .ladder-user-stat dt { color: var(--muted); font-size: 11px; font-weight: 650; white-space: nowrap; }
+    .ladder-user-stat dt { color: var(--muted); font-size: 13px; font-weight: 650; white-space: nowrap; }
     .ladder-user-stat dd { min-width: 0; margin: 0; font-variant-numeric: tabular-nums; }
-    .ladder-user-stat .ladder-badge-slot { align-self: flex-start; margin-top: 1px; }
-    .ladder-user-stat .ladder-badge-slot .rank-badge { height: 18px; padding: 0 6px; font-size: 9.5px; }
-    .ladder-user-rank { font-size: 11px; font-weight: 800; color: var(--ink); overflow-wrap: anywhere; white-space: nowrap; }
-    .ladder-user-tokens { color: var(--blue); font-size: 13.5px; font-weight: 800; text-align: start; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ladder-user-stat .ladder-badge-slot { align-self: flex-start; margin-top: 2px; }
+    .ladder-user-stat .ladder-badge-slot .rank-badge { height: 20px; padding: 0 7px; font-size: 11px; }
+    .ladder-user-rank { font-size: 13px; font-weight: 800; color: var(--ink); overflow-wrap: anywhere; white-space: nowrap; }
+    .ladder-user-tokens { color: var(--blue); font-size: 16px; font-weight: 800; text-align: start; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .ladder-mine {
       min-width: 0; margin: 0; color: var(--purple); font-size: 15px; font-weight: 800; line-height: 1.25;
       letter-spacing: -.2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1173,8 +1173,10 @@
       .ladder-mine { font-size: 14px; }
       .ladder-account-name .ladder-avatar { width: 30px; height: 30px; }
       .ladder-user-stat { padding: 0 6px; }
-      .ladder-user-rank { font-size: 10px; }
-      .ladder-user-tokens { font-size: 12px; }
+      .ladder-user-stat dt { font-size: 12px; }
+      .ladder-user-stat .ladder-badge-slot .rank-badge { height: 19px; padding: 0 6px; font-size: 10px; }
+      .ladder-user-rank { font-size: 12px; }
+      .ladder-user-tokens { font-size: 14px; }
       .ladder-toolbar {
         --ladder-toolbar-action-width: 36px;
         --ladder-toolbar-toggle-width: 24px;
@@ -1182,7 +1184,7 @@
       .ladder-rows li { --ladder-row-gap: 5px; }
       .ladder-rows .ladder-speed-row { --ladder-row-gap: 4px; }
       .ladder-rank { min-width: 1.8ch; font-size: 13px; }
-      .ladder-tabs .war-tab { padding: 5px 3px; font-size: 12px; }
+      .ladder-tabs .war-tab { padding: 5px 3px; font-size: 13px; }
       .ladder-total { font-size: 14px; }
       .ladder-name { font-size: 14px; }
       .war-totals { gap: 4px; }

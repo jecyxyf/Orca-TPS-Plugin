@@ -277,7 +277,7 @@ test('Personal Stats and the Leaderboard show calendar mode first and select it 
   assert.match(css.get('.heat-cell:hover::after').animation, /star-ripple/);
   assert.match(html, /class="ladder-controls-head"/);
   assert.equal(css.get('.ladder-total').background, 'transparent');
-  assert.equal(css.get('.ladder-tabs .war-tab')['font-size'], '13px');
+  assert.equal(css.get('.ladder-tabs .war-tab')['font-size'], '14px');
   assert.equal(css.get('.ladder-recent-meta').order, '-1');
   assert.equal(css.get('.ladder-recent-meta')['flex-direction'], 'row');
   assert.deepEqual([...html.matchAll(/data-ladder-mode="([^"]+)" aria-pressed="([^"]+)"/g)]
@@ -638,7 +638,7 @@ test('leaderboard ranks assign royal tier badges and speed tab marks top three w
   assert.equal(css.get('.rank-badge').height, '18px');
   assert.equal(css.get('.rank-badge')['justify-content'], 'center');
   assert.equal(css.get('.rank-badge')['min-width'], 'var(--ladder-badge-width, 0px)');
-  assert.equal(css.get('.ladder-user-stat .ladder-badge-slot .rank-badge').height, '18px');
+  assert.equal(css.get('.ladder-user-stat .ladder-badge-slot .rank-badge').height, '20px');
   assert.match(html, /function alignLadderBadges\(container\)/);
   assert.match(html, /alignLadderBadges\(element\('rows'\)\)/);
   assert.match(html, /alignLadderBadges\(element\('personal-ranks'\)\)/);
