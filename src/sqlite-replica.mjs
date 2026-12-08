@@ -149,6 +149,20 @@ export function createReplicaSync({
     }
   }
 
+  function validSyncCursor(value) {
+    if (!value || typeof value !== 'object') return false;
+    if (value.done === true) return true;
+    if (typeof value.table !== 'string' || !SYNC_TABLES.includes(value.table)) return false;
+    if (value.cursor === null || value.cursor === undefined) return true;
+    if (value.table === 'buckets') {
+      return Array.isArray(value.cursor) && value.cursor.length === 6 &&
+        Number.isSafeInteger(value.cursor[0]) && typeof value.cursor[1] === 'string' &&
+        Number.isSafeInteger(value.cursor[2]) && typeof value.cursor[3] === 'string' &&
+        typeof value.cursor[4] === 'string' && typeof value.cursor[5] === 'string';
+    }
+    return typeof value.cursor === 'string';
+  }
+
   async function syncTarget({ id, collector }) {
     const state = stateFor(id);
     const generation = db.generation;
@@ -160,10 +174,12 @@ export function createReplicaSync({
       const remote = await send(collector, 'replicaStatus', { owner });
       checkSync(generation);
       const generationMatches = remote.generation === dbGeneration;
+      // Capture whether remote is ahead BEFORE pulling, since recovery merges advance local revision.
+      const remoteAhead = remote.exists && remote.syncCursor === null && generationMatches &&
+        remote.revision > db.setting('revision', 0);
       // A completed replica from another generation, or one ahead of us, is our only backup of data this
       // database may have lost. Merge it back first and never overwrite it before that succeeded.
-      const replacesBackup = remote.exists && remote.syncCursor === null &&
-        (!generationMatches || remote.revision > db.setting('revision', 0));
+      const replacesBackup = remote.exists && remote.syncCursor === null && (!generationMatches || remoteAhead);
       const backupKey = replacesBackup ? `${remote.generation ?? 'none'}:${remote.revision}` : null;
       if (remote?.syncState && onRemoteSyncState) {
         await onRemoteSyncState({ id, collector }, remote.syncState, generation, { includeOwn: replacesBackup, backupKey });
@@ -176,6 +192,7 @@ export function createReplicaSync({
       if (!remote.exists || remote.syncCursor !== null) {
         const localRevision = db.setting('revision', 0);
         const canResume = remote.exists && remote.syncCursor !== null && generationMatches &&
+          validSyncCursor(remote.syncCursor) &&
           Number.isSafeInteger(remote.syncBase) && remote.syncBase <= localRevision &&
           db.changesSince(remote.syncBase) !== null;
         const result = await syncFull(collector, owner, 'create', {
@@ -192,8 +209,9 @@ export function createReplicaSync({
         const result = await syncFull(collector, owner, 'stage', { generation });
         if (typeof result === 'number') syncedRevision = result;
         else { syncedRevision = result.revision; lastResult = result; }
-      } else if (syncedRevision > db.setting('revision', 0)) {
-        // Remote revision is ahead of the primary in the same generation; replace it via a staged rebuild.
+      } else if (remoteAhead || syncedRevision > db.setting('revision', 0)) {
+        // Remote revision was ahead of the primary in the same generation; always replace via a staged rebuild
+        // even if recovery merges bumped local revision past remote.revision.
         const result = await syncFull(collector, owner, 'stage', { generation, replace: true });
         if (typeof result === 'number') syncedRevision = result;
         else { syncedRevision = result.revision; lastResult = result; }
@@ -220,6 +238,7 @@ export function createReplicaSync({
           }
         }
       }
+      checkSync(generation);
       if (onSynced) {
         await onSynced({ id, collector }, {
           syncState: lastResult?.syncState ?? remote?.syncState ?? null,

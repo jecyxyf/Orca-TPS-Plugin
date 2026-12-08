@@ -2019,3 +2019,196 @@ test('a same-generation rollback never overwrites a newer peer backup if merging
     assert.equal(backupReqs(), 3, 'newer request recovered from same-generation backup');
   } finally { await p1.close(); }
 });
+
+test('a same-generation ahead replica still rebuilds via stage even if backup recovery bumps local revision past it', async t => {
+  const dir = await directory(t);
+  const owner = randomUUID(), dev = randomUUID();
+  const db = openPluginDatabase(dir, { owner, deviceGuid: dev, timeZone: 'UTC', now: () => now });
+  try {
+    const gen = db.setting('generation');
+    db.register(dev, 'linux', 'UTC');
+    const modes = [];
+    const sync = createReplicaSync({
+      db, every: 0,
+      targets: () => [{ id: 'peer-1', collector: {} }],
+      send: async (_c, method, data) => {
+        if (method === 'replicaStatus') {
+          return {
+            exists: true, owner, generation: gen, revision: 2, syncCursor: null, syncBase: null,
+            syncState: { fingerprint: 'x', files: {} }
+          };
+        }
+        if (method === 'replicaBegin') {
+          modes.push({ mode: data.mode, replace: data.replace });
+          return { alreadyReady: true, revision: db.setting('revision', 0) };
+        }
+        return {};
+      },
+      onRemoteSyncState: async () => {
+        // Recovery bumps local revision from 1 to 4 (past remote.revision=2).
+        for (let i = 0; i < 3; i++) db.view(dev).commitSource('r' + i, 'v1', [syncRecord('rec-' + i, now - 1000 + i)], now);
+      },
+      canReplace: async () => true
+    });
+    sync.tick();
+    await waitFor(() => modes.length > 0);
+    await sync.close();
+    assert.deepEqual(modes[0], { mode: 'stage', replace: true });
+  } finally { db.close(); }
+});
+
+test('an initially empty replicas folder never disables recovering local history from a later peer replica', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), other = path.join(base, 'other');
+  const owner1 = randomUUID(), owner2 = randomUUID();
+  const { guid: guid1 } = seedLocalDeviceData(pc1, owner1, [syncRecord('lost-local-1', now - 8000), syncRecord('lost-local-2', now - 7000)]);
+  seedLocalDeviceData(other, owner2, [syncRecord('other-1', now - 6000)]);
+  // Merge pc1 into other so other holds pc1's lost history, then wipe pc1's DB.
+  const otherDb = openPluginDatabase(other, { owner: owner2, timeZone: 'UTC', now: () => now });
+  try { await mergeFromDatabaseFile(otherDb, pluginDatabasePath(pc1), { localGuid: otherDb.deviceGuid, now }); }
+  finally { otherDb.close(); }
+  for (const suffix of ['', '-wal', '-shm']) await rm(pluginDatabasePath(pc1) + suffix, { force: true });
+
+  // Start pc1 with an empty replicas/ folder first so sync-peers.json writes local-replicas with {}.
+  const p1 = await makeTestCollection(pc1, { store: new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', false]]) });
+  try {
+    p1.start();
+    await waitFor(async () => (await readSyncPeersConfig(pc1)).peers['local-replicas']?.fingerprint === '{}');
+    // Now peer pushes its replica containing pc1's lost local history.
+    await copyDatabaseAsReplica(other, pc1, owner2);
+    await waitFor(() => p1.summary()?.windows?.past365?.requests === 3, 10000);
+    assert.deepEqual(deviceSeenIds(pc1, guid1), ['lost-local-1', 'lost-local-2']);
+  } finally { await p1.close(); }
+});
+
+test('setTimeZone reprojects seen.day and details.day, and cross-timezone old pruned days never double-count', async t => {
+  const base = await directory(t);
+  const rootA = path.join(base, 'a'), rootB = path.join(base, 'b');
+  const shared = randomUUID();
+  // 20:00Z on day-2 is day-2 in UTC and day-1 in Asia/Shanghai.
+  const recentMidnight = Date.UTC(2026, 11, 6, 20, 0, 0);
+  const oldMidnight = Date.UTC(2026, 9, 24, 20, 0, 0);
+  const testNow = Date.UTC(2026, 11, 8, 12, 0, 0);
+
+  const dbA = openPluginDatabase(rootA, { owner: randomUUID(), deviceGuid: randomUUID(), timeZone: 'UTC', now: () => testNow });
+  const dbB = openPluginDatabase(rootB, { owner: randomUUID(), deviceGuid: randomUUID(), timeZone: 'Asia/Shanghai', now: () => testNow });
+  try {
+    dbA.register(shared, 'linux', 'UTC');
+    dbA.view(shared).commitSource('s1', 'v1', [syncRecord('tz-recent', recentMidnight, 200)], testNow);
+    assert.equal(dbA.setTimeZone('Asia/Shanghai'), true);
+    const rawA = new DatabaseSync(pluginDatabasePath(rootA), { readOnly: true });
+    try {
+      const prefix = shared + '\x1f';
+      const det = rawA.prepare('SELECT day FROM details WHERE id>=? AND id<?').get(prefix, shared + '\x20');
+      const seen = rawA.prepare('SELECT day FROM seen WHERE id>=? AND id<?').get(prefix, shared + '\x20');
+      assert.equal(det.day, '2026-12-07', 'details.day updated on setTimeZone');
+      assert.equal(seen.day, '2026-12-07', 'seen.day updated on setTimeZone');
+    } finally { rawA.close(); }
+
+    // Cross-timezone old pruned day (>32d) with 0 details must not double-count across adjacent days.
+    const oldDev = randomUUID();
+    dbA.register(oldDev, 'linux', 'UTC');
+    dbA.view(oldDev).commitSource('o', 'v1', [syncRecord('old-1', oldMidnight, 100)], testNow);
+    const fixA = new DatabaseSync(pluginDatabasePath(rootA));
+    try { fixA.prepare('DELETE FROM details WHERE id>=? AND id<?').run(oldDev + '\x1f', oldDev + '\x20'); } finally { fixA.close(); }
+    dbB.register(oldDev, 'linux', 'Asia/Shanghai');
+    dbB.view(oldDev).commitSource('o', 'v1', [syncRecord('old-1', oldMidnight, 100), syncRecord('old-2', oldMidnight + 3600_000, 100)], testNow);
+    const fixB = new DatabaseSync(pluginDatabasePath(rootB));
+    try { fixB.prepare('DELETE FROM details WHERE id>=? AND id<?').run(oldDev + '\x1f', oldDev + '\x20'); } finally { fixB.close(); }
+    await mergeFromDatabaseFile(dbA, pluginDatabasePath(rootB), { localGuid: dbA.deviceGuid, now: testNow });
+    const reqs = dbA.view(oldDev).buckets(0).reduce((s, b) => s + b.counters[0], 0);
+    assert.equal(reqs, 1, 'refuses un-reprojected cross-timezone old day buckets that would double-count');
+  } finally { dbA.close(); dbB.close(); }
+});
+
+test('3-node triangle sync propagates streaming token upgrades, aliases, and account metadata to a fixed point', async t => {
+  const base = await directory(t);
+  const roots = ['a', 'b', 'c'].map(n => path.join(base, n));
+  const guids = [randomUUID(), randomUUID(), randomUUID()];
+  const dev4 = randomUUID();
+  const d1 = now - 3 * 86_400_000, d3 = now - 86_400_000;
+  const dbs = roots.map((r, i) => openPluginDatabase(r, { owner: randomUUID(), deviceGuid: guids[i], timeZone: 'UTC', now: () => now }));
+  try {
+    for (let i = 0; i < 3; i++) dbs[i].register(guids[i], 'linux', 'UTC');
+    dbs[0].register(dev4, 'win32', 'UTC');
+    dbs[0].view(dev4).commitSource('w', '1', [
+      { ...syncRecord('w4', d3 + 4000, 200), alternateId: 'w4-alt' }
+    ], now);
+    dbs[1].register(dev4, 'win32', 'UTC');
+    dbs[1].view(dev4).commitSource('w', '1', [
+      syncRecord('w2', d1 + 2000, 100),
+      { ...syncRecord('w4', d3 + 4000, 500), alternateId: 'w4-alt' }
+    ], now);
+    dbs[1].saveSetting('account:' + dev4, 99, undefined, { sync: true });
+    dbs[1].saveSetting('published:' + dev4, now + 5000, undefined, { sync: true });
+    dbs[2].register(dev4, 'win32', 'UTC');
+    dbs[2].view(dev4).commitSource('w', '1', [syncRecord('w5', d3 + 1000, 100)], now);
+
+    for (let round = 0; round < 3; round++) {
+      for (let i = 0; i < 3; i++) {
+        await mergeFromDatabaseFile(dbs[i], pluginDatabasePath(roots[(i + 1) % 3]), { localGuid: guids[i], allowLocal: false, now });
+      }
+    }
+    for (let i = 0; i < 3; i++) {
+      const raw = new DatabaseSync(pluginDatabasePath(roots[i]), { readOnly: true });
+      try {
+        const primary = raw.prepare("SELECT id FROM seen WHERE id>=? AND id<? AND substr(day,-1)<>'~'").all(dev4 + '\x1f', dev4 + '\x20')
+          .map(r => JSON.parse(r.id.slice(dev4.length + 1)).at(-1)).sort();
+        const aliases = raw.prepare("SELECT id FROM seen WHERE id>=? AND id<? AND substr(day,-1)='~'").all(dev4 + '\x1f', dev4 + '\x20')
+          .map(r => JSON.parse(r.id.slice(dev4.length + 1)).at(-1)).sort();
+        assert.deepEqual(primary, ['w2', 'w4', 'w5']);
+        assert.deepEqual(aliases, ['w4-alt'], 'alias propagated incrementally to all nodes');
+      } finally { raw.close(); }
+      assert.equal(dbs[i].view(dev4).details().find(r => r.id === 'w4').freshInputTokens, 500, 'richer w4 converged on all nodes');
+      assert.equal(dbs[i].setting('account:' + dev4), 99, 'account metadata propagated to all nodes');
+      // Alias propagated incrementally so scanning w4-alt does not double-count.
+      dbs[i].view(dev4).commitSource('w-alt', '2', [{ ...syncRecord('w4-alt', d3 + 4000, 500), alternateId: 'w4' }], now);
+      assert.equal(dbs[i].view(dev4).buckets(0).reduce((s, b) => s + b.counters[0], 0), 3);
+    }
+    for (let i = 0; i < 3; i++) {
+      const res = await mergeFromDatabaseFile(dbs[i], pluginDatabasePath(roots[(i + 1) % 3]), { localGuid: guids[i], allowLocal: false, now });
+      assert.equal(res.changed, false, 'reached exact fixed point with no ping-pong');
+    }
+  } finally { for (const db of dbs) db.close(); }
+});
+
+test('sync rejects malformed rows, invalid export limits/IDs, reserved settings, and never retires non-subset duplicates', async t => {
+  const pair = openSyncPair(await directory(t));
+  const guid = randomUUID();
+  const day = calendarFor('UTC').day(now - 5000);
+  try {
+    pair.src.register(guid, 'linux', 'UTC');
+    pair.src.view(guid).commitSource('s', '1', [syncRecord('r1', now - 5000, 100)], now);
+    const fileSrc = pluginDatabasePath(pair.srcRoot);
+
+    // limit <= 0 is clamped safely (never infinite loop / LIMIT -1), and huge ids list is rejected.
+    const clamped = exportDatabaseDeviceBatch(fileSrc, { guid, kind: 'full_seen', limit: -1 });
+    assert.equal(clamped.rows.length, 1);
+    assert.throws(() => exportDatabaseDeviceBatch(fileSrc, { guid, kind: 'day_details_by_ids', ids: Array(2001).fill(guid + '\x1fx') }), /Too many/);
+
+    // Malformed counters and wrong day are rejected without crashing view.buckets().
+    const prefix = guid + '\x1f';
+    pair.dst.replaceDeviceDay(guid, day, {
+      seen: [[prefix + '["codex","r1"]', day], [prefix + '["codex","wrong-day"]', '2020-01-01']],
+      buckets: [[0, day, 0, prefix + '/p', 'codex', 'm', 'NOT_JSON'], [0, '2020-01-01', 0, prefix + '/p', 'codex', 'm', '[1,1,1,0,0,0,0,0]']],
+      details: []
+    }, { platform: 'linux', timeZone: 'UTC', publishedAt: now });
+    assert.deepEqual(pair.dst.view(guid).buckets(0), [], 'malformed and wrong-day buckets were dropped');
+
+    // pruneDuplicateDevices verifies exact SQL subset: even 1 unique middle request prevents retiring old GUID!
+    const oldGuid = randomUUID(), newGuid = randomUUID();
+    const sharedIds = Array.from({ length: 40 }, (_, i) => 'k' + String(i).padStart(3, '0'));
+    pair.dst.register(oldGuid, 'linux', 'UTC');
+    pair.dst.view(oldGuid).commitSource('old', '1', [
+      ...sharedIds.map((id, i) => syncRecord(id, now - 60_000 + i)),
+      syncRecord('k020-unique-middle', now - 30_000)
+    ], now);
+    pair.dst.register(newGuid, 'linux', 'UTC');
+    pair.dst.view(newGuid).commitSource('new', '1', [
+      ...sharedIds.map((id, i) => syncRecord(id, now - 60_000 + i)),
+      syncRecord('k999-extra-1', now - 20_000),
+      syncRecord('k999-extra-2', now - 10_000)
+    ], now);
+    assert.deepEqual(pair.dst.pruneDuplicateDevices(new Set([newGuid])), [], 'unique middle request prevented retiring oldGuid');
+  } finally { pair.close(); }
+});

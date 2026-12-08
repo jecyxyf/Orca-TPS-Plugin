@@ -23,6 +23,7 @@ const PRIMARY_KEY = 'tps:database-primary';
 const REPLICA_SYNC_KEY = 'tps:replica-sync-enabled';
 const REMOTE_DISCOVERY_MS = 5_000;
 const DAY_MS = 24 * HOUR_MS;
+const MAX_DECOMPRESS_BYTES = 16 * 1024 * 1024;
 const cutoffFor = (view, at) => Date.parse(view.calendar.dayAgo(at, RETENTION_DAYS - 1)) - DAY_MS;
 const sourceAddress = ({ host, port, username }) => JSON.stringify([host.toLowerCase(), port, username]);
 
@@ -144,23 +145,30 @@ export async function createPluginCollection(orca, {
     const { fingerprint, files } = syncStateFingerprint(state, { excludeOwner: owner, includePrimary: false });
     const saved = peersConfig.peers['local-replicas'];
     if (saved && saved.localGeneration === localGen && saved.fingerprint === fingerprint) return false;
-    const allowLocal = !(saved?.localGeneration === localGen && saved.fingerprint);
+    // Recover our own device once per individual source file in this local generation; an empty directory
+    // never marks future replicas as already recovered.
+    const syncedSources = new Set(
+      saved?.localGeneration === localGen && Array.isArray(saved.syncedSources) ? saved.syncedSources : []
+    );
     let mergedAny = false;
     for (const sourceId of Object.keys(files)) {
       if (signal.aborted) return false;
       const rOwner = sourceId.slice('replica:'.length);
       const filename = replicaDatabasePath(root, rOwner);
       const result = await mergeFromDatabaseFile(db, filename, {
-        localGuid: local.guid, allowLocal, generation, batchSize: replicaBatchSize || 500
+        localGuid: local.guid, allowLocal: !syncedSources.has(sourceId),
+        directGuids: new Set([local.guid, ...byDevice.keys()]), generation, batchSize: replicaBatchSize || 500
       });
       if (result.changed) mergedAny = true;
+      syncedSources.add(sourceId);
     }
     if (signal.aborted) return false;
     await savePeerSyncRecord('local-replicas', {
       localGeneration: localGen,
       fingerprint,
       syncedAt: clock(),
-      files
+      files,
+      syncedSources: [...syncedSources]
     });
     if (mergedAny) {
       db.pruneDuplicateDevices(new Set([local.guid, ...byDevice.keys()]), generation);
@@ -182,23 +190,29 @@ export async function createPluginCollection(orca, {
       db.ensureCurrent(generation);
       const localGen = db.setting('generation');
       const saved = peersConfig.peers[peerGuid];
-      // This machine's own requests come back only until one pull succeeds for this local database generation.
-      const allowLocal = !(saved?.localGeneration === localGen && saved.fingerprint);
-      const backupAlreadyMerged = Boolean(backupKey) && saved?.localGeneration === localGen && saved.ownBackupKey === backupKey;
+      const sameGeneration = saved?.localGeneration === localGen;
+      const syncedSources = new Set(
+        sameGeneration && Array.isArray(saved.syncedSources)
+          ? saved.syncedSources
+          : (sameGeneration && saved?.files ? Object.keys(saved.files) : [])
+      );
+      const backupAlreadyMerged = Boolean(backupKey) && sameGeneration && saved.ownBackupKey === backupKey;
       // Our own replica on the peer is normally skipped (it only echoes our pushes), but after the local
       // database was rebuilt, or when the replica is ahead of us, it is the backup to recover from.
-      const includeOwn = allowLocal || (requestOwn && !backupAlreadyMerged);
-      if (!includeOwn && knownSyncState?.fingerprint && saved && saved.localGeneration === localGen &&
+      const ownNotCheckedYet = !sameGeneration || !saved?.fingerprint;
+      const includeOwn = ownNotCheckedYet || (requestOwn && !backupAlreadyMerged);
+      if (!includeOwn && knownSyncState?.fingerprint && sameGeneration &&
           saved.fingerprint === knownSyncState.fingerprint) {
         return { changed: false, skipped: true };
       }
       if (!includeOwn && knownSyncState?.files && Object.keys(knownSyncState.files).length === 0) {
         await savePeerSyncRecord(peerGuid, {
-          ...(saved?.localGeneration === localGen ? saved : {}),
+          ...(sameGeneration ? saved : {}),
           localGeneration: localGen,
           fingerprint: knownSyncState.fingerprint,
           syncedAt: clock(),
           files: {},
+          syncedSources: [...syncedSources],
           ...(saved?.writtenFile ? { writtenFile: saved.writtenFile } : {}),
           ...(saved?.pushedRevision !== undefined ? { pushedRevision: saved.pushedRevision } : {})
         });
@@ -212,31 +226,51 @@ export async function createPluginCollection(orca, {
       const peerFiles = { ...(manifest.files ?? {}) };
       delete peerFiles[ownKey];
       const peerFingerprint = includeOwn ? JSON.stringify(peerFiles) : manifest.fingerprint;
-      if (!includeOwn && saved && saved.localGeneration === localGen && saved.fingerprint === peerFingerprint) {
+      if (!includeOwn && sameGeneration && saved.fingerprint === peerFingerprint) {
         return { changed: false, skipped: true };
       }
       let mergedAny = false;
-      let mergedBackupKey = saved?.localGeneration === localGen ? (saved.ownBackupKey ?? null) : null;
+      let mergedBackupKey = sameGeneration ? (saved.ownBackupKey ?? null) : null;
       for (const source of manifest.sources ?? []) {
         signal.throwIfAborted();
         db.ensureCurrent(generation);
+        const allowLocalForSource = source.sourceId === ownKey || !syncedSources.has(source.sourceId);
         const result = await syncFromSource(db, source, {
-          fetchDeviceDays: async guid => {
+          beginSnapshot: async () => {
             signal.throwIfAborted();
-            return (await collector.request('syncDeviceDays', { sourceId: source.sourceId, guid }))?.device ?? null;
+            try {
+              return (await collector.request('syncSnapshotBegin', { sourceId: source.sourceId }))?.snapshotId ?? null;
+            } catch (error) {
+              if (/Unknown collection request/i.test(error?.message ?? '')) return null;
+              throw error;
+            }
+          },
+          endSnapshot: async snapshotId => {
+            await collector.request('syncSnapshotEnd', { snapshotId }).catch(() => {});
+          },
+          fetchDeviceDays: async (guid, snapshotId) => {
+            signal.throwIfAborted();
+            return (await collector.request('syncDeviceDays', {
+              sourceId: source.sourceId, guid, ...(snapshotId !== null ? { snapshotId } : {})
+            }))?.device ?? null;
           },
           fetchBatch: async request => {
             signal.throwIfAborted();
             const reply = await collector.request('syncExport', { sourceId: source.sourceId, ...request });
-            const rows = JSON.parse(zstdDecompressSync(Buffer.from(reply.data, 'base64')).toString('utf8'));
+            const rows = JSON.parse(
+              zstdDecompressSync(Buffer.from(reply.data, 'base64'), { maxOutputLength: MAX_DECOMPRESS_BYTES }).toString('utf8')
+            );
             return { rows, nextCursor: reply.nextCursor, done: reply.done };
           },
-          localGuid: local.guid, allowLocal: allowLocal || source.sourceId === ownKey, generation,
+          localGuid: local.guid, allowLocal: allowLocalForSource,
+          directGuids: new Set([local.guid, peerGuid, ...byDevice.keys()]), generation,
           batchSize: replicaBatchSize || 500, now: clock()
         });
         if (result.changed) mergedAny = true;
         if (source.sourceId === ownKey) {
           mergedBackupKey = `${source.generation ?? 'none'}:${source.revision}`;
+        } else {
+          syncedSources.add(source.sourceId);
         }
       }
       await savePeerSyncRecord(peerGuid, {
@@ -244,6 +278,7 @@ export async function createPluginCollection(orca, {
         fingerprint: peerFingerprint,
         syncedAt: clock(),
         files: peerFiles,
+        syncedSources: [...syncedSources],
         ...(mergedBackupKey ? { ownBackupKey: mergedBackupKey } : {}),
         ...(saved?.writtenFile ? { writtenFile: saved.writtenFile } : {}),
         ...(saved?.pushedRevision !== undefined ? { pushedRevision: saved.pushedRevision } : {})
@@ -269,6 +304,11 @@ export async function createPluginCollection(orca, {
       localProgress = { done: 0, total: 0 };
       channelCache.clear();
       resetGeneration = generation;
+    }
+    if (!db.view(local.guid)) {
+      await whenMergesIdle(db);
+      signal.throwIfAborted();
+      db.ensureCurrent(generation);
     }
     if (!db.view(local.guid)) {
       try {
@@ -563,6 +603,7 @@ export async function createPluginCollection(orca, {
         fingerprint: sameGeneration ? (saved.fingerprint ?? '') : '',
         syncedAt: sameGeneration ? (saved.syncedAt ?? 0) : 0,
         files: sameGeneration ? (saved.files ?? {}) : {},
+        ...(sameGeneration && Array.isArray(saved.syncedSources) ? { syncedSources: saved.syncedSources } : {}),
         ...(sameGeneration && saved.ownBackupKey ? { ownBackupKey: saved.ownBackupKey } : {}),
         ...(writtenFile ? { writtenFile } : (saved?.writtenFile ? { writtenFile: saved.writtenFile } : {})),
         pushedRevision: revision,
@@ -699,10 +740,9 @@ export async function createPluginCollection(orca, {
       try {
         const chosen = calendarFor(value || undefined);
         db.ensureCurrent();
-        if (db.devices().some(guid => !inStatisticsTimeZone(db.view(guid), chosen))) {
-          return { ok: false, timeZone: db.calendar.timeZone };
-        }
-        db.setTimeZone(chosen.timeZone);
+        if (chosen.timeZone === db.calendar.timeZone) return { ok: true, timeZone: db.calendar.timeZone };
+        if (!db.setTimeZone(chosen.timeZone)) return { ok: false, timeZone: db.calendar.timeZone };
+        track(refreshLocalSyncState().catch(() => {}));
         publishRound();
         return { ok: true, timeZone: db.calendar.timeZone };
       } catch { return { ok: false, timeZone: db.calendar.timeZone }; }

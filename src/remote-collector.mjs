@@ -1,22 +1,28 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, unlink } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import {
-  cleanupLegacyManager, createSchema, exportDatabaseDeviceBatch, legacyDatabasePath, pluginDatabasePath,
-  PRUNE_DETAILS_SQL, readDatabaseSyncManifest, readDeviceGuid, refreshSyncStateConfig,
-  replicaDatabasePath, SYNC_TABLES, syncStateFingerprint
+  cleanupLegacyManager, createSchema, exportConnectionDeviceBatch, exportDatabaseDeviceBatch,
+  legacyDatabasePath, pluginDatabasePath, PRUNE_DETAILS_SQL, readConnectionSyncManifest,
+  readDatabaseSyncManifest, readDeviceGuid, refreshSyncStateConfig, replicaDatabasePath,
+  SYNC_TABLES, syncStateFingerprint
 } from './database.mjs';
 import { HarnessParser, enrichChannelRecords } from './harness_parser.mjs';
+import { validInstallationId } from './leaderboard_stats.mjs';
 import { openReadonlyDatabase, sealSnapshot, snapshotDatabase, withTransaction } from './sqlite.mjs';
 
 const root = () => process.env.ORCA_TPS_TOKENS_ROOT || path.join(homedir(), '.orca', 'tpsplugin');
 const missing = error => error.code === 'ENOENT' ? null : Promise.reject(error);
-const RESERVED_SETTINGS = new Set(['revision', 'syncCursor', 'syncBase', 'generation']);
+const RESERVED_SETTINGS = new Set(['primaryId', 'version', 'revision', 'syncCursor', 'syncBase', 'generation']);
 const VALID_TABLES = new Set(SYNC_TABLES);
 const STALE_STAGE_MS = 30 * 60_000;
+const DATABASE_VERSION = 5;
+const MAX_DECOMPRESS_BYTES = 16 * 1024 * 1024;
+const MAX_READ_SNAPSHOTS = 4;
+const READ_SNAPSHOT_TTL_MS = 30_000;
 
 function openWritableReplica(filename) {
   const db = new DatabaseSync(filename, { enableExtensionLoading: false });
@@ -37,12 +43,15 @@ function readReplicaState(filename, check = false) {
   const db = openReadonlyDatabase(filename, 5000);
   try {
     const get = db.prepare('SELECT value FROM settings WHERE key=?');
+    const version = JSON.parse(get.get('version')?.value ?? 'null');
     const owner = JSON.parse(get.get('primaryId')?.value ?? 'null');
     const dbGeneration = JSON.parse(get.get('generation')?.value ?? 'null');
     const revision = JSON.parse(get.get('revision')?.value ?? 'null');
     const syncCursor = JSON.parse(get.get('syncCursor')?.value ?? 'null');
     const syncBase = JSON.parse(get.get('syncBase')?.value ?? 'null');
-    if (typeof owner !== 'string' || !Number.isSafeInteger(revision) || revision < 0) throw new Error('Unknown database owner');
+    if (version !== DATABASE_VERSION || typeof owner !== 'string' || !Number.isSafeInteger(revision) || revision < 0) {
+      throw new Error('Unknown database owner');
+    }
     if (check && db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok') throw new Error('Invalid snapshot');
     return {
       owner,
@@ -113,6 +122,7 @@ async function removeDatabaseFiles(filename) {
 export function createRemoteOperations(directory = root(), { staleStageMs = STALE_STAGE_MS, parser = new HarnessParser() } = {}) {
   const temporary = new Map();
   const syncSessions = new Map();
+  const readSnapshots = new Map();
   const statusCaches = new Map();
   const sentUnits = new Map();
   let retained = 0;
@@ -181,22 +191,41 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
     if (cleanupStage && session.workDir) await rm(session.workDir, { recursive: true, force: true }).catch(() => {});
   }
 
+  function closeReadSnapshot(snapshotId) {
+    const snap = readSnapshots.get(snapshotId);
+    if (!snap) return;
+    readSnapshots.delete(snapshotId);
+    clearTimeout(snap.timer);
+    try { if (snap.db.isTransaction) snap.db.exec('COMMIT'); } catch {}
+    try { snap.db.close(); } catch {}
+  }
+
+  function touchReadSnapshot(snapshotId, sourceId) {
+    const snap = readSnapshots.get(snapshotId);
+    if (!snap || snap.sourceId !== sourceId) throw new Error('Sync snapshot expired');
+    clearTimeout(snap.timer);
+    snap.timer = setTimeout(() => closeReadSnapshot(snapshotId), READ_SNAPSHOT_TTL_MS);
+    snap.timer.unref?.();
+    return snap.db;
+  }
+
   async function inspectReplica(owner) {
     const filename = replicaPath(owner);
     const [info, walInfo] = await Promise.all([
-      lstat(filename).catch(missing),
-      lstat(filename + '-wal').catch(missing)
+      lstat(filename, { bigint: true }).catch(missing),
+      lstat(filename + '-wal', { bigint: true }).catch(missing)
     ]);
     if (!info) {
       statusCaches.delete(owner);
       return { exists: false };
     }
     if (!info.isFile()) throw new Error('Not a database file');
-    const walMtimeMs = walInfo?.isFile() ? walInfo.mtimeMs : null;
+    const walMtimeNs = walInfo?.isFile() ? walInfo.mtimeNs : null;
     const walSize = walInfo?.isFile() ? walInfo.size : null;
     const cached = statusCaches.get(owner);
-    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size &&
-        cached.walMtimeMs === walMtimeMs && cached.walSize === walSize) {
+    if (cached && cached.ino === info.ino && cached.ctimeNs === info.ctimeNs &&
+        cached.mtimeNs === info.mtimeNs && cached.size === info.size &&
+        cached.walMtimeNs === walMtimeNs && cached.walSize === walSize) {
       if (cached.owner !== owner) throw new Error('Remote database belongs to another primary');
       return {
         exists: true, owner: cached.owner, generation: cached.generation, revision: cached.revision,
@@ -211,7 +240,10 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
       throw error;
     }
     if (state.owner !== owner) throw new Error('Remote database belongs to another primary');
-    statusCaches.set(owner, { mtimeMs: info.mtimeMs, size: info.size, walMtimeMs, walSize, ...state });
+    statusCaches.set(owner, {
+      ino: info.ino, ctimeNs: info.ctimeNs, mtimeNs: info.mtimeNs, size: info.size,
+      walMtimeNs, walSize, ...state
+    });
     return { exists: true, ...state };
   }
 
@@ -331,14 +363,40 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
       for (const sourceId of digestCache.keys()) if (!Object.hasOwn(files, sourceId)) digestCache.delete(sourceId);
       return { fingerprint, files, updatedAt: state.updatedAt, sources };
     },
-    async syncDeviceDays({ sourceId, guid }) {
-      const manifest = readDatabaseSyncManifest(resolveSyncSourcePath(sourceId), { guids: [guid] });
+    async syncSnapshotBegin({ sourceId }) {
+      const filename = resolveSyncSourcePath(sourceId);
+      while (readSnapshots.size >= MAX_READ_SNAPSHOTS) {
+        closeReadSnapshot(readSnapshots.keys().next().value);
+      }
+      const db = openReadonlyDatabase(filename, 5000);
+      try {
+        db.exec('BEGIN');
+      } catch (error) {
+        db.close();
+        throw error;
+      }
+      const snapshotId = randomBytes(12).toString('hex');
+      const timer = setTimeout(() => closeReadSnapshot(snapshotId), READ_SNAPSHOT_TTL_MS);
+      timer.unref?.();
+      readSnapshots.set(snapshotId, { db, sourceId, timer });
+      return { snapshotId };
+    },
+    async syncSnapshotEnd({ snapshotId }) {
+      if (typeof snapshotId === 'string') closeReadSnapshot(snapshotId);
+      return {};
+    },
+    async syncDeviceDays({ sourceId, guid, snapshotId = null }) {
+      const manifest = snapshotId !== null
+        ? readConnectionSyncManifest(touchReadSnapshot(snapshotId, sourceId), { guids: [guid] })
+        : readDatabaseSyncManifest(resolveSyncSourcePath(sourceId), { guids: [guid] });
       if (!manifest) throw new Error('Source database temporarily unavailable');
       return { device: manifest.devices?.[guid] ?? null };
     },
-    async syncExport({ sourceId, guid, kind, day = null, afterAt = 0, ids = null, cursor = null, limit = 500 }) {
-      const filename = resolveSyncSourcePath(sourceId);
-      const { rows, nextCursor, done } = exportDatabaseDeviceBatch(filename, { guid, kind, day, afterAt, ids, cursor, limit });
+    async syncExport({ sourceId, guid, kind, day = null, afterAt = 0, ids = null, cursor = null, limit = 500, snapshotId = null }) {
+      const options = { guid, kind, day, afterAt, ids, cursor, limit };
+      const { rows, nextCursor, done } = snapshotId !== null
+        ? exportConnectionDeviceBatch(touchReadSnapshot(snapshotId, sourceId), options)
+        : exportDatabaseDeviceBatch(resolveSyncSourcePath(sourceId), options);
       const data = zstdCompressSync(Buffer.from(JSON.stringify(rows))).toString('base64');
       return { data, nextCursor, done };
     },
@@ -347,6 +405,10 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
       const filename = replicaPath(owner);
       if (dbGeneration !== null && (typeof dbGeneration !== 'string' || !dbGeneration)) throw new Error('Invalid primary generation');
       if (!['create', 'stage', 'delta'].includes(mode)) throw new Error('Invalid sync mode');
+      // Close any stale in-flight session for the same owner before opening a new transfer.
+      for (const [existingKey, existingSession] of [...syncSessions.entries()]) {
+        if (existingSession.owner === owner) await closeSyncSession(existingKey, existingSession.mode === 'stage');
+      }
       const parent = path.dirname(filename);
       await mkdir(parent, { recursive: true, mode: 0o700 });
       await cleanupStaleStages(parent);
@@ -436,22 +498,24 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
     async replicaBatch({ key, table, data, nextCursor, delta }) {
       const session = syncSessions.get(key);
       if (!session) throw new Error('Unknown sync session');
-      const payload = JSON.parse(zstdDecompressSync(Buffer.from(data, 'base64')).toString('utf8'));
+      const payload = JSON.parse(zstdDecompressSync(Buffer.from(data, 'base64'), { maxOutputLength: MAX_DECOMPRESS_BYTES }).toString('utf8'));
+      if (!Array.isArray(payload)) throw new Error('Invalid sync batch');
       const { db, stmt, mode } = session;
 
       if (delta) {
         withTransaction(db, () => {
           let lastRevision = null;
           for (const change of payload) {
+            if (!change || typeof change !== 'object') continue;
             // A replaced day clears its buckets and seen rows before re-inserting; existing details are kept.
             for (const { guid, day } of change.dayDeletes ?? []) {
-              if (typeof guid !== 'string' || typeof day !== 'string') continue;
+              if (!validInstallationId(guid) || typeof day !== 'string' || !day) continue;
               const limits = [guid + '\x1f', guid + '\x20'];
               stmt.deleteDayBuckets.run(day, ...limits);
               stmt.deleteDaySeen.run(day, day + '~', ...limits);
             }
             for (const [k, v] of change.settings ?? []) {
-              if (!RESERVED_SETTINGS.has(k)) stmt.settings.run(k, v);
+              if (typeof k === 'string' && typeof v === 'string' && !RESERVED_SETTINGS.has(k)) stmt.settings.run(k, v);
             }
             for (const row of change.scan_progress ?? []) stmt.scan_progress.run(...row);
             for (const row of change.seen ?? []) stmt.seen.run(...row);
@@ -461,6 +525,7 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
             for (const dims of change.deleteBuckets ?? []) stmt.deleteBucket.run(...dims);
             for (const row of change.buckets ?? []) stmt.buckets.run(...row);
             for (const prune of change.prunes ?? []) {
+              if (!validInstallationId(prune?.guid)) continue;
               const limits = [prune.guid + '\x1f', prune.guid + '\x20'];
               stmt.pruneBuckets.run(0, prune.firstDay, ...limits);
               stmt.pruneBuckets.run(1, prune.firstDay, ...limits);
@@ -469,6 +534,7 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
               stmt.pruneCursors.run(prune.cursorCutoff, ...limits);
             }
             for (const guid of change.retires ?? []) {
+              if (!validInstallationId(guid)) continue;
               const limits = [guid + '\x1f', guid + '\x20'];
               stmt.retireBuckets.run(...limits);
               stmt.retireSeen.run(...limits);
@@ -517,7 +583,9 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
             stmt.deleteSetting.run('syncCursor');
             stmt.deleteSetting.run('syncBase');
           });
-          if (db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok') throw new Error('Invalid snapshot');
+          if (mode === 'create' && db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok') {
+            throw new Error('Invalid snapshot');
+          }
         }
         await closeSyncSession(key, false);
 
@@ -532,7 +600,6 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
             if (current.exists) {
               try { sealSnapshot(destination); } catch {}
             }
-            for (const suffix of ['-wal', '-shm']) await unlinkIfPresent(destination + suffix);
             await chmod(target, 0o600);
             await retryFs(() => rename(target, destination));
             for (const suffix of ['-wal', '-shm']) await unlinkIfPresent(destination + suffix, { bestEffort: true });
@@ -561,6 +628,7 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
       return handlers[request.method](request.data ?? {}, emit);
     },
     async close() {
+      for (const snapshotId of [...readSnapshots.keys()]) closeReadSnapshot(snapshotId);
       await Promise.allSettled([
         ...[...temporary.keys()].map(release),
         ...[...syncSessions.keys()].map(key => closeSyncSession(key, true))
