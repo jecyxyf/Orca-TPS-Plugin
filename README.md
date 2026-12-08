@@ -127,12 +127,12 @@ Click the palette button in the top-right header to open the live **Theme** pane
 > [!IMPORTANT]
 > **Upgrading**
 >
-> - **From 1.6.4 or earlier**: Version 1.6.5 and later changed the plugin structure and moved the leaderboard to a new server. Uninstall the old TPS Plugin in Orca before installing **1.6.9**.
+> - **From 1.6.4 or earlier**: Version 1.6.5 and later changed the plugin structure and moved the leaderboard to a new server. Uninstall the old TPS Plugin in Orca before installing **1.6.10**.
 > - **From 1.6.5–1.6.8.1**: The plugin ID remains unified as `tps-plugin`, so you can upgrade in place; legacy manager history is imported automatically and legacy manager files are cleaned up while keeping old database directories intact.
 
 - **Requirements.** Use Orca 1.4.260 or later on Windows or Linux. For SSH workspace usage, the remote host needs Node.js 22.15 or later with SQLite and zstd support.
 - **Install from the plugin directory.** In Orca, open **Settings → Plugins**, search for **TPS** by **jecyxyf**, then install it and review the permissions. [View the plugin listing](https://api.onorca.dev/plugins/jecyxyf/orca-tps-plugin)
-- **Install 1.6.9 from GitHub Release.** Download and extract the [1.6.9 source ZIP](https://github.com/jecyxyf/Orca-TPS-Plugin/archive/refs/tags/v1.6.9.zip) (or check out the `v1.6.9` tag). In Orca, open **Settings → Plugins → Development folders…**, add the folder containing `orca-plugin.json`, and enable the plugin.
+- **Install 1.6.10 from GitHub Release.** Download and extract the [1.6.10 source ZIP](https://github.com/jecyxyf/Orca-TPS-Plugin/archive/refs/tags/v1.6.10.zip) (or check out the `v1.6.10` tag). In Orca, open **Settings → Plugins → Development folders…**, add the folder containing `orca-plugin.json`, and enable the plugin.
 - **Open the plugin & SSH data sync.** Select **TPS Plugin** in Orca’s right sidebar. SSH data sync is off by default (zero SSH connections) and can be turned on from **Personal Stats** to collect and sync SSH hosts; to limit replica sync to selected hosts, list their names or SSH IDs (comma-separated) in **Token database replica hosts**.
 
 [MIT License](./LICENSE) · [Third-party notices](./THIRD_PARTY_NOTICES.md)

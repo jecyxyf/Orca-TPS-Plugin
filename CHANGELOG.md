@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.6.10] - 2026-12-08
+
+### Changed
+
+- Publish release tags from a dedicated slim `release` branch containing only runtime, listing, and license files (71 files, ~1.41 MiB), keeping promotional videos, README animations, tests, server code, docs, and repository metadata on `main` without shipping them in Orca plugin installs or GitHub Releases.
+
+### Fixed
+
+- Stabilized Windows CI staged replica rebuild tests (`tests/plugin-collection.test.mjs`) to avoid transient file-locking timeouts.
+
 ## [1.6.9] - 2026-12-08
 
 ### Changed

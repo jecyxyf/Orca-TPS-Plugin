@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "tps-plugin",
   "name": "TPS Plugin",
-  "version": "1.6.9",
+  "version": "1.6.10",
   "description": "Track request speed in Orca, store usage in local SQLite, optionally collect and sync SSH hosts, and optionally join the live leaderboard at itps8.com.",
   "author": {
     "name": "jecyxyf",
