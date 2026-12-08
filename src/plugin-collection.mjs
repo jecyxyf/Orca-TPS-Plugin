@@ -100,7 +100,7 @@ export async function createPluginCollection(orca, {
   }
 
   function latest(guid) {
-    return advance.get(guid) ?? db.setting('published:' + guid, 0);
+    return Math.max(advance.get(guid) ?? 0, db.setting('published:' + guid, 0));
   }
 
   function scanned(source, generation) {
@@ -239,7 +239,8 @@ export async function createPluginCollection(orca, {
           beginSnapshot: async () => {
             signal.throwIfAborted();
             try {
-              return (await collector.request('syncSnapshotBegin', { sourceId: source.sourceId }))?.snapshotId ?? null;
+              const reply = await collector.request('syncSnapshotBegin', { sourceId: source.sourceId });
+              return reply?.snapshotId ? { snapshotId: reply.snapshotId, devices: reply.devices ?? null } : null;
             } catch (error) {
               if (/Unknown collection request/i.test(error?.message ?? '')) return null;
               throw error;
@@ -386,7 +387,6 @@ export async function createPluginCollection(orca, {
     if (previousGuid !== peer.guid) {
       db.saveSetting('peerDevices', { ...peerDevices, [peer.key]: peer.guid }, generation, { sync: true });
     }
-    await importRemote(peer, identity, generation);
     try {
       await pullRemoteSync(peer.guid, collector, generation, identity.syncState ?? null);
     } catch (error) {
@@ -396,6 +396,7 @@ export async function createPluginCollection(orca, {
     await whenMergesIdle(db);
     signal.throwIfAborted();
     db.ensureCurrent(generation);
+    if (!db.view(peer.guid)) await importRemote(peer, identity, generation);
     db.register(peer.guid, peer.platform, undefined, generation);
     // A host scanned directly over SSH is ours to relay, even if its rows first arrived through sync.
     db.markDirectDevice(peer.guid, generation);

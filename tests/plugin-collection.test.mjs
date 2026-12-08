@@ -2212,3 +2212,121 @@ test('sync rejects malformed rows, invalid export limits/IDs, reserved settings,
     assert.deepEqual(pair.dst.pruneDuplicateDevices(new Set([newGuid])), [], 'unique middle request prevented retiring oldGuid');
   } finally { pair.close(); }
 });
+
+test('replaceDeviceDay bucket adjustment and alias detail deletion sync cleanly to peer replicas without double-counting', async t => {
+  const base = await directory(t);
+  const primaryDir = path.join(base, 'primary'), peerDir = path.join(base, 'peer');
+  const owner = randomUUID(), dev = randomUUID();
+  const at = now - 5000;
+  const day = calendarFor('UTC').day(at);
+  const db = openPluginDatabase(primaryDir, { owner, deviceGuid: dev, timeZone: 'UTC', now: () => now });
+  const remoteOps = createRemoteOperations(peerDir, { parser: { async *readSince() {} } });
+  const collector = { request: (method, data) => remoteOps.execute({ method, data }) };
+  const sync = createReplicaSync({ db, every: 0, targets: () => [{ id: 'p', collector }] });
+  try {
+    db.register(dev, 'linux', 'UTC');
+    // Local has richer detail R1 (model='claude-opus-4-6', 500 tokens) and a detail under R2-alt.
+    const r1Rich = { ...syncRecord('R1', at, 500), model: 'claude-opus-4-6', dataSource: 'claude_desktop_audit' };
+    db.view(dev).commitSource('s1', '1', [r1Rich], now);
+    sync.tick();
+    await waitFor(async () => (await replicaRevision(replicaDatabasePath(peerDir, owner)))?.revision === db.setting('revision', 0));
+
+    // Incoming day replace has superset [R1, R2] with poorer R1 (empty model, 100 tokens, ledger) in its bucket!
+    const prefix = dev + '\x1f';
+    const keyOf = id => prefix + JSON.stringify(['codex', id]);
+    const r1Poor = { ...syncRecord('R1', at, 100), model: '', dataSource: 'claude_desktop_ledger' };
+    const r2 = { ...syncRecord('R2', at + 100, 200), model: 'gpt-5' };
+    const hourAt = calendarFor('UTC').hour(at);
+    const poorCounters = JSON.stringify([1, 100, 600, 0, 0, 1, 30, 0]);
+    const r2Counters = JSON.stringify([1, 200, 600, 0, 0, 1, 30, 0]);
+    db.replaceDeviceDay(dev, day, {
+      seen: [[keyOf('R1'), day], [keyOf('R2'), day], [keyOf('R1-alias'), day + '~']],
+      details: [
+        [keyOf('R1'), day, at, JSON.stringify(r1Poor)],
+        [keyOf('R2'), day, at + 100, JSON.stringify(r2)]
+      ],
+      buckets: [
+        [0, day, 0, prefix + '/project', 'codex', '', poorCounters],
+        [1, day, hourAt, prefix + '/project', 'codex', '', poorCounters],
+        [0, day, 0, prefix + '/project', 'codex', 'gpt-5', r2Counters],
+        [1, day, hourAt, prefix + '/project', 'codex', 'gpt-5', r2Counters]
+      ]
+    }, { platform: 'linux', timeZone: 'UTC', publishedAt: now });
+
+    // Push delta to peer replica and verify replica has exact same buckets as primary (2 reqs, NOT 3!).
+    sync.tick();
+    await waitFor(async () => (await replicaRevision(replicaDatabasePath(peerDir, owner)))?.revision === db.setting('revision', 0));
+    const repConn = new DatabaseSync(replicaDatabasePath(peerDir, owner), { readOnly: true });
+    try {
+      const repReqs = repConn.prepare('SELECT counters FROM buckets WHERE kind=0 AND project>=? AND project<?').all(prefix, dev + '\x20')
+        .reduce((s, r) => s + JSON.parse(r.counters)[0], 0);
+      assert.equal(repReqs, 2, 'peer replica must not re-insert deleted incoming bucket');
+      const models = repConn.prepare('SELECT model FROM buckets WHERE kind=0 AND project>=? AND project<? ORDER BY model').all(prefix, dev + '\x20')
+        .map(r => r.model);
+      assert.deepEqual(models, ['claude-opus-4-6', 'gpt-5']);
+    } finally { repConn.close(); }
+  } finally {
+    await sync.close();
+    await remoteOps.close();
+    db.close();
+  }
+});
+
+test('importHistory never overwrites a device already learned via sync, and pruneDuplicateDevices retires identical offline copies', async t => {
+  const base = await directory(t);
+  const dstDir = path.join(base, 'dst'), legacyDir = path.join(base, 'legacy');
+  const dev = randomUUID();
+  const dst = openPluginDatabase(dstDir, { owner: randomUUID(), deviceGuid: randomUUID(), timeZone: 'UTC', now: () => now });
+  const legacy = openPluginDatabase(legacyDir, { owner: randomUUID(), deviceGuid: dev, timeZone: 'UTC', now: () => now });
+  try {
+    // Legacy DB has only 1 old request; dst already has dev with 2 modern requests.
+    legacy.register(dev, 'linux', 'UTC');
+    legacy.view(dev).commitSource('old', '1', [syncRecord('old-1', now - 9000, 50)], now);
+    dst.register(dev, 'linux', 'UTC');
+    dst.view(dev).commitSource('new', '1', [syncRecord('new-1', now - 3000, 200), syncRecord('new-2', now - 2000, 300)], now);
+    assert.equal(dst.importHistory(dev, pluginDatabasePath(legacyDir), 'linux'), false);
+    assert.equal(dst.view(dev).details().length, 2, 'modern device data untouched by stale legacy file');
+
+    // Two identical offline duplicate GUIDs (same seen, same latestAt, same publishedAt): deterministic tie-break retires one.
+    const dupA = randomUUID(), dupB = randomUUID();
+    const recs = [syncRecord('same-1', now - 5000), syncRecord('same-2', now - 4000)];
+    for (const g of [dupA, dupB]) {
+      dst.register(g, 'darwin', 'UTC');
+      dst.view(g).commitSource('s', '1', recs, now);
+    }
+    const retired = dst.pruneDuplicateDevices(new Set());
+    assert.equal(retired.length, 1, 'exactly one identical offline duplicate is retired');
+    assert.equal(dst.devices().includes(dupA) !== dst.devices().includes(dupB), true);
+  } finally { dst.close(); legacy.close(); }
+});
+
+test('mixed-timezone peers converge streaming token upgrades to exact ground truth across midnight boundaries', async t => {
+  const base = await directory(t);
+  const roots = ['u', 's', 'n'].map(n => path.join(base, n));
+  const zones = ['UTC', 'Asia/Shanghai', 'America/New_York'];
+  const shared = randomUUID();
+  const testNow = Date.UTC(2026, 11, 8, 15, 0, 0);
+  const at1 = Date.UTC(2026, 11, 5, 20, 0, 0); // Dec 5 in UTC/NY, Dec 6 in Shanghai
+  const at2 = Date.UTC(2026, 11, 6, 3, 0, 0);  // Dec 5 in NY, Dec 6 in UTC/Shanghai
+  const dbs = roots.map((r, i) => openPluginDatabase(r, { owner: randomUUID(), deviceGuid: randomUUID(), timeZone: zones[i], now: () => testNow }));
+  try {
+    for (let i = 0; i < 3; i++) dbs[i].register(shared, 'linux', zones[i]);
+    dbs[0].view(shared).commitSource('a', '1', [syncRecord('m1', at1, 500), syncRecord('m2', at2, 200)], testNow);
+    dbs[1].view(shared).commitSource('b', '1', [syncRecord('m1', at1, 200), syncRecord('m2', at2, 200)], testNow);
+    dbs[2].view(shared).commitSource('c', '1', [syncRecord('m1', at1, 200), syncRecord('m2', at2, 450)], testNow);
+
+    for (let round = 0; round < 3; round++) {
+      for (let i = 0; i < 3; i++) {
+        for (let j = 0; j < 3; j++) {
+          if (i !== j) await mergeFromDatabaseFile(dbs[i], pluginDatabasePath(roots[j]), { localGuid: dbs[i].deviceGuid, now: testNow });
+        }
+      }
+    }
+    for (let i = 0; i < 3; i++) {
+      const m1 = dbs[i].view(shared).details().find(r => r.id === 'm1');
+      const m2 = dbs[i].view(shared).details().find(r => r.id === 'm2');
+      assert.equal(m1.freshInputTokens, 500, `node ${i} converged m1`);
+      assert.equal(m2.freshInputTokens, 450, `node ${i} converged m2`);
+    }
+  } finally { for (const db of dbs) db.close(); }
+});

@@ -22,7 +22,7 @@ const STALE_STAGE_MS = 30 * 60_000;
 const DATABASE_VERSION = 5;
 const MAX_DECOMPRESS_BYTES = 16 * 1024 * 1024;
 const MAX_READ_SNAPSHOTS = 4;
-const READ_SNAPSHOT_TTL_MS = 30_000;
+const READ_SNAPSHOT_TTL_MS = 120_000;
 
 function openWritableReplica(filename) {
   const db = new DatabaseSync(filename, { enableExtensionLoading: false });
@@ -89,7 +89,8 @@ function prepareReplicaStatements(db) {
     retireDetails: db.prepare('DELETE FROM details WHERE id>=? AND id<?'),
     retireCursors: db.prepare('DELETE FROM scan_progress WHERE source>=? AND source<?'),
     deleteDayBuckets: db.prepare('DELETE FROM buckets WHERE kind IN (0, 1) AND day=? AND project>=? AND project<?'),
-    deleteDaySeen: db.prepare('DELETE FROM seen WHERE (day=? OR day=?) AND id>=? AND id<?')
+    deleteDaySeen: db.prepare('DELETE FROM seen WHERE day=? AND id>=? AND id<?'),
+    deleteDetail: db.prepare('DELETE FROM details WHERE id = ?')
   };
 }
 
@@ -207,6 +208,14 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
     snap.timer = setTimeout(() => closeReadSnapshot(snapshotId), READ_SNAPSHOT_TTL_MS);
     snap.timer.unref?.();
     return snap.db;
+  }
+
+  function refreshAllReadSnapshots() {
+    for (const [id, snap] of readSnapshots) {
+      clearTimeout(snap.timer);
+      snap.timer = setTimeout(() => closeReadSnapshot(id), READ_SNAPSHOT_TTL_MS);
+      snap.timer.unref?.();
+    }
   }
 
   async function inspectReplica(owner) {
@@ -369,9 +378,14 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
         closeReadSnapshot(readSnapshots.keys().next().value);
       }
       const db = openReadonlyDatabase(filename, 5000);
+      let manifest;
       try {
         db.exec('BEGIN');
+        // Execute a read immediately so SQLite pins the WAL snapshot right now and rejects incomplete DBs.
+        manifest = readConnectionSyncManifest(db, { includeDays: false });
+        if (!manifest) throw new Error('Source database temporarily unavailable');
       } catch (error) {
+        try { if (db.isTransaction) db.exec('COMMIT'); } catch {}
         db.close();
         throw error;
       }
@@ -379,7 +393,7 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
       const timer = setTimeout(() => closeReadSnapshot(snapshotId), READ_SNAPSHOT_TTL_MS);
       timer.unref?.();
       readSnapshots.set(snapshotId, { db, sourceId, timer });
-      return { snapshotId };
+      return { snapshotId, devices: manifest.devices };
     },
     async syncSnapshotEnd({ snapshotId }) {
       if (typeof snapshotId === 'string') closeReadSnapshot(snapshotId);
@@ -507,18 +521,21 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
           let lastRevision = null;
           for (const change of payload) {
             if (!change || typeof change !== 'object') continue;
-            // A replaced day clears its buckets and seen rows before re-inserting; existing details are kept.
+            // A replaced day clears its buckets and primary seen rows before re-inserting; existing details and aliases survive.
             for (const { guid, day } of change.dayDeletes ?? []) {
               if (!validInstallationId(guid) || typeof day !== 'string' || !day) continue;
               const limits = [guid + '\x1f', guid + '\x20'];
               stmt.deleteDayBuckets.run(day, ...limits);
-              stmt.deleteDaySeen.run(day, day + '~', ...limits);
+              stmt.deleteDaySeen.run(day, ...limits);
             }
             for (const [k, v] of change.settings ?? []) {
               if (typeof k === 'string' && typeof v === 'string' && !RESERVED_SETTINGS.has(k)) stmt.settings.run(k, v);
             }
             for (const row of change.scan_progress ?? []) stmt.scan_progress.run(...row);
             for (const row of change.seen ?? []) stmt.seen.run(...row);
+            for (const id of change.deleteDetails ?? []) {
+              if (typeof id === 'string') stmt.deleteDetail.run(id);
+            }
             for (const row of change.details ?? []) stmt.details.run(...row);
             // detail_channels must be written after details because details insert trigger clears detail_channels.
             for (const row of change.detail_channels ?? []) stmt.detail_channels.run(...row);
@@ -617,6 +634,7 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
         };
       } catch (error) {
         await closeSyncSession(key, mode === 'stage');
+        if (mode === 'stage' && workDir) await rm(workDir, { recursive: true, force: true }).catch(() => {});
         throw error;
       }
     }
@@ -625,7 +643,9 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
   return {
     execute(request, emit) {
       if (!Object.hasOwn(handlers, request.method)) throw new Error('Unknown collection request');
-      return handlers[request.method](request.data ?? {}, emit);
+      refreshAllReadSnapshots();
+      const wrappedEmit = emit ? event => { refreshAllReadSnapshots(); return emit(event); } : emit;
+      return handlers[request.method](request.data ?? {}, wrappedEmit);
     },
     async close() {
       for (const snapshotId of [...readSnapshots.keys()]) closeReadSnapshot(snapshotId);

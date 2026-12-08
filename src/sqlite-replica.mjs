@@ -9,7 +9,7 @@ const compress = value => zstdCompressSync(Buffer.from(JSON.stringify(value))).t
 
 function countChangeRows(change) {
   return (change.settings?.length ?? 0) + (change.scan_progress?.length ?? 0) + (change.seen?.length ?? 0) +
-    (change.details?.length ?? 0) + (change.detail_channels?.length ?? 0) +
+    (change.details?.length ?? 0) + (change.detail_channels?.length ?? 0) + (change.deleteDetails?.length ?? 0) +
     (change.buckets?.length ?? 0) + (change.deleteBuckets?.length ?? 0) +
     (change.prunes?.length ?? 0) + (change.retires?.length ?? 0) + (change.dayDeletes?.length ?? 0);
 }
@@ -19,7 +19,7 @@ function splitDeltaBatches(changes, maxRows = MAX_DELTA_BATCH_ROWS, maxBytes = M
   let current = [], rows = 0, bytes = 0;
   for (const change of changes) {
     const cRows = Math.max(1, countChangeRows(change));
-    const cBytes = JSON.stringify(change).length;
+    const cBytes = Buffer.byteLength(JSON.stringify(change), 'utf8');
     if (current.length && (rows + cRows > maxRows || bytes + cBytes > maxBytes)) {
       batches.push(current);
       current = [];
