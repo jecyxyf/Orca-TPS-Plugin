@@ -3,6 +3,7 @@ import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, rena
 import { dirname } from 'node:path';
 
 export const AUDIT_LIMIT = 25;
+export const MAX_SESSIONS_PER_ACCOUNT = 20;
 
 const validId = value => Number.isSafeInteger(value) && value > 0;
 const validTime = value => Number.isSafeInteger(value) && value > 0 && value <= 8_640_000_000_000_000;
@@ -102,10 +103,21 @@ export function openLeaderboardStore(filename) {
       const previous = accounts.get(id);
       const account = { id, username: login, banned: previous?.banned ?? false, reason: previous?.reason ?? null };
       const updated = new Map(accounts).set(id, account);
+      const liveSessions = state.sessions.filter(row => row.expires > now);
+      const otherSessions = [];
+      const sameAccountKind = [];
+      for (const row of liveSessions) {
+        if (row.account === id && row.kind === kind) sameAccountKind.push(row);
+        else otherSessions.push(row);
+      }
+      if (sameAccountKind.length >= MAX_SESSIONS_PER_ACCOUNT) {
+        sameAccountKind.sort((left, right) => left.expires - right.expires);
+        sameAccountKind.splice(0, sameAccountKind.length - (MAX_SESSIONS_PER_ACCOUNT - 1));
+      }
       save({
         accounts: [...updated.values()],
         administrator: kind === 'admin' ? id : state.administrator,
-        sessions: [...state.sessions, { digest, account: id, kind, expires }]
+        sessions: [...otherSessions, ...sameAccountKind, { digest, account: id, kind, expires }]
       }, now);
       return true;
     },

@@ -306,5 +306,7 @@
   "pose-idle": "Ofegante",
   "pose-flat": "No chão",
   "remote-sync-label": "Sinc. BD remota",
-  "remote-sync-tip": "Sincroniza a base local para anfitriões SSH ligados quando ativo. Desligado não afeta a recolha local."
+  "remote-sync-tip": "Sincroniza a base local para anfitriões SSH ligados quando ativo. Desligado não afeta a recolha local.",
+  "login-confirm-code": "Código de verificação:",
+  "session-save-failed": "Não foi possível guardar a sua sessão de início de sessão. Tente novamente mais tarde."
 }

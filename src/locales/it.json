@@ -306,5 +306,7 @@
   "pose-idle": "Ansima",
   "pose-flat": "Piatto",
   "remote-sync-label": "Sync DB remoto",
-  "remote-sync-tip": "Sincronizza il database locale sugli host SSH connessi se attivo. Spento non influisce sulla raccolta locale."
+  "remote-sync-tip": "Sincronizza il database locale sugli host SSH connessi se attivo. Spento non influisce sulla raccolta locale.",
+  "login-confirm-code": "Codice di verifica:",
+  "session-save-failed": "Impossibile salvare la sessione di accesso. Riprova più tardi."
 }

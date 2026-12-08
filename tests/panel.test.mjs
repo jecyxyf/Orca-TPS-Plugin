@@ -956,6 +956,37 @@ test('panel avatar view loads visible avatars through the observer and retries a
   assert.equal(observed.length, 3);
 });
 
+test('panel avatar view releases unobserved off-screen rows and panel defaults failed ranking preference to off', async () => {
+  const createAvatarView = await loadAvatarView();
+  const observed = new Set(), unobserved = [];
+  let imageReply = null;
+  class ManualObserver {
+    constructor(callback) { this.callback = callback; }
+    observe(target) { observed.add(target); }
+    unobserve(target) { observed.delete(target); unobserved.push(target); }
+    disconnect() { observed.clear(); }
+  }
+  const view = createAvatarView({
+    fallback: () => ({ kind: 'black-hat' }),
+    createImage: fakeImage,
+    load: async () => imageReply,
+    visible: () => true,
+    Observer: ManualObserver
+  });
+  const offscreenRow = fakeAvatar();
+  view.set(offscreenRow, 'alice');
+  assert.equal(observed.has(offscreenRow), true);
+  view.release(offscreenRow);
+  assert.equal(observed.has(offscreenRow), false);
+  assert.deepEqual(unobserved, [offscreenRow]);
+
+  // Verify panel.html releases avatars in releaseRowObservers, displays loginCode, and requires boolean enabled === true.
+  const html = await readFile(panelPath, 'utf8');
+  assert.match(html, /avatarView\.release\(avatar\)/);
+  assert.match(html, /id="ladder-login-code"/);
+  assert.match(html, /setRankingEnabled\(preference\.enabled === true\)/);
+});
+
 test('top-right header places language picker beside settings gear and modal offers background upload with full-panel editor', async () => {
   const html = await readFile(panelPath, 'utf8');
   const titleBar = /<div class="title-bar"[^>]*>([\s\S]*?)<div class="panel-tabs"/.exec(html)?.[1] ?? '';

@@ -1,14 +1,25 @@
 import { createServer } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
 import { isIP, SocketAddress } from 'node:net';
-import { adminLogin, adminPage, localTimes, pluginLoginResult } from './admin-page.mjs';
-import { compareReleaseVersions, RELEASE_VERSION_HEADER, SPEED_SAMPLE_WINDOW_MS, TOKENS_LEADERBOARD } from '../src/leaderboard_stats.mjs';
+import { adminLogin, adminPage, localTimes, pluginLoginConfirm, pluginLoginResult } from './admin-page.mjs';
+import {
+  compareReleaseVersions, loginConfirmationCode, RELEASE_VERSION_HEADER, SPEED_SAMPLE_WINDOW_MS, TOKENS_LEADERBOARD
+} from '../src/leaderboard_stats.mjs';
 import { leaderboardSnapshotForMode } from './tokens-manager-rankings.mjs';
 
 const GITHUB = 'https://github.com';
 const GITHUB_API = 'https://api.github.com';
 const HOUR = 3_600_000;
 const BROWSER_LOGIN_MS = 10 * 60 * 1000;
+const PACKET_MINUTE_LIMIT = 1500;
+const PACKET_BURST_LIMIT = 128;
+const PACKET_BURST_MS = 3000;
+const MAX_PACKET_BODY_BYTES = 512 * 1024;
+const MAX_PENDING_LOGINS = 4096;
+const MAX_PENDING_LOGINS_PER_IP = 20;
+const MAX_FINISHED_CHALLENGES = 4096;
+const BASE_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const PLUGIN_LOGIN_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self' https://github.com; frame-ancestors 'none'; base-uri 'none'";
 const releaseVersionHeader = RELEASE_VERSION_HEADER.toLowerCase();
 const newToken = () => randomBytes(32).toString('base64url');
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -25,24 +36,41 @@ function normalizeIp(value) {
   return address.replace(/^::ffff:/, '');
 }
 
+function rateLimitIp(address) {
+  if (typeof address !== 'string' || !address.includes(':')) return address;
+  const [left, right] = address.split('::');
+  const head = left ? left.split(':') : [];
+  const rawTail = right !== undefined ? (right ? right.split(':') : []) : [];
+  const expandPart = parts => parts.flatMap(part => part.includes('.') ? ['0', '0'] : [part]);
+  const h = expandPart(head);
+  const t = expandPart(rawTail);
+  const expanded = right !== undefined
+    ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t]
+    : h;
+  if (expanded.length !== 8) return address;
+  return expanded.slice(0, 4).map(part => part.padStart(4, '0')).join(':') + '::/64';
+}
+
 function cookieValue(req, name) {
   return req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith(name + '='))?.slice(name.length + 1);
 }
 
 function readBody(req, limit = 4096) {
   return new Promise((resolve, reject) => {
-    let length = 0;
+    let length = 0, exceeded = false;
     const parts = [];
     req.on('data', chunk => {
+      if (exceeded) return;
       length += chunk.length;
       if (length <= limit) parts.push(chunk);
       else {
+        exceeded = true;
         parts.length = 0;
         resolve(null);
       }
     });
-    req.once('end', () => resolve(length <= limit ? Buffer.concat(parts).toString('utf8') : null));
-    req.once('error', reject);
+    req.once('end', () => { if (!exceeded) resolve(Buffer.concat(parts).toString('utf8')); });
+    req.once('error', error => { if (!exceeded) reject(error); });
   });
 }
 
@@ -82,18 +110,46 @@ export function createLeaderboardServer({
   const callback = new URL('/auth/github/callback', base).href;
   const deviceLogins = new Map();
   const browserLogins = new Map();
+  const finishedChallenges = new Map();
+  const pendingByIp = new Map();
   const requests = new Map();
-  let minute;
+  const burstRequests = new Map();
+  let minute, burstSlot;
 
-  function allowRequest(key, limit) {
-    const count = requests.get(key) ?? 0;
-    if (count >= limit) return false;
-    requests.set(key, count + 1);
+  function addPending(map, key, entry, ipKey) {
+    entry.ipKey = ipKey;
+    map.set(key, entry);
+    pendingByIp.set(ipKey, (pendingByIp.get(ipKey) ?? 0) + 1);
+  }
+
+  function removePending(map, key) {
+    const entry = map.get(key);
+    if (!entry) return false;
+    map.delete(key);
+    const remaining = (pendingByIp.get(entry.ipKey) ?? 1) - 1;
+    if (remaining > 0) pendingByIp.set(entry.ipKey, remaining);
+    else pendingByIp.delete(entry.ipKey);
     return true;
   }
 
-  function rateLimited(res, time) {
-    res.setHeader('Retry-After', String(Math.ceil((60_000 - time % 60_000) / 1000)));
+  function finishBrowserLogin(challenge, expiresAt) {
+    removePending(browserLogins, challenge);
+    finishedChallenges.delete(challenge);
+    finishedChallenges.set(challenge, expiresAt);
+    while (finishedChallenges.size > MAX_FINISHED_CHALLENGES) {
+      finishedChallenges.delete(finishedChallenges.keys().next().value);
+    }
+  }
+
+  function allowRequest(key, limit, table = requests) {
+    const count = table.get(key) ?? 0;
+    if (count >= limit) return false;
+    table.set(key, count + 1);
+    return true;
+  }
+
+  function rateLimited(res, time, windowMs = 60_000) {
+    res.setHeader('Retry-After', String(Math.max(1, Math.ceil((windowMs - time % windowMs) / 1000))));
     return send(res, 429, { code: 'rate_limited' });
   }
 
@@ -131,16 +187,23 @@ export function createLeaderboardServer({
     return store.issueSession(user, digest(token), kind, time + duration, time) ? token : null;
   }
 
-  async function deviceStart(res, time) {
-    if (deviceLogins.size >= 1000) return send(res, 429, { code: 'rate_limited' });
+  async function deviceStart(res, time, ipKey) {
+    if (deviceLogins.size >= MAX_PENDING_LOGINS || (pendingByIp.get(ipKey) ?? 0) >= MAX_PENDING_LOGINS_PER_IP) {
+      return rateLimited(res, time);
+    }
     const result = await githubForm('/login/device/code', { client_id: clientId });
     if (!/^[A-Z\d-]{6,16}$/.test(result.user_code ?? '') || typeof result.device_code !== 'string' || result.device_code.length > 256 ||
       !Number.isInteger(result.expires_in) || result.expires_in < 1 || result.expires_in > 1800 ||
       !Number.isInteger(result.interval) || result.interval < 1 || result.interval > 120) {
       return send(res, 502, { code: 'github_unavailable' });
     }
+    if (deviceLogins.size >= MAX_PENDING_LOGINS || (pendingByIp.get(ipKey) ?? 0) >= MAX_PENDING_LOGINS_PER_IP) {
+      return rateLimited(res, time);
+    }
     const ticket = newToken(), interval = result.interval * 1000, expiresAt = time + result.expires_in * 1000;
-    deviceLogins.set(digest(ticket), { deviceCode: result.device_code, interval, nextPoll: time + interval, expiresAt, busy: false });
+    addPending(deviceLogins, digest(ticket), {
+      deviceCode: result.device_code, interval, nextPoll: time + interval, expiresAt, busy: false
+    }, ipKey);
     send(res, 200, { ticket, code: result.user_code, interval, expiresAt });
   }
 
@@ -148,7 +211,10 @@ export function createLeaderboardServer({
     const input = parseJson(await readBody(req));
     if (!tokenPattern.test(input?.ticket ?? '')) return send(res, 400, { code: 'invalid' });
     const key = digest(input.ticket), login = deviceLogins.get(key);
-    if (!login || login.expiresAt <= time) return send(res, 410, { code: 'login_expired' });
+    if (!login || login.expiresAt <= time) {
+      if (login) removePending(deviceLogins, key);
+      return send(res, 410, { code: 'login_expired' });
+    }
     if (login.busy || login.nextPoll > time) return send(res, 202, { code: 'pending', interval: login.interval });
     login.nextPoll = time + login.interval;
     login.busy = true;
@@ -163,13 +229,13 @@ export function createLeaderboardServer({
         return send(res, 202, { code: 'pending', interval: login.interval });
       }
       if (result.error) {
-        deviceLogins.delete(key);
+        removePending(deviceLogins, key);
         return send(res, 410, { code: result.error === 'access_denied' ? 'login_denied' : 'login_expired' });
       }
       const user = await identity(result.access_token);
       if (!user) return send(res, 502, { code: 'github_unavailable' });
       const token = issueSession(user, 'plugin', time, 30 * 24 * HOUR);
-      deviceLogins.delete(key);
+      removePending(deviceLogins, key);
       send(res, 200, { token });
     } finally { login.busy = false; }
   }
@@ -178,29 +244,61 @@ export function createLeaderboardServer({
     return send(res, status, pluginLoginResult(message), 'text/html; charset=utf-8');
   }
 
-  function pluginStart(req, res, url, time) {
+  function pluginStart(req, res, url, time, ipKey) {
     if (!githubConfigured) return browserResult(res, 503, 'GitHub 登录暂不可用，请稍后再试。');
     const challenge = url.searchParams.get('challenge');
     if (!tokenPattern.test(challenge ?? '')) return browserResult(res, 400, '请从 Orca 的天梯榜打开登录。');
+    const finishedAt = finishedChallenges.get(challenge);
+    if (finishedAt !== undefined) {
+      if (finishedAt > time) return browserResult(res, 409, '请回到 Orca，重新点击 GitHub 登录。');
+      finishedChallenges.delete(challenge);
+    }
     let login = browserLogins.get(challenge);
     if (login && login.expiresAt <= time) {
-      browserLogins.delete(challenge);
+      removePending(browserLogins, challenge);
       login = undefined;
     }
     if (login) {
-      if (login.status !== 'pending' || cookieValue(req, pluginStateCookie) !== login.state) {
+      if (login.status !== 'confirming' || cookieValue(req, pluginStateCookie) !== login.state) {
         return browserResult(res, 409, '请回到 Orca，重新点击 GitHub 登录。');
       }
     } else {
-      if (browserLogins.size >= 1000) return browserResult(res, 429, '登录请求较多，请稍后再试。');
-      login = { state: challenge + '.' + newToken(), githubVerifier: newToken(), expiresAt: time + BROWSER_LOGIN_MS, status: 'pending' };
-      browserLogins.set(challenge, login);
+      if (browserLogins.size >= MAX_PENDING_LOGINS || (pendingByIp.get(ipKey) ?? 0) >= MAX_PENDING_LOGINS_PER_IP) {
+        return browserResult(res, 429, '登录请求较多，请稍后再试。');
+      }
+      login = { state: challenge + '.' + newToken(), githubVerifier: newToken(), expiresAt: time + BROWSER_LOGIN_MS, status: 'confirming' };
+      addPending(browserLogins, challenge, login, ipKey);
     }
+    res.setHeader('Content-Security-Policy', PLUGIN_LOGIN_CSP);
+    res.setHeader('Set-Cookie', cookie(pluginStateCookie, login.state, Math.ceil((login.expiresAt - time) / 1000)));
+    return send(res, 200, pluginLoginConfirm({
+      code: loginConfirmationCode(challenge), state: login.state
+    }), 'text/html; charset=utf-8');
+  }
+
+  async function pluginConfirm(req, res, time) {
+    if (!githubConfigured) return browserResult(res, 503, 'GitHub 登录暂不可用，请稍后再试。');
+    if (req.headers.origin !== base.origin) return browserResult(res, 403, '登录请求来源无效，请回到 Orca 重试。');
+    const form = new URLSearchParams(await readBody(req) ?? '');
+    const state = form.get('state');
+    const challenge = state?.split('.', 1)[0];
+    const login = browserLogins.get(challenge);
+    if (!login || login.state !== state || login.expiresAt <= time || login.status !== 'confirming' ||
+        cookieValue(req, pluginStateCookie) !== state) {
+      return browserResult(res, 400, '登录请求已失效，请回到 Orca 重试。');
+    }
+    if (form.get('action') === 'cancel') {
+      login.status = 'login_denied';
+      res.setHeader('Set-Cookie', cookie(pluginStateCookie, '', 0));
+      return browserResult(res, 200, '已取消本次 GitHub 登录，可以关闭这个页面。');
+    }
+    login.status = 'pending';
     const target = new URL('/login/oauth/authorize', GITHUB);
     target.search = new URLSearchParams({
       client_id: clientId, redirect_uri: callback, state: login.state,
       code_challenge: challengeOf(login.githubVerifier), code_challenge_method: 'S256'
     });
+    res.setHeader('Content-Security-Policy', PLUGIN_LOGIN_CSP);
     res.setHeader('Set-Cookie', cookie(pluginStateCookie, login.state, Math.ceil((login.expiresAt - time) / 1000)));
     redirect(res, target.href);
   }
@@ -237,24 +335,38 @@ export function createLeaderboardServer({
   async function pluginPoll(req, res, time) {
     const input = parseJson(await readBody(req));
     if (!tokenPattern.test(input?.verifier ?? '')) return send(res, 400, { code: 'invalid' });
-    const login = browserLogins.get(challengeOf(input.verifier));
-    if (!login) return send(res, 202, { code: 'pending' });
-    if (login.expiresAt <= time) return send(res, 410, { code: 'login_expired' });
-    if (login.status === 'consumed') {
+    const challenge = challengeOf(input.verifier);
+    const finishedAt = finishedChallenges.get(challenge);
+    if (finishedAt !== undefined) {
+      if (finishedAt <= time) {
+        finishedChallenges.delete(challenge);
+        return send(res, 410, { code: 'login_expired' });
+      }
       return input.received === true ? send(res, 200, { ok: true }) : send(res, 410, { code: 'login_expired' });
     }
-    if (login.status === 'pending' || login.status === 'exchanging') return send(res, 202, { code: 'pending' });
+    const login = browserLogins.get(challenge);
+    if (!login) return send(res, 202, { code: 'pending' });
+    if (login.expiresAt <= time) {
+      removePending(browserLogins, challenge);
+      return send(res, 410, { code: 'login_expired' });
+    }
+    if (login.status === 'confirming' || login.status === 'pending' || login.status === 'exchanging') {
+      return send(res, 202, { code: 'pending' });
+    }
     if (login.status === 'authorized') {
       if (input.received === true) return send(res, 202, { code: 'pending' });
       login.sessionToken = issueSession(login.user, 'plugin', time, 30 * 24 * HOUR);
       login.status = 'delivered';
       delete login.user;
     }
-    if (login.status !== 'delivered') return send(res, 410, { code: login.status });
+    if (login.status !== 'delivered') {
+      const code = login.status;
+      finishBrowserLogin(challenge, login.expiresAt);
+      return send(res, 410, { code });
+    }
     const account = store.session(digest(login.sessionToken), 'plugin', time);
     if (input.received === true || !account) {
-      login.status = 'consumed';
-      delete login.sessionToken;
+      finishBrowserLogin(challenge, login.expiresAt);
       return input.received === true ? send(res, 200, { ok: true }) : send(res, 410, { code: 'login_expired' });
     }
     return send(res, 200, { token: login.sessionToken, username: account.username });
@@ -326,17 +438,23 @@ export function createLeaderboardServer({
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'same-origin');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+    res.setHeader('Content-Security-Policy', BASE_CSP);
     if (secure) res.setHeader('Strict-Transport-Security', 'max-age=604800');
   }
 
   function cleanExpiredLogins(time) {
+    const currentBurst = Math.floor(time / PACKET_BURST_MS);
+    if (currentBurst !== burstSlot) {
+      burstRequests.clear();
+      burstSlot = currentBurst;
+    }
     const currentMinute = Math.floor(time / 60000);
     if (currentMinute === minute) return;
     requests.clear();
     for (const logins of [deviceLogins, browserLogins]) {
-      for (const [key, login] of logins) if (login.expiresAt <= time) logins.delete(key);
+      for (const [key, login] of [...logins]) if (login.expiresAt <= time) removePending(logins, key);
     }
+    for (const [key, expiresAt] of [...finishedChallenges]) if (expiresAt <= time) finishedChallenges.delete(key);
     minute = currentMinute;
   }
 
@@ -376,26 +494,41 @@ export function createLeaderboardServer({
     };
   }
 
-  async function receivePacket({ req, res }, account) {
+  async function receivePacket({ req, res, time }, account) {
     if (account.banned) return send(res, 403, { code: 'banned', username: account.username });
-    const raw = await readBody(req, 1024 * 1024);
-    return raw && await tokensJobs.receive(account, raw)
-      ? send(res, 202, { code: 'accepted' }) : send(res, 400, { code: 'invalid' });
+    if (!allowRequest('packet-burst/' + account.id, PACKET_BURST_LIMIT, burstRequests)) {
+      return rateLimited(res, time, PACKET_BURST_MS);
+    }
+    if (!allowRequest('packet/' + account.id, PACKET_MINUTE_LIMIT)) return rateLimited(res, time);
+    const raw = await readBody(req, MAX_PACKET_BODY_BYTES);
+    if (!raw) return send(res, 400, { code: 'invalid' });
+    const outcome = await tokensJobs.receive(account, raw);
+    if (outcome === true || outcome === 'accepted') return send(res, 202, { code: 'accepted' });
+    if (outcome === 'banned') return send(res, 403, { code: 'banned', username: account.username });
+    if (outcome === 'rate_limited') return rateLimited(res, time, PACKET_BURST_MS);
+    if (outcome === 'busy' || outcome === 'unavailable') {
+      const retrySeconds = Math.max(1, Math.ceil((tokensJobs.intervals?.publishMs ?? PACKET_BURST_MS) / 1000));
+      res.setHeader('Retry-After', String(retrySeconds));
+      return send(res, 503, { code: 'unavailable' });
+    }
+    return send(res, 400, { code: 'invalid' });
   }
 
   const githubLogin = handler => context => githubConfigured ? handler(context)
     : send(context.res, 503, { code: 'github_unavailable' });
+  const authStartRate = { bucket: 'auth-start/', limit: 20 };
   const authRate = { bucket: 'auth/', limit: 120 };
   const otherRate = { bucket: 'other/', limit: 240 };
   const rankingRate = { bucket: 'ranking/', limit: 2400 };
   const routes = new Map([
     ['GET /healthz', { respond: ({ req, res }) => send(res, 200, { ok: true, githubConfigured, ...releaseMetadata(req) }) }],
     ['GET /', { respond: ({ res }) => redirect(res, '/admin') }],
-    ['GET /auth/github/start', { respond: ({ res }) => githubConfigured ? adminStart(res) : redirect(res, '/admin') }],
-    ['GET /auth/plugin/start', { respond: ({ req, res, url, time }) => pluginStart(req, res, url, time) }],
+    ['GET /auth/github/start', { rate: authStartRate, respond: ({ res }) => githubConfigured ? adminStart(res) : redirect(res, '/admin') }],
+    ['GET /auth/plugin/start', { rate: authStartRate, respond: ({ req, res, url, time, ip }) => pluginStart(req, res, url, time, ip) }],
+    ['POST /auth/plugin/confirm', { rate: authRate, respond: ({ req, res, time }) => pluginConfirm(req, res, time) }],
     ['GET /auth/github/callback', { respond: githubCallback }],
     ['GET /admin/local-time.js', { respond: ({ res }) => send(res, 200, localTimes, 'text/javascript; charset=utf-8') }],
-    ['POST /api/auth/device/start', { respond: githubLogin(({ res, time }) => deviceStart(res, time)) }],
+    ['POST /api/auth/device/start', { rate: authStartRate, respond: githubLogin(({ res, time, ip }) => deviceStart(res, time, ip)) }],
     ['POST /api/auth/device/poll', { respond: githubLogin(({ req, res, time }) => devicePoll(req, res, time)) }],
     ['POST /api/auth/plugin/poll', { respond: githubLogin(({ req, res, time }) => pluginPoll(req, res, time)) }],
     ['POST /api/auth/logout', { respond: pluginSession(({ res, time }, _account, sessionDigest) => {
@@ -421,7 +554,7 @@ export function createLeaderboardServer({
     const route = routes.get(req.method + ' ' + pathname);
     const address = normalizeIp(req.socket.remoteAddress) ?? req.socket.remoteAddress;
     const forwarded = trustedProxies.has(address) ? normalizeIp(req.headers['x-real-ip']) : null;
-    const ip = forwarded ?? address;
+    const ip = rateLimitIp(forwarded ?? address);
     const rate = route?.rate ?? (pathname.startsWith('/auth/') || pathname.startsWith('/api/auth/') ? authRate : otherRate);
     if (rate && !allowRequest(rate.bucket + ip, rate.limit)) return rateLimited(res, time);
 

@@ -9,9 +9,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { calendarFor, makePersonalPacket, mergePersonalPackets } from '../src/personal_stats.mjs';
-import { openPluginDatabase, pluginDatabasePath, readRemoteDeviceCache } from '../src/database.mjs';
+import { openPluginDatabase, pluginDatabasePath } from '../src/database.mjs';
 import { compareReleaseVersions, makeLeaderboardPacket, releaseVersionFromManifest, TOKENS_DEFAULT_INTERVALS } from '../src/leaderboard_stats.mjs';
-import { createPacketReceiver, createTokensRankings, validatePacket } from '../server/tokens-manager-rankings.mjs';
+import { createWindowViews } from '../src/leaderboard-windows.mjs';
+import {
+  createPacketReceiver, createTokensRankings, leaderboardSnapshotForMode,
+  MAX_DEVICES_PER_ACCOUNT, MAX_SAMPLE_TPS, SAFE_PACKET_MAX_TOKENS, validatePacket
+} from '../server/tokens-manager-rankings.mjs';
+import { createLeaderboardReporter } from '../src/leaderboard-reporter.mjs';
 import { createTokensManagerJobs } from '../server/tokens-manager-jobs.mjs';
 import { createPacketBuffer, openPacketBuffer } from '../server/tokens-manager-buffer.mjs';
 import { createLeaderboardServer } from '../server/app.mjs';
@@ -32,31 +37,6 @@ test('release versions compare the numeric patch segment without changing normal
   assert.equal(releaseVersionFromManifest('1.6.8+1'), '1.6.8.1');
   assert.equal(releaseVersionFromManifest('1.6.8+10'), '1.6.8.10');
   assert.equal(releaseVersionFromManifest('1.6.9'), '1.6.9');
-});
-
-test('reads legacy and device-directory remote caches and keeps the latest packet for each account', async t => {
-  const root = await mkdtemp(path.join(tmpdir(), 'tps-remote-cache-'));
-  t.after(() => rm(root, { force: true, recursive: true }));
-  const deviceGuid = randomUUID();
-  const directory = path.join(root, 'remote_device', deviceGuid);
-  await mkdir(directory, { recursive: true });
-  const personal = { deviceGuid, publishedAt: at, timeZone: 'UTC', days: [], hours: [], maxima: [] };
-  const first = { deviceGuid, accountId: 11, publishedAt: at };
-  const second = { deviceGuid, accountId: 22, publishedAt: at + hour };
-  const write = (file, data) => writeFile(file, JSON.stringify(data));
-  const legacyNames = [`personal-${deviceGuid}.json`, `leaderboard-11-${deviceGuid}.json`, `leaderboard-22-${deviceGuid}.json`];
-  await Promise.all([
-    write(path.join(directory, 'personal.json'), personal),
-    write(path.join(directory, 'leaderboard.json'), { 11: first }),
-    write(path.join(root, legacyNames[0]), { ...personal, publishedAt: at - hour }),
-    write(path.join(root, legacyNames[1]), { ...first, publishedAt: at - hour }),
-    write(path.join(root, legacyNames[2]), second)
-  ]);
-
-  const loaded = await readRemoteDeviceCache(root);
-  assert.deepEqual(loaded.personal.get(deviceGuid), personal);
-  assert.deepEqual(Object.fromEntries(loaded.relays.get(deviceGuid)), { 11: first, 22: second });
-  assert.deepEqual(await readRemoteDeviceCache(root), loaded);
 });
 
 test('commits details, rollups and scan progress together, and retains each for its configured period', async t => {
@@ -328,6 +308,301 @@ test('keeps active recent heartbeat points when another idle device of the same 
     { account, receivedAt: at + 300_000, sequence: 4, packet: { ...packet(idleDevice, 50, at + 300_000), samples: [] } }
   ], at + 300_000, TOKENS_DEFAULT_INTERVALS);
   assert.deepEqual(expiredRound.boards[24].rows[0].recent.points, []);
+});
+
+test('keeps active device speed winners when another idle device of the same account uploads', () => {
+  const rankings = createTokensRankings();
+  const account = { id: 11, username: 'multi-device' };
+  const activeDevice = randomUUID(), idleDevice = randomUUID();
+  const first = rankings.publish([
+    { account, receivedAt: at, sequence: 1, packet: { ...packet(activeDevice, 100, at),
+      samples: [
+        ['h'.repeat(24), at - hour, 600, 140, 'gpt-5', 'codex'],
+        ['c'.repeat(24), at - 10_000, 600, 185, 'gpt-5', 'codex']
+      ] } }
+  ], at, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(first.boards[0].rows[0].avgTps, 140);
+  assert.equal(first.calendar.boards[0].rows[0].avgTps, 185);
+
+  const idleRound = rankings.publish([
+    { account, receivedAt: at + 3000, sequence: 2, packet: { ...packet(idleDevice, 50, at + 3000), samples: [] } }
+  ], at + 3000, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(idleRound.boards[0].rows[0].avgTps, 140, 'idle device upload must not wipe hourly speed winner');
+  assert.equal(idleRound.calendar.boards[0].rows[0].avgTps, 185, 'idle device upload must not wipe calendar speed winner');
+
+  // Across midnight, calendar speed expires while the previous day's completed-hour speed stays promoted.
+  const midnight = Date.parse('2026-06-16T00:00:00+08:00');
+  const afterMidnight = rankings.publish([
+    { account, receivedAt: midnight + 3000, sequence: 3, packet: { ...packet(idleDevice, 50, midnight + 3000), samples: [] } }
+  ], midnight + 3000, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(afterMidnight.boards[0].rows[0].avgTps, 185);
+  assert.deepEqual(afterMidnight.calendar.boards[0].rows, []);
+});
+
+test('caps retained devices per account at 8 and evicts the oldest upload', () => {
+  const rankings = createTokensRankings();
+  const account = { id: 11, username: 'many-devices' };
+  const devices = Array.from({ length: MAX_DEVICES_PER_ACCOUNT + 2 }, () => randomUUID());
+  const firstBatch = devices.slice(0, MAX_DEVICES_PER_ACCOUNT).map((device, i) => ({
+    account, receivedAt: at + i, sequence: i + 1,
+    packet: { ...packet(device, 10, at + i), timeZone: 'Asia/Shanghai' }
+  }));
+  const initial = rankings.publish(firstBatch, at + 100, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(initial.boards[24].rows[0].tokens, MAX_DEVICES_PER_ACCOUNT * 10);
+
+  // 9th newer device evicts the oldest device (devices[0] with 10 tokens) and adds 100 tokens -> 170.
+  const evicted = rankings.publish([{
+    account, receivedAt: at + 200, sequence: MAX_DEVICES_PER_ACCOUNT + 1,
+    packet: { ...packet(devices[MAX_DEVICES_PER_ACCOUNT], 100, at + 200), timeZone: 'Asia/Shanghai' }
+  }], at + 300, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(evicted.boards[24].rows[0].tokens, (MAX_DEVICES_PER_ACCOUNT - 1) * 10 + 100);
+
+  // 10th stale device older than every retained device is ignored.
+  const stale = rankings.publish([{
+    account, receivedAt: at - 10, sequence: MAX_DEVICES_PER_ACCOUNT + 2,
+    packet: { ...packet(devices[MAX_DEVICES_PER_ACCOUNT + 1], 999, at - 10), timeZone: 'Asia/Shanghai' }
+  }], at + 400, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(stale.boards[24].rows[0].tokens, (MAX_DEVICES_PER_ACCOUNT - 1) * 10 + 100);
+});
+
+test('evicting the fastest device drops its speed winner and below-cutoff accounts still rank when surpassing top 100', () => {
+  const rankings = createTokensRankings();
+  const account = { id: 11, username: 'evict-speed' };
+  const devices = Array.from({ length: MAX_DEVICES_PER_ACCOUNT + 1 }, () => randomUUID());
+  const firstBatch = devices.slice(0, MAX_DEVICES_PER_ACCOUNT).map((device, i) => ({
+    account, receivedAt: at + i, sequence: i + 1,
+    packet: {
+      ...packet(device, 10, at + i),
+      samples: i === 0
+        ? [['a'.repeat(24), at - 10_000, 600, 260, 'gpt-5', 'codex']]
+        : i === 1
+          ? [['b'.repeat(24), at - 20_000, 600, 120, 'gpt-5', 'codex']]
+          : []
+    }
+  }));
+  const initial = rankings.publish(firstBatch, at + 100, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(initial.calendar.boards[0].rows[0].avgTps, 260);
+
+  // 9th device evicts devices[0] (260 TPS), so the account drops to devices[1] (120 TPS).
+  const afterEvict = rankings.publish([{
+    account, receivedAt: at + 200, sequence: MAX_DEVICES_PER_ACCOUNT + 1,
+    packet: { ...packet(devices[MAX_DEVICES_PER_ACCOUNT], 10, at + 200), samples: [] }
+  }], at + 300, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(afterEvict.calendar.boards[0].rows[0].avgTps, 120);
+
+  // Fill the top 100 speed board above 100 TPS; a slower 101st account stays out, then enters #1 when faster.
+  const crowded = createTokensRankings();
+  const leaders = Array.from({ length: 100 }, (_, i) => ({
+    account: { id: i + 1, username: `fast-${String(i).padStart(3, '0')}` },
+    receivedAt: at, sequence: i + 1,
+    packet: { ...packet(randomUUID(), 10, at), samples: [[String(i).padStart(24, '0'), at - 10_000, 600, 100 + i, 'gpt-5', 'codex']] }
+  }));
+  crowded.publish(leaders, at, TOKENS_DEFAULT_INTERVALS);
+  const newcomer = { id: 200, username: 'newcomer' };
+  const newcomerDevice = randomUUID();
+  const slow = crowded.publish([{
+    account: newcomer, receivedAt: at + 1000, sequence: 101,
+    packet: { ...packet(newcomerDevice, 10, at + 1000), samples: [['s'.repeat(24), at - 10_000, 600, 40, 'gpt-5', 'codex']] }
+  }], at + 1000, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(slow.calendar.boards[0].rows.some(row => row.username === 'newcomer'), false);
+
+  const burst = crowded.publish([{
+    account: newcomer, receivedAt: at + 2000, sequence: 102,
+    packet: { ...packet(newcomerDevice, 20, at + 2000), samples: [['f'.repeat(24), at - 5_000, 600, 500, 'gpt-5', 'codex']] }
+  }], at + 2000, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(burst.calendar.boards[0].rows[0].username, 'newcomer');
+  assert.equal(burst.calendar.boards[0].rows[0].avgTps, 500);
+});
+
+test('clamps extreme token, speed, and future clock values so leaderboard snapshots remain valid for clients', async () => {
+  const safeMax = SAFE_PACKET_MAX_TOKENS;
+  const account = { id: 99, username: 'extreme' };
+  const firstHour = Date.parse('2026-06-15T12:00:00Z') - 720 * hour;
+
+  // Reject out-of-range hour tokens, TPS above 5000, TPS inconsistent with tokens, and far-future timestamps.
+  assert.equal(validatePacket(JSON.stringify({
+    ...packet(randomUUID(), safeMax + 1), accountId: 99
+  }), 99, at, Number.MAX_SAFE_INTEGER), null);
+  assert.equal(validatePacket(JSON.stringify({
+    ...packet(randomUUID(), 100), accountId: 99,
+    samples: [['a'.repeat(24), at - 1000, 600, MAX_SAMPLE_TPS + 1, 'gpt-5', 'codex']]
+  }), 99, at, Number.MAX_SAFE_INTEGER), null);
+  assert.equal(validatePacket(JSON.stringify({
+    ...packet(randomUUID(), 100), accountId: 99,
+    samples: [['a'.repeat(24), at - 1000, 50, 501, 'gpt-5', 'codex']]
+  }), 99, at, Number.MAX_SAFE_INTEGER), null, 'TPS cannot exceed 10x sample tokens');
+  assert.equal(validatePacket(JSON.stringify({
+    ...packet(randomUUID(), 100), accountId: 99,
+    samples: [['a'.repeat(24), at - 1000, 10, 50, 'gpt-5', 'codex']]
+  }), 99, at, Number.MAX_SAFE_INTEGER), null, 'samples below 20 tokens cannot carry TPS');
+  assert.equal(validatePacket(JSON.stringify({
+    ...packet(randomUUID(), 100, at + 5 * 60_000 + 1), accountId: 99
+  }), 99, at, Number.MAX_SAFE_INTEGER), null, 'publishedAt beyond 5 minutes in the future is rejected');
+  assert.ok(validatePacket(JSON.stringify({
+    ...packet(randomUUID(), 100, at + 5 * 60_000), accountId: 99
+  }), 99, at, Number.MAX_SAFE_INTEGER));
+
+  // Even MAX_DEVICES_PER_ACCOUNT devices at the maximum allowed 720-hour usage produce valid client snapshots.
+  const rankings = createTokensRankings();
+  const fullHours = Array.from({ length: 720 }, (_, i) => [firstHour + i * hour, safeMax]);
+  const bigSamples = Array.from({ length: 100 }, (_, i) => [
+    String(i).padStart(24, '0'), at - 1000, safeMax, 4500, 'gpt-5', 'codex'
+  ]);
+  const entries = Array.from({ length: MAX_DEVICES_PER_ACCOUNT }, (_, i) => {
+    const raw = {
+      deviceGuid: randomUUID(), accountId: 99, publishedAt: at, timeZone: 'UTC',
+      hours: fullHours, daily: [], samples: i === 0 ? bigSamples : []
+    };
+    const valid = validatePacket(JSON.stringify(raw), 99, at, Number.MAX_SAFE_INTEGER);
+    assert.ok(valid);
+    return { account, packet: valid, receivedAt: at, sequence: i + 1 };
+  });
+  const snap = rankings.publish(entries, at, TOKENS_DEFAULT_INTERVALS, 100);
+  const hourlyPayload = JSON.parse(JSON.stringify(leaderboardSnapshotForMode(snap, 'hourly')));
+  const calendarPayload = JSON.parse(JSON.stringify(leaderboardSnapshotForMode(snap, 'calendar')));
+  assert.ok(Number.isSafeInteger(hourlyPayload.boards[720].rows[0].tokens));
+  assert.ok(Number.isSafeInteger(calendarPayload.boards[0].rows[0].deltaTokens));
+
+  const hourlyViews = createWindowViews({ origin: 'https://itps8.com', mode: 'hourly', now: () => at, request: async () => hourlyPayload });
+  const calendarViews = createWindowViews({ origin: 'https://itps8.com', mode: 'calendar', now: () => at, request: async () => calendarPayload });
+  const hourlyRes = await hourlyViews.fetch(720, true, new AbortController().signal);
+  const calendarRes = await calendarViews.fetch(0, true, new AbortController().signal);
+  assert.ok(hourlyRes.boards);
+  assert.ok(calendarRes.boards);
+  assert.equal(calendarRes.boards[0].rows[0].avgTps, 4500);
+});
+
+test('deduplicates repeated sample IDs across devices in speed aggregation and drops withdrawn single-device speeds', () => {
+  const account = { id: 11, username: 'multi' };
+  const d1 = randomUUID(), d2 = randomUUID(), d3 = randomUUID();
+  const duplicateId = 'x'.repeat(24);
+
+  // Two devices reporting the same 300-token sample must not sum to 600 and enter the speed board.
+  const dedup = createTokensRankings();
+  const s1 = dedup.publish([
+    { account, receivedAt: at, sequence: 1, packet: { ...packet(d1, 100, at), samples: [[duplicateId, at - 5000, 300, 999, 'gpt-5', 'codex']] } },
+    { account, receivedAt: at, sequence: 2, packet: { ...packet(d2, 100, at), samples: [[duplicateId, at - 5000, 300, 999, 'gpt-5', 'codex']] } }
+  ], at, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(s1.boards[24].rows[0].recent.points[0].deltaTokens, 300);
+  assert.deepEqual(s1.calendar.boards[0].rows, []);
+
+  // When the sole fast device drops its speed sample while another idle device exists, the old speed is cleared.
+  const withdraw = createTokensRankings();
+  withdraw.publish([
+    { account, receivedAt: at, sequence: 1, packet: { ...packet(d1, 100, at), samples: [['a'.repeat(24), at - 5000, 600, 500, 'gpt-5', 'codex']] } },
+    { account, receivedAt: at, sequence: 2, packet: { ...packet(d2, 100, at), samples: [] } }
+  ], at, TOKENS_DEFAULT_INTERVALS);
+  const afterWithdraw = withdraw.publish([
+    { account, receivedAt: at + 3000, sequence: 3, packet: { ...packet(d1, 100, at + 3000), samples: [] } }
+  ], at + 3000, TOKENS_DEFAULT_INTERVALS);
+  assert.deepEqual(afterWithdraw.calendar.boards[0].rows, []);
+
+  // A genuine cross-device combined speed survives unrelated idle uploads, and clears when a contributor updates.
+  const combined = createTokensRankings();
+  const initial = combined.publish([
+    { account, receivedAt: at, sequence: 1, packet: { ...packet(d1, 100, at), samples: [['1'.repeat(24), at - 5000, 300, 200, 'gpt-5', 'codex']] } },
+    { account, receivedAt: at, sequence: 2, packet: { ...packet(d2, 100, at), samples: [['2'.repeat(24), at - 5000, 300, 300, 'gpt-5', 'codex']] } }
+  ], at, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(initial.calendar.boards[0].rows[0].avgTps, 250);
+  const withIdleThird = combined.publish([
+    { account, receivedAt: at + 3000, sequence: 3, packet: { ...packet(d3, 50, at + 3000), samples: [] } }
+  ], at + 3000, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(withIdleThird.calendar.boards[0].rows[0].avgTps, 250);
+  // Staggered re-upload from d1 that still carries its contributing sample keeps the combined speed stable.
+  const staggeredReupload = combined.publish([
+    { account, receivedAt: at + 4500, sequence: 4, packet: { ...packet(d1, 100, at + 4500), samples: [['1'.repeat(24), at - 5000, 300, 200, 'gpt-5', 'codex']] } }
+  ], at + 4500, TOKENS_DEFAULT_INTERVALS);
+  assert.equal(staggeredReupload.calendar.boards[0].rows[0].avgTps, 250);
+  const contributorUpdated = combined.publish([
+    { account, receivedAt: at + 6000, sequence: 5, packet: { ...packet(d1, 100, at + 6000), samples: [] } }
+  ], at + 6000, TOKENS_DEFAULT_INTERVALS);
+  assert.deepEqual(contributorUpdated.calendar.boards[0].rows, []);
+});
+
+test('caps in-flight pending packets and round bytes per account without blocking other accounts', async t => {
+  const jobs = createTokensManagerJobs({
+    maxTokens: 1e6, now: () => at, receiverCount: 1, flushMs: 200,
+    maxRoundBytesPerAccount: 32 * 1024, log() {}
+  });
+  t.after(() => jobs.close());
+  const raw1 = JSON.stringify(packet(randomUUID(), 100));
+  const raw2 = JSON.stringify({ ...packet(randomUUID(), 100), accountId: 22 });
+  // Account 11 floods 65 concurrent packets (64 queued, 65th rate-limited immediately).
+  const flood = Array.from({ length: 65 }, () => jobs.receive({ id: 11, username: 'flood' }, raw1));
+  const other = jobs.receive({ id: 22, username: 'other' }, raw2);
+  const results = await Promise.all(flood);
+  assert.equal(await other, 'accepted');
+  assert.equal(results.filter(code => code === 'accepted').length, 64);
+  assert.equal(results.at(-1), 'rate_limited');
+
+  // Once account 11 exhausts its per-round byte cap, it gets rate_limited while account 22 still succeeds.
+  const bigSamples = Array.from({ length: 120 }, (_, i) => [
+    String(i).padStart(24, '0'), at - 1000, 600, 100, 'gpt-5', 'codex'
+  ]);
+  const bigPacket = JSON.stringify({ ...packet(randomUUID(), 100), samples: bigSamples });
+  let sawLimited = false;
+  for (let i = 0; i < 10; i++) {
+    const res = await jobs.receive({ id: 11, username: 'flood' }, bigPacket);
+    if (res === 'rate_limited') { sawLimited = true; break; }
+  }
+  assert.equal(sawLimited, true);
+  assert.equal(await jobs.receive({ id: 22, username: 'other' }, raw2), 'accepted');
+});
+
+test('distinguishes buffer exhaustion (busy) from invalid packets and reporter honors Retry-After', async () => {
+  const tiny = createPacketBuffer(32);
+  const replies = [];
+  const receive = createPacketReceiver(openPacketBuffer(tiny), 1e6, batch => replies.push(...batch), 10);
+  receive({ id: 1, raw: '{}', account: { id: 11, username: 'a' }, at });
+  assert.deepEqual(replies, [{ id: 1, accepted: false, reason: 'invalid' }]);
+  receive({ id: 2, raw: JSON.stringify(packet(randomUUID(), 100)), account: { id: 11, username: 'a' }, at });
+  await setTimeout(30);
+  assert.deepEqual(replies[1], { id: 2, accepted: false, reason: 'busy' });
+
+  // Reporter stops the round on 503 unavailable with Retry-After and skips uploads until Retry-After elapses.
+  let clock = at, requests = 0;
+  const states = [];
+  const reporter = createLeaderboardReporter({
+    clock: () => clock,
+    onUploadState: state => states.push(state),
+    async fetcher() {
+      requests++;
+      return new Response(JSON.stringify({ code: 'unavailable' }), {
+        status: 503, headers: { 'Content-Type': 'application/json', 'Retry-After': '10' }
+      });
+    }
+  });
+  const fakeDb = { setting: () => undefined, saveSetting() {} };
+  reporter.setCredential({ endpoint: 'https://itps8.com', accountId: 11, token: 't'.repeat(43) }, fakeDb);
+  const batch = Array.from({ length: 40 }, () => packet(randomUUID(), 100));
+  await reporter.upload(batch);
+  assert.equal(requests, 32, 'stops after the first batch once 503 Retry-After is returned');
+  assert.equal(states.at(-1).code, 'unavailable');
+  assert.equal(states.at(-1).nextAt, at + 10_000);
+  clock += 5000;
+  await reporter.upload(batch);
+  assert.equal(requests, 32, 'still backing off during Retry-After');
+  clock += 5000;
+  await reporter.upload(batch.slice(0, 1));
+  assert.equal(requests, 33, 'resumes once Retry-After expires');
+  reporter.close();
+});
+
+test('prunes expired recent samples even when an account stops uploading', () => {
+  const rankings = createTokensRankings();
+  const account = { id: 11, username: 'quiet' };
+  const d1 = randomUUID(), d2 = randomUUID();
+  const samples = Array.from({ length: 800 }, (_, i) => [
+    String(i).padStart(24, '0'), at - i * 100, 50, null, 'gpt-5', 'codex'
+  ]);
+  rankings.publish([{ account, receivedAt: at, sequence: 1, packet: { ...packet(d1, 100, at), samples } }], at, TOKENS_DEFAULT_INTERVALS);
+  // Advance past 5 minutes with no uploads for account 11; untouched pruning clears stale recentSamples.
+  rankings.publish([], at + 6 * 60_000, TOKENS_DEFAULT_INTERVALS);
+  // When another idle device uploads later, old expired points do not reappear.
+  const later = rankings.publish([
+    { account, receivedAt: at + 6 * 60_000 + 1000, sequence: 2, packet: { ...packet(d2, 50, at + 6 * 60_000 + 1000), samples: [] } }
+  ], at + 6 * 60_000 + 1000, TOKENS_DEFAULT_INTERVALS);
+  assert.deepEqual(later.boards[24].rows[0].recent.points, []);
 });
 
 test('uploads speed samples from the oldest hour the completed-hour board can include', () => {

@@ -306,5 +306,7 @@
   "pose-idle": "숨 고르기",
   "pose-flat": "드러누움",
   "remote-sync-label": "원격 DB 동기화",
-  "remote-sync-tip": "켜면 로컬 DB를 연결된 SSH 호스트로 동기화합니다. 꺼도 원격 사용량의 로컬 수집에는 영향이 없습니다."
+  "remote-sync-tip": "켜면 로컬 DB를 연결된 SSH 호스트로 동기화합니다. 꺼도 원격 사용량의 로컬 수집에는 영향이 없습니다.",
+  "login-confirm-code": "확인 코드:",
+  "session-save-failed": "로그인 세션을 저장하지 못했습니다. 나중에 다시 시도하세요."
 }

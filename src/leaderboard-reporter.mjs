@@ -2,7 +2,20 @@ import { compareReleaseVersions, RELEASE_VERSION_HEADER, SPEED_SAMPLE_WINDOW_MS,
   tokensIntervals } from './leaderboard_stats.mjs';
 
 const CONFIG_REFRESH_MS = 60_000;
+const MAX_BACKOFF_MS = 60_000;
 const tokenPattern = /^[\w-]{43}$/;
+
+function parseRetryAfterMs(header, now) {
+  if (typeof header !== 'string' || !header.trim()) return 0;
+  const trimmed = header.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Number.isFinite(seconds) && seconds > 0 ? Math.min(MAX_BACKOFF_MS, Math.max(1000, Math.ceil(seconds * 1000))) : 0;
+  }
+  const target = Date.parse(trimmed);
+  if (!Number.isFinite(target) || target <= now) return 0;
+  return Math.min(MAX_BACKOFF_MS, Math.max(1000, target - now));
+}
 
 function safeOrigin(value) {
   try {
@@ -24,6 +37,7 @@ export function createLeaderboardReporter({
   let extendedSpeedOrigin, serverReleaseVersion;
   let intervals = tokensIntervals();
   let nextConfig = 0;
+  let backoffUntil = 0;
   let running, configuring;
   const requestSignal = () => AbortSignal.any([abort.signal, AbortSignal.timeout(4000)]);
 
@@ -37,10 +51,12 @@ export function createLeaderboardReporter({
     endpoint = origin;
     serverReleaseVersion = undefined;
     nextConfig = 0;
+    backoffUntil = 0;
   }
 
   function clearCredential() {
     credential = uploadState = undefined;
+    backoffUntil = 0;
   }
 
   function setCredential(message, db) {
@@ -53,6 +69,7 @@ export function createLeaderboardReporter({
         credential = { accountId: id, token: message.token, origin };
         selectEndpoint(origin);
         uploadState = undefined;
+        backoffUntil = 0;
       }
       if (uploadState?.accountId === id) onUploadState(uploadState);
     } else if (message.token === null && (!credential || credential.accountId === id || id == null)) {
@@ -88,9 +105,9 @@ export function createLeaderboardReporter({
   }
 
   async function upload(packets) {
-    if (!credential || running || !packets.length) return;
+    if (!credential || running || !packets.length || clock() < backoffUntil) return;
     if (configuring) await configuring;
-    if (!credential || running || abort.signal.aborted) return;
+    if (!credential || running || abort.signal.aborted || clock() < backoffUntil) return;
     const active = credential;
     const nextAt = clock() + intervals.personalMs;
     running = active;
@@ -105,22 +122,35 @@ export function createLeaderboardReporter({
           method: 'POST', redirect: 'error', signal: requestSignal(),
           headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + active.token }, body: JSON.stringify(body)
         });
-        if (response.ok) return 'accepted';
-        if (response.status === 401) return 'login_required';
-        return (await response.json()).code ?? 'unavailable';
-      } catch { return 'unavailable'; }
+        if (response.ok) return { code: 'accepted', retryAfterMs: 0 };
+        if (response.status === 401) return { code: 'login_required', retryAfterMs: 0 };
+        const retryAfterMs = parseRetryAfterMs(response.headers?.get?.('retry-after'), clock());
+        const fallback = response.status === 429 ? 'rate_limited' : response.status === 503 ? 'busy' : 'unavailable';
+        const data = await response.json().catch(() => null);
+        return { code: typeof data?.code === 'string' ? data.code : fallback, retryAfterMs };
+      } catch { return { code: 'unavailable', retryAfterMs: 0 }; }
     }
     try {
       let code = 'accepted';
       for (let offset = 0; offset < packets.length; offset += 32) {
         if (credential !== active || abort.signal.aborted) return;
         const results = await Promise.all(packets.slice(offset, offset + 32).map(uploadPacket));
-        const stopped = results.find(status => status === 'login_required' || status === 'banned');
-        code = stopped ?? results.find(status => status !== 'accepted') ?? code;
+        const stopped = results.find(item => ['login_required', 'banned', 'rate_limited', 'busy'].includes(item.code) || item.retryAfterMs > 0);
+        const maxRetry = Math.max(0, ...results.map(item => item.retryAfterMs));
+        if (maxRetry > 0) backoffUntil = Math.max(backoffUntil, clock() + maxRetry);
+        else if (stopped && (stopped.code === 'rate_limited' || stopped.code === 'busy')) {
+          backoffUntil = Math.max(backoffUntil, clock() + intervals.personalMs);
+        }
+        code = stopped?.code ?? results.find(item => item.code !== 'accepted')?.code ?? code;
         if (stopped) break;
       }
       if (credential !== active || abort.signal.aborted) return;
-      uploadState = { accountId: active.accountId, nextAt, pending: false, code, at: clock() };
+      const finishedAt = clock();
+      uploadState = {
+        accountId: active.accountId,
+        nextAt: Math.max(nextAt, backoffUntil),
+        pending: false, code, at: finishedAt
+      };
       onUploadState(uploadState);
       if (code === 'accepted') onUploaded({ at: uploadState.at, accountId: active.accountId });
       if (code === 'login_required' || code === 'banned') clearCredential();

@@ -1,22 +1,35 @@
 import { createHash } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, rename, rm, unlink } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, unlink } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { zstdDecompressSync } from 'node:zlib';
-import { createSchema, legacyDatabasePath, pluginDatabasePath, PRUNE_DETAILS_SQL, readDeviceGuid, SYNC_TABLES } from './database.mjs';
+import {
+  cleanupLegacyManager, createSchema, legacyDatabasePath, PRUNE_DETAILS_SQL, readDeviceGuid,
+  replicaDatabasePath, SYNC_TABLES
+} from './database.mjs';
 import { HarnessParser, enrichChannelRecords } from './harness_parser.mjs';
 import { openReadonlyDatabase, sealSnapshot, snapshotDatabase, withTransaction } from './sqlite.mjs';
 
 const root = () => process.env.ORCA_TPS_TOKENS_ROOT || path.join(homedir(), '.orca', 'tpsplugin');
 const missing = error => error.code === 'ENOENT' ? null : Promise.reject(error);
-const RESERVED_SETTINGS = new Set(['revision', 'syncCursor', 'syncBase']);
+const RESERVED_SETTINGS = new Set(['revision', 'syncCursor', 'syncBase', 'generation']);
 const VALID_TABLES = new Set(SYNC_TABLES);
+const STALE_STAGE_MS = 30 * 60_000;
 
 function openWritableReplica(filename) {
   const db = new DatabaseSync(filename, { enableExtensionLoading: false });
-  db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;');
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA journal_size_limit=16777216;');
   return db;
+}
+
+function isCorruptReplicaError(error) {
+  const code = error?.errcode;
+  if (code === 5 || code === 6) return false;
+  const message = error?.message ?? '';
+  if (/database is locked|database is busy/i.test(message)) return false;
+  return code === 11 || code === 26 ||
+    /database disk image is malformed|file is not a database|Invalid snapshot|Unknown database owner|no such table: settings/i.test(message);
 }
 
 function readReplicaState(filename, check = false) {
@@ -24,12 +37,17 @@ function readReplicaState(filename, check = false) {
   try {
     const get = db.prepare('SELECT value FROM settings WHERE key=?');
     const owner = JSON.parse(get.get('primaryId')?.value ?? 'null');
+    const dbGeneration = JSON.parse(get.get('generation')?.value ?? 'null');
     const revision = JSON.parse(get.get('revision')?.value ?? 'null');
     const syncCursor = JSON.parse(get.get('syncCursor')?.value ?? 'null');
     const syncBase = JSON.parse(get.get('syncBase')?.value ?? 'null');
     if (typeof owner !== 'string' || !Number.isSafeInteger(revision) || revision < 0) throw new Error('Unknown database owner');
     if (check && db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok') throw new Error('Invalid snapshot');
-    return { owner, revision, syncCursor, syncBase };
+    return {
+      owner,
+      generation: typeof dbGeneration === 'string' && dbGeneration ? dbGeneration : null,
+      revision, syncCursor, syncBase
+    };
   } finally { db.close(); }
 }
 
@@ -39,7 +57,7 @@ export async function replicaRevision(filename, check = false) {
   if (!info.isFile()) throw new Error('Not a database file');
   const state = readReplicaState(filename, check);
   if (state.syncCursor !== null) return null;
-  return { owner: state.owner, revision: state.revision };
+  return { owner: state.owner, generation: state.generation, revision: state.revision };
 }
 
 function prepareReplicaStatements(db) {
@@ -55,7 +73,11 @@ function prepareReplicaStatements(db) {
     pruneBuckets: db.prepare('DELETE FROM buckets WHERE kind=? AND day<? AND project>=? AND project<?'),
     pruneSeen: db.prepare('DELETE FROM seen WHERE day<? AND id>=? AND id<?'),
     pruneDetails: db.prepare(PRUNE_DETAILS_SQL),
-    pruneCursors: db.prepare('DELETE FROM scan_progress WHERE scanned_at<? AND source>=? AND source<?')
+    pruneCursors: db.prepare('DELETE FROM scan_progress WHERE scanned_at<? AND source>=? AND source<?'),
+    retireBuckets: db.prepare('DELETE FROM buckets WHERE project>=? AND project<?'),
+    retireSeen: db.prepare('DELETE FROM seen WHERE id>=? AND id<?'),
+    retireDetails: db.prepare('DELETE FROM details WHERE id>=? AND id<?'),
+    retireCursors: db.prepare('DELETE FROM scan_progress WHERE source>=? AND source<?')
   };
 }
 
@@ -63,15 +85,15 @@ async function removeDatabaseFiles(filename) {
   for (const suffix of ['', '-wal', '-shm']) await unlink(filename + suffix).catch(missing);
 }
 
-export function createRemoteOperations(directory = root()) {
+export function createRemoteOperations(directory = root(), { staleStageMs = STALE_STAGE_MS } = {}) {
   const parser = new HarnessParser();
-  const filename = pluginDatabasePath(directory);
   const temporary = new Map();
   const syncSessions = new Map();
+  const statusCaches = new Map();
   const sentUnits = new Map();
-  let statusCache = null;
   let retained = 0;
   let stamps = new Map();
+  const replicaPath = owner => replicaDatabasePath(directory, owner);
 
   function newRecords(unit) {
     const previous = sentUnits.get(unit.key);
@@ -111,6 +133,19 @@ export function createRemoteOperations(directory = root()) {
     return path.join(work, 'tpslugin.db');
   }
 
+  async function cleanupStaleStages(parent) {
+    const entries = await readdir(parent, { withFileTypes: true }).catch(() => []);
+    const activeDirs = new Set([...syncSessions.values()].map(session => session.workDir).filter(Boolean));
+    const cutoff = Date.now() - staleStageMs;
+    await Promise.all(entries.map(async entry => {
+      if (!entry.isDirectory() || !entry.name.startsWith('.orca-tps-')) return;
+      const fullPath = path.join(parent, entry.name);
+      if (activeDirs.has(fullPath)) return;
+      const info = await lstat(fullPath).catch(missing);
+      if (info && info.mtimeMs <= cutoff) await rm(fullPath, { recursive: true, force: true }).catch(() => {});
+    }));
+  }
+
   async function closeSyncSession(key, cleanupStage = true) {
     const session = syncSessions.get(key);
     if (!session) return;
@@ -123,42 +158,62 @@ export function createRemoteOperations(directory = root()) {
   }
 
   async function inspectReplica(owner) {
-    const info = await lstat(filename).catch(missing);
+    const filename = replicaPath(owner);
+    const [info, walInfo] = await Promise.all([
+      lstat(filename).catch(missing),
+      lstat(filename + '-wal').catch(missing)
+    ]);
     if (!info) {
-      statusCache = null;
+      statusCaches.delete(owner);
       return { exists: false };
     }
     if (!info.isFile()) throw new Error('Not a database file');
-    if (statusCache && statusCache.mtimeMs === info.mtimeMs && statusCache.size === info.size) {
-      if (statusCache.owner !== owner) throw new Error('Remote database belongs to another primary');
+    const walMtimeMs = walInfo?.isFile() ? walInfo.mtimeMs : null;
+    const walSize = walInfo?.isFile() ? walInfo.size : null;
+    const cached = statusCaches.get(owner);
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size &&
+        cached.walMtimeMs === walMtimeMs && cached.walSize === walSize) {
+      if (cached.owner !== owner) throw new Error('Remote database belongs to another primary');
       return {
-        exists: true, owner: statusCache.owner, revision: statusCache.revision,
-        syncCursor: statusCache.syncCursor, syncBase: statusCache.syncBase
+        exists: true, owner: cached.owner, generation: cached.generation, revision: cached.revision,
+        syncCursor: cached.syncCursor, syncBase: cached.syncBase
       };
     }
     let state;
     try { state = readReplicaState(filename); }
-    catch {
-      statusCache = null;
-      return { exists: false, corrupt: true };
+    catch (error) {
+      statusCaches.delete(owner);
+      if (isCorruptReplicaError(error)) return { exists: false, corrupt: true };
+      throw error;
     }
     if (state.owner !== owner) throw new Error('Remote database belongs to another primary');
-    statusCache = { mtimeMs: info.mtimeMs, size: info.size, ...state };
+    statusCaches.set(owner, { mtimeMs: info.mtimeMs, size: info.size, walMtimeMs, walSize, ...state });
     return { exists: true, ...state };
   }
 
   const handlers = {
     async identify() {
       await mkdir(directory, { recursive: true, mode: 0o700 });
+      await cleanupLegacyManager(directory);
+      await cleanupStaleStages(path.join(directory, 'sync'));
+      await cleanupStaleStages(path.join(directory, 'sync', 'replicas'));
       const old = legacyDatabasePath(directory);
       const exists = (await lstat(old).catch(missing))?.isFile() === true;
-      let legacyGuid;
+      let legacyGuid, hasHistory = false;
       if (exists) {
-        const db = openReadonlyDatabase(old, 5000);
-        try { legacyGuid = JSON.parse(db.prepare("SELECT value FROM settings WHERE key='deviceGuid'").get()?.value ?? 'null'); }
-        finally { db.close(); }
+        let db;
+        try {
+          db = openReadonlyDatabase(old, 5000);
+          const get = db.prepare('SELECT value FROM settings WHERE key=?');
+          const version = JSON.parse(get.get('version')?.value ?? 'null');
+          if ([3, 4, 5].includes(version)) {
+            hasHistory = true;
+            legacyGuid = JSON.parse(get.get('deviceGuid')?.value ?? 'null');
+          }
+        } catch {}
+        finally { db?.close(); }
       }
-      return { guid: readDeviceGuid(directory, legacyGuid), platform: process.platform, hasHistory: exists };
+      return { guid: readDeviceGuid(directory, legacyGuid), platform: process.platform, hasHistory };
     },
     async history({ key }) {
       const destination = await allocate(key, tmpdir());
@@ -171,6 +226,10 @@ export function createRemoteOperations(directory = root()) {
       const daily = path.join(path.dirname(destination), 'daily.db');
       await snapshotDatabase(legacyDatabasePath(directory, 'daily.db'), daily);
       return { filename: destination, daily };
+    },
+    async release({ key }) {
+      await release(key);
+      return {};
     },
     seed({ entries }) {
       stamps = new Map(entries);
@@ -196,39 +255,49 @@ export function createRemoteOperations(directory = root()) {
       return enrichChannelRecords(records, sessions);
     },
     async replicaStatus({ owner }) {
-      if (typeof owner !== 'string' || !owner) throw new Error('Invalid primary owner');
+      replicaPath(owner);
       return inspectReplica(owner);
     },
-    async replicaBegin({ key, owner, mode, baseRevision = 0, reset = false }) {
+    async replicaBegin({ key, owner, dbGeneration = null, mode, baseRevision, reset = false, replace = false }) {
       if (typeof key !== 'string' || !/^[a-f0-9]{24}$/.test(key) || syncSessions.has(key)) throw new Error('Invalid sync session');
-      if (typeof owner !== 'string' || !owner) throw new Error('Invalid primary owner');
+      const filename = replicaPath(owner);
+      if (dbGeneration !== null && (typeof dbGeneration !== 'string' || !dbGeneration)) throw new Error('Invalid primary generation');
       if (!['create', 'stage', 'delta'].includes(mode)) throw new Error('Invalid sync mode');
       const parent = path.dirname(filename);
       await mkdir(parent, { recursive: true, mode: 0o700 });
-      statusCache = null;
+      await cleanupStaleStages(parent);
+      statusCaches.delete(owner);
 
       if (mode === 'create') {
+        const initialBase = Number.isSafeInteger(baseRevision) && baseRevision >= 0 ? baseRevision : 0;
         const current = await inspectReplica(owner);
-        if (current.exists && current.syncCursor === null) {
-          return { alreadyReady: true, revision: current.revision };
+        const sameGeneration = dbGeneration === null || current.generation === dbGeneration;
+        if (current.exists && current.syncCursor === null && sameGeneration) {
+          return { alreadyReady: true, revision: current.revision, generation: current.generation };
         }
-        if (reset || current.corrupt || !current.exists) await removeDatabaseFiles(filename);
+        const shouldReset = reset || current.corrupt || !current.exists || !sameGeneration;
+        if (shouldReset) await removeDatabaseFiles(filename);
         const db = openWritableReplica(filename);
         try {
-          createSchema(db);
-          const stmt = prepareReplicaStatements(db);
-          if (reset || current.corrupt || !current.exists) {
+          let stmt;
+          if (shouldReset) {
             withTransaction(db, () => {
+              createSchema(db);
+              stmt = prepareReplicaStatements(db);
               stmt.settings.run('primaryId', JSON.stringify(owner));
+              if (dbGeneration) stmt.settings.run('generation', JSON.stringify(dbGeneration));
               stmt.settings.run('version', JSON.stringify(5));
               stmt.settings.run('revision', JSON.stringify(0));
-              stmt.settings.run('syncBase', JSON.stringify(baseRevision));
+              stmt.settings.run('syncBase', JSON.stringify(initialBase));
               stmt.settings.run('syncCursor', JSON.stringify({ table: SYNC_TABLES[0], cursor: null }));
             });
+          } else {
+            createSchema(db);
+            stmt = prepareReplicaStatements(db);
           }
-          syncSessions.set(key, { mode, owner, db, stmt, target: filename });
+          syncSessions.set(key, { mode, owner, dbGeneration, db, stmt, target: filename, destination: filename });
           await chmod(filename, 0o600).catch(() => {});
-          return { ok: true };
+          return { ok: true, reset: shouldReset };
         } catch (error) {
           db.close();
           throw error;
@@ -241,14 +310,18 @@ export function createRemoteOperations(directory = root()) {
         const pending = path.join(workDir, 'tpslugin.db');
         const db = openWritableReplica(pending);
         try {
-          createSchema(db);
-          const stmt = prepareReplicaStatements(db);
+          let stmt;
           withTransaction(db, () => {
+            createSchema(db);
+            stmt = prepareReplicaStatements(db);
             stmt.settings.run('primaryId', JSON.stringify(owner));
+            if (dbGeneration) stmt.settings.run('generation', JSON.stringify(dbGeneration));
             stmt.settings.run('version', JSON.stringify(5));
             stmt.settings.run('revision', JSON.stringify(0));
           });
-          syncSessions.set(key, { mode, owner, db, stmt, target: pending, workDir });
+          syncSessions.set(key, {
+            mode, owner, dbGeneration, db, stmt, target: pending, destination: filename, workDir, replace: Boolean(replace)
+          });
           return { ok: true };
         } catch (error) {
           db.close();
@@ -260,10 +333,16 @@ export function createRemoteOperations(directory = root()) {
       // mode === 'delta'
       const current = await inspectReplica(owner);
       if (!current.exists || current.syncCursor !== null) throw new Error('Remote database is not ready for delta sync');
+      if (dbGeneration !== null && current.generation !== dbGeneration) throw new Error('Remote database generation mismatch');
+      if (baseRevision !== undefined && baseRevision !== null) {
+        if (!Number.isSafeInteger(baseRevision) || current.revision !== baseRevision) {
+          throw new Error('Remote database revision mismatch');
+        }
+      }
       const db = openWritableReplica(filename);
       try {
         const stmt = prepareReplicaStatements(db);
-        syncSessions.set(key, { mode, owner, db, stmt, target: filename });
+        syncSessions.set(key, { mode, owner, dbGeneration, db, stmt, target: filename, destination: filename });
         return { ok: true, revision: current.revision };
       } catch (error) {
         db.close();
@@ -288,8 +367,8 @@ export function createRemoteOperations(directory = root()) {
             for (const row of change.details ?? []) stmt.details.run(...row);
             // detail_channels must be written after details because details insert trigger clears detail_channels.
             for (const row of change.detail_channels ?? []) stmt.detail_channels.run(...row);
-            for (const row of change.buckets ?? []) stmt.buckets.run(...row);
             for (const dims of change.deleteBuckets ?? []) stmt.deleteBucket.run(...dims);
+            for (const row of change.buckets ?? []) stmt.buckets.run(...row);
             for (const prune of change.prunes ?? []) {
               const limits = [prune.guid + '\x1f', prune.guid + '\x20'];
               stmt.pruneBuckets.run(0, prune.firstDay, ...limits);
@@ -298,9 +377,18 @@ export function createRemoteOperations(directory = root()) {
               stmt.pruneDetails.run(...limits, prune.detailDay, prune.firstDay);
               stmt.pruneCursors.run(prune.cursorCutoff, ...limits);
             }
+            for (const guid of change.retires ?? []) {
+              const limits = [guid + '\x1f', guid + '\x20'];
+              stmt.retireBuckets.run(...limits);
+              stmt.retireSeen.run(...limits);
+              stmt.retireDetails.run(...limits);
+              stmt.retireCursors.run(...limits);
+              stmt.deleteSetting.run('published:' + guid);
+              stmt.deleteSetting.run('account:' + guid);
+            }
             if (Number.isSafeInteger(change.revision)) lastRevision = change.revision;
           }
-          if (lastRevision !== null) stmt.settings.run('revision', JSON.stringify(lastRevision));
+          if (mode === 'delta' && lastRevision !== null) stmt.settings.run('revision', JSON.stringify(lastRevision));
         });
         return { ok: true };
       }
@@ -321,8 +409,8 @@ export function createRemoteOperations(directory = root()) {
     async replicaEnd({ key, revision, abort = false }) {
       const session = syncSessions.get(key);
       if (!session) return {};
-      const { mode, owner, db, stmt, target, workDir } = session;
-      statusCache = null;
+      const { mode, owner, dbGeneration, db, stmt, target, destination, workDir, replace } = session;
+      statusCaches.delete(owner);
 
       if (abort) {
         await closeSyncSession(key, mode === 'stage');
@@ -333,6 +421,7 @@ export function createRemoteOperations(directory = root()) {
         if (mode === 'create' || mode === 'stage') {
           withTransaction(db, () => {
             stmt.settings.run('primaryId', JSON.stringify(owner));
+            if (dbGeneration) stmt.settings.run('generation', JSON.stringify(dbGeneration));
             stmt.settings.run('revision', JSON.stringify(revision));
             stmt.deleteSetting.run('syncCursor');
             stmt.deleteSetting.run('syncBase');
@@ -344,25 +433,31 @@ export function createRemoteOperations(directory = root()) {
         if (mode === 'stage') {
           sealSnapshot(target);
           const state = await replicaRevision(target, true);
-          if (state?.owner !== owner || state?.revision !== revision) throw new Error('Snapshot batch mismatch');
+          if (state?.owner !== owner || state?.revision !== revision || (dbGeneration && state?.generation !== dbGeneration)) {
+            throw new Error('Snapshot batch mismatch');
+          }
           const current = await inspectReplica(owner);
-          if (!current.exists || current.syncCursor !== null || current.revision < revision) {
+          if (replace || !current.exists || current.syncCursor !== null || (dbGeneration && current.generation !== dbGeneration) || current.revision < revision) {
+            if (current.exists) {
+              try { sealSnapshot(destination); }
+              catch {
+                for (const suffix of ['-wal', '-shm']) await unlink(destination + suffix).catch(missing);
+              }
+            } else {
+              for (const suffix of ['-wal', '-shm']) await unlink(destination + suffix).catch(missing);
+            }
             await chmod(target, 0o600);
-            for (const suffix of ['-wal', '-shm']) await unlink(filename + suffix).catch(missing);
-            await rename(target, filename);
+            await rename(target, destination);
+            for (const suffix of ['-wal', '-shm']) await unlink(destination + suffix).catch(missing);
           }
           await rm(workDir, { recursive: true, force: true }).catch(() => {});
         }
         const final = await inspectReplica(owner);
-        return { revision: final.revision ?? revision };
+        return { revision: final.revision ?? revision, generation: final.generation ?? dbGeneration ?? null };
       } catch (error) {
         await closeSyncSession(key, mode === 'stage');
         throw error;
       }
-    },
-    async release({ key }) {
-      await release(key);
-      return {};
     }
   };
 

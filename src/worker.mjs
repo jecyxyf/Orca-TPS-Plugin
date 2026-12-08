@@ -77,7 +77,7 @@ export default async function activate(orca) {
   controller = createTpsController(orca, {
     cache: createChannelCache(db), locales: language,
     pollMs: 250, livePollMs: 250, focusPollMs: 1000,
-    backgroundPollMs: 5000, backgroundLimit: 1, watchWorkspace: true,
+    backgroundPollMs: 3000, backgroundLimit: 1, watchWorkspace: true,
     readActive: () => readActiveConversation({ includeRemote: true, includeOpen: true }),
     readSession: client.read,
     onOpenTargets: client.setTargets

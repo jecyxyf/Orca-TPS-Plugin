@@ -306,5 +306,7 @@
   "pose-idle": "Panting",
   "pose-flat": "Flatline",
   "remote-sync-label": "Remote DB sync",
-  "remote-sync-tip": "Syncs your local database to connected SSH hosts when on. Off does not affect collecting remote usage locally."
+  "remote-sync-tip": "Syncs your local database to connected SSH hosts when on. Off does not affect collecting remote usage locally.",
+  "login-confirm-code": "Verification code:",
+  "session-save-failed": "Could not save your sign-in session. Try again later."
 }

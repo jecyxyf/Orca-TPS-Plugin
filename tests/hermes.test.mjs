@@ -133,3 +133,21 @@ test('the harness parser reads Hermes timestamps in the source host time zone', 
   assert.equal(result.completedAt, start + 60_000);
   assert.equal(result.freshInputTokens + result.outputTokens + result.cacheReadTokens + result.cacheCreationTokens, 556);
 });
+
+test('Hermes resolves session cwd even when state.db has more than 2000 sessions', async t => {
+  const { root, file } = await fixture(t);
+  const oldProject = path.join(root, 'older-project');
+  const db = new DatabaseSync(path.join(root, 'state.db'));
+  try {
+    db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, source TEXT, started_at INTEGER)');
+    db.exec('BEGIN');
+    const add = db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?)');
+    add.run('ancient-session', oldProject, 'cli', 1);
+    for (let i = 0; i < 2100; i++) add.run('newer-' + i, '/other', 'cli', 1000 + i);
+    db.exec('COMMIT');
+  } finally { db.close(); }
+  await writeFile(file, call(1, { session: 'ancient-session' }));
+  const records = await hermesRecords(root);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].cwd, oldProject);
+});

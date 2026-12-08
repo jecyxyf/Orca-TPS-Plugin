@@ -9,6 +9,13 @@ import { openPacketBuffer } from './tokens-manager-buffer.mjs';
 const dayMs = 24 * HOUR_MS;
 const usageLimit = 10_000;
 const publicLimit = 100;
+export const MAX_DEVICES_PER_ACCOUNT = 8;
+export const SAFE_PACKET_MAX_TOKENS = Math.floor(Number.MAX_SAFE_INTEGER / (MAX_DEVICES_PER_ACCOUNT * 720));
+export const MAX_SAMPLE_TPS = 5_000;
+const MIN_SPEED_SAMPLE_TOKENS = 20;
+const MAX_TPS_PER_TOKEN = 10;
+const MAX_FUTURE_SKEW_MS = 5 * 60_000;
+const MAX_STORED_RECENT_SAMPLES = 512;
 const usageBoardCount = RANKING_HOURS.length * 2;
 const hourlySpeedIndex = usageBoardCount;
 const calendarSpeedIndex = hourlySpeedIndex + 1;
@@ -20,7 +27,7 @@ export function validatePacket(json, accountId, receivedAt, maxTokens) {
   let packet;
   try { packet = JSON.parse(json); } catch { return null; }
   if (!validInstallationId(packet?.deviceGuid) || accountId !== packet.accountId ||
-      !isUsageTime(packet.publishedAt) || packet.publishedAt > receivedAt + dayMs) return null;
+      !isUsageTime(packet.publishedAt) || packet.publishedAt > receivedAt + MAX_FUTURE_SKEW_MS) return null;
   const { hours, daily, samples, publishedAt } = packet;
   const requestedZone = packet.timeZone ?? 'Asia/Shanghai';
   let timeZone = timeZones.get(requestedZone);
@@ -28,7 +35,7 @@ export function validatePacket(json, accountId, receivedAt, maxTokens) {
     try { timeZone = calendarFor(requestedZone).timeZone; } catch { return null; }
     if (timeZones.size < 32) timeZones.set(requestedZone, timeZone);
   }
-  const max = Math.max(1, maxTokens);
+  const max = Math.min(Math.max(1, maxTokens), SAFE_PACKET_MAX_TOKENS);
   function series(rows, limit, validKey) {
     return Array.isArray(rows) && rows.length <= limit && rows.every((row, i) => Array.isArray(row) &&
       row.length === 2 && validKey(row[0]) && (i === 0 || row[0] > rows[i - 1][0]) &&
@@ -38,7 +45,9 @@ export function validatePacket(json, accountId, receivedAt, maxTokens) {
       !series(daily, 32, day => typeof day === 'string' && /^\d{4}-\d\d-\d\d$/.test(day) &&
         Number.isFinite(leaderboardDayStart(day)) && leaderboardDay(leaderboardDayStart(day)) === day) ||
       !Array.isArray(samples) || samples.length > MAX_RECENT_REQUESTS || !samples.every(row => validRecentRequest(row) &&
-        row[1] >= publishedAt - SPEED_SAMPLE_WINDOW_MS && row[1] <= publishedAt && row[2] <= max)) return null;
+        row[1] >= publishedAt - SPEED_SAMPLE_WINDOW_MS && row[1] <= publishedAt && row[2] <= max &&
+        (row[3] === null || (row[3] <= MAX_SAMPLE_TPS && row[2] >= MIN_SPEED_SAMPLE_TOKENS &&
+          row[3] <= row[2] * MAX_TPS_PER_TOKEN)))) return null;
   const keys = new Set(samples.map(row => row[0]));
   if (keys.size !== samples.length) return null;
   return { accountId, deviceGuid: packet.deviceGuid, publishedAt, timeZone, hours, daily, samples };
@@ -61,7 +70,7 @@ function samplePoint(rows) {
   let submittedAt = 0, deltaTokens = 0, sumTps = 0, speedCount = 0;
   for (const row of rows) {
     submittedAt = Math.max(submittedAt, row[1]);
-    deltaTokens += row[2];
+    deltaTokens = Math.min(Number.MAX_SAFE_INTEGER, deltaTokens + row[2]);
     if (row[3] !== null) {
       sumTps += row[3];
       speedCount++;
@@ -82,7 +91,7 @@ function recentStats(rows, at) {
     points: [...grouped].sort((a, b) => a[0] - b[0]).slice(-30).map(([, rows]) => samplePoint(rows)) };
 }
 
-function aggregateBestSpeeds(rows, hourlyFrom, cutoff, midnight, at) {
+function aggregateBestSpeeds(rows, hourlyFrom, cutoff, midnight, at, withIds = false) {
   const grouped = new Map();
   for (const row of rows) {
     if (row[1] < hourlyFrom || row[1] > at) continue;
@@ -90,7 +99,7 @@ function aggregateBestSpeeds(rows, hourlyFrom, cutoff, midnight, at) {
     if (!grouped.has(slot)) grouped.set(slot, []);
     grouped.get(slot).push(row);
   }
-  let hourly, calendar;
+  let hourly, calendar, hourlyIds, calendarIds;
   for (const rows of grouped.values()) {
     const point = samplePoint(rows);
     if (!qualifyingSpeed(point)) continue;
@@ -98,10 +107,45 @@ function aggregateBestSpeeds(rows, hourlyFrom, cutoff, midnight, at) {
     const inCalendar = point.submittedAt >= midnight && point.avgTps > (calendar?.avgTps ?? 0);
     if (!inHourly && !inCalendar) continue;
     const best = { ...point, topModel: topLabel(rows, 4), topCli: topLabel(rows, 5) };
-    if (inHourly) hourly = best;
-    if (inCalendar) calendar = best;
+    if (inHourly) {
+      hourly = best;
+      if (withIds) hourlyIds = rows.map(row => row[0]);
+    }
+    if (inCalendar) {
+      calendar = best;
+      if (withIds) calendarIds = rows.map(row => row[0]);
+    }
   }
-  return [hourly, calendar];
+  return withIds ? [[hourly, hourlyIds], [calendar, calendarIds]] : [hourly, calendar];
+}
+
+function combinedSpeedIntact(row, entry, fresh) {
+  for (const [guid, sampleIds] of entry.sourceSamples) {
+    if (!row.devices.has(guid)) return false;
+    if (!fresh.has(guid)) continue;
+    const present = new Set(fresh.get(guid).map(sample => sample[0]));
+    if (!sampleIds.every(id => present.has(id))) return false;
+  }
+  return true;
+}
+
+function capStoredRecent(row) {
+  let total = 0;
+  for (const device of row.devices.values()) total += device.recentSamples?.length ?? 0;
+  if (total <= MAX_STORED_RECENT_SAMPLES) return total > 0;
+  const tagged = [];
+  for (const device of row.devices.values()) {
+    if (!device.recentSamples) continue;
+    for (const sample of device.recentSamples) tagged.push([device, sample]);
+    device.recentSamples = undefined;
+  }
+  tagged.sort((left, right) => right[1][1] - left[1][1]);
+  for (let i = 0; i < MAX_STORED_RECENT_SAMPLES && i < tagged.length; i++) {
+    const [device, sample] = tagged[i];
+    if (!device.recentSamples) device.recentSamples = [];
+    device.recentSamples.push(sample);
+  }
+  return true;
 }
 
 function compareReceipt(previous, receivedAt, sequence = 0) {
@@ -125,12 +169,43 @@ function summarizeDevice(packet, receivedAt, sequence = 0) {
   return { publishedAt, receivedAt, sequence, firstHour, hourOffsets, tokens };
 }
 
+function validSpeedInWindow(speed, index, hourlyFrom, cutoff, midnight, at) {
+  if (!speed || !(speed.avgTps > 0)) return false;
+  return index === 0
+    ? speed.submittedAt >= hourlyFrom && speed.submittedAt < cutoff
+    : speed.submittedAt >= midnight && speed.submittedAt <= at;
+}
+
+function fasterSpeed(left, right) {
+  if (!left) return right;
+  if (!right) return left;
+  return right.avgTps > left.avgTps ? right : left;
+}
+
+function oldestDeviceKey(devices) {
+  let oldestKey, oldest;
+  for (const [guid, device] of devices) {
+    if (!oldest || compareUpload(oldest, device.publishedAt, device.receivedAt, device.sequence) < 0) {
+      oldestKey = guid;
+      oldest = device;
+    }
+  }
+  return [oldestKey, oldest];
+}
+
 function recordDevice(row, packet, receivedAt, sequence) {
   const previous = row.devices.get(packet.deviceGuid);
-  if (previous && compareUpload(previous, packet.publishedAt, receivedAt, sequence) < 0) return;
+  if (previous && compareUpload(previous, packet.publishedAt, receivedAt, sequence) < 0) return null;
+  let evicted = false;
+  if (!previous && row.devices.size >= MAX_DEVICES_PER_ACCOUNT) {
+    const [oldestKey, oldest] = oldestDeviceKey(row.devices);
+    if (compareUpload(oldest, packet.publishedAt, receivedAt, sequence) < 0) return null;
+    row.devices.delete(oldestKey);
+    evicted = true;
+  }
   const summary = summarizeDevice(packet, receivedAt, sequence);
   row.devices.set(packet.deviceGuid, summary);
-  return summary;
+  return { summary, evicted };
 }
 
 function usageScores(devices, cutoff, midnight) {
@@ -175,14 +250,19 @@ export function leaderboardSnapshotForMode({ calendar, ...hourly }, mode) {
 export function createTokensRankings(bans = new Map()) {
   let version = 0, snapshot, lastHourCutoff;
   const accounts = new Map();
+  const accountsWithRecent = new Set();
   const leaders = boardLimits.map(() => []);
   const dirty = boardLimits.map(() => false);
   const score = (row, board) => board < usageBoardCount ? row.scores[board] : row.speeds[board - usageBoardCount]?.avgTps ?? 0;
 
   function setBan(accountId, banned, sequence, evict = banned) {
     bans.set(accountId, { banned, sequence });
+    const existing = accounts.get(accountId);
     const removed = evict && accounts.delete(accountId);
-    if (removed) dirty.fill(true);
+    if (removed) {
+      accountsWithRecent.delete(existing);
+      dirty.fill(true);
+    }
     return removed;
   }
 
@@ -198,8 +278,10 @@ export function createTokensRankings(bans = new Map()) {
     }
     const speedWinners = [new Set(leaders[hourlySpeedIndex]), new Set(leaders[calendarSpeedIndex])];
     for (const [id, row] of accounts) {
-      if (!kept.has(id)) accounts.delete(id);
-      else for (const [index, winners] of speedWinners.entries()) if (!winners.has(row)) row.speeds[index] = undefined;
+      if (!kept.has(id)) {
+        accounts.delete(id);
+        accountsWithRecent.delete(row);
+      } else for (const [index, winners] of speedWinners.entries()) if (!winners.has(row)) row.speeds[index] = undefined;
     }
     dirty.fill(false);
   }
@@ -237,13 +319,19 @@ export function createTokensRankings(bans = new Map()) {
       if ((ban && (ban.banned || !(sequence > ban.sequence))) || packet.publishedAt < earliest) continue;
       let row = accounts.get(account.id);
       if (!row) {
-        row = { id: account.id, username: account.username, devices: new Map(), scores: new Float64Array(usageBoardCount), speeds: [] };
+        row = { id: account.id, username: account.username, devices: new Map(), scores: new Float64Array(usageBoardCount), speeds: [], combinedSpeeds: [] };
         accounts.set(account.id, row);
       }
-      const accepted = recordDevice(row, packet, receivedAt, sequence);
-      if (!accepted) continue;
-      const recent = packet.samples.filter(sample => sample[1] > recentFrom && sample[1] <= at);
+      const recorded = recordDevice(row, packet, receivedAt, sequence);
+      if (!recorded) continue;
+      const { summary: accepted } = recorded;
+      let recent = packet.samples.filter(sample => sample[1] > recentFrom && sample[1] <= at);
+      if (recent.length > MAX_STORED_RECENT_SAMPLES) {
+        recent = recent.slice().sort((left, right) => right[1] - left[1]).slice(0, MAX_STORED_RECENT_SAMPLES);
+      }
       if (recent.length) accepted.recentSamples = recent;
+      const deviceSpeeds = aggregateBestSpeeds(packet.samples, hourlyFrom, cutoff, midnight, at);
+      if (deviceSpeeds[0] || deviceSpeeds[1]) accepted.speeds = deviceSpeeds;
       let fresh = touched.get(row);
       if (!fresh) touched.set(row, fresh = new Map());
       fresh.set(packet.deviceGuid, packet.samples);
@@ -261,6 +349,14 @@ export function createTokensRankings(bans = new Map()) {
           row.devices.delete(deviceGuid);
           continue;
         }
+        if (device.speeds) {
+          if (validSpeedInWindow(device.speeds[1], 0, hourlyFrom, cutoff, midnight, at)) {
+            device.speeds[0] = fasterSpeed(device.speeds[0], device.speeds[1]);
+          }
+          if (!validSpeedInWindow(device.speeds[0], 0, hourlyFrom, cutoff, midnight, at)) device.speeds[0] = undefined;
+          if (!validSpeedInWindow(device.speeds[1], 1, hourlyFrom, cutoff, midnight, at)) device.speeds[1] = undefined;
+          if (!device.speeds[0] && !device.speeds[1]) device.speeds = undefined;
+        }
         if (!device.recentSamples) continue;
         const live = device.recentSamples.filter(sample => sample[1] > recentFrom && sample[1] <= at);
         if (live.length) {
@@ -274,6 +370,8 @@ export function createTokensRankings(bans = new Map()) {
           device.recentSamples = undefined;
         }
       }
+      if (capStoredRecent(row)) accountsWithRecent.add(row);
+      else accountsWithRecent.delete(row);
       const scores = usageScores(row.devices, cutoff, midnight);
       for (let i = 0; i < scores.length; i++) if (scores[i] !== row.scores[i]) dirty[i] = true;
       row.scores = scores;
@@ -282,15 +380,109 @@ export function createTokensRankings(bans = new Map()) {
         if (!newest || compareUpload(newest, device.publishedAt, device.receivedAt, device.sequence) > 0) newest = device;
       }
       row.submittedAt = newest.publishedAt;
-      // Merge speed samples across sources in this round, then retain only the winning point.
-      const samples = fresh.size === 1 ? fresh.values().next().value : Array.from(fresh.values()).flat();
+      // Deduplicate speed samples across devices in this round before aggregating.
+      let samples;
+      const sampleOwners = new Map();
+      if (fresh.size === 1) samples = fresh.values().next().value;
+      else {
+        samples = [];
+        const seenSamples = new Set();
+        for (const [guid, list] of fresh) {
+          for (const sample of list) {
+            if (seenSamples.has(sample[0])) continue;
+            seenSamples.add(sample[0]);
+            sampleOwners.set(sample[0], guid);
+            samples.push(sample);
+          }
+        }
+      }
       row.recent = recentStats(recentSamples, at);
-      const speeds = aggregateBestSpeeds(samples, hourlyFrom, cutoff, midnight, at);
+      if (row.combinedSpeeds[1]) {
+        const entry = row.combinedSpeeds[1];
+        if (!combinedSpeedIntact(row, entry, fresh)) row.combinedSpeeds[1] = undefined;
+        else {
+          if (validSpeedInWindow(entry.speed, 0, hourlyFrom, cutoff, midnight, at)) {
+            if (!row.combinedSpeeds[0] || entry.speed.avgTps > row.combinedSpeeds[0].speed.avgTps) {
+              row.combinedSpeeds[0] = entry;
+            }
+          }
+          if (!validSpeedInWindow(entry.speed, 1, hourlyFrom, cutoff, midnight, at)) row.combinedSpeeds[1] = undefined;
+        }
+      }
+      if (row.combinedSpeeds[0]) {
+        const entry = row.combinedSpeeds[0];
+        if (!combinedSpeedIntact(row, entry, fresh) || !validSpeedInWindow(entry.speed, 0, hourlyFrom, cutoff, midnight, at)) {
+          row.combinedSpeeds[0] = undefined;
+        }
+      }
+      const mergedWithIds = aggregateBestSpeeds(samples, hourlyFrom, cutoff, midnight, at, fresh.size > 1);
+      const mergedSpeeds = fresh.size > 1 ? [mergedWithIds[0][0], mergedWithIds[1][0]] : mergedWithIds;
+      if (fresh.size > 1) {
+        const freshSingle = [undefined, undefined];
+        for (const guid of fresh.keys()) {
+          const device = row.devices.get(guid);
+          if (!device?.speeds) continue;
+          freshSingle[0] = fasterSpeed(freshSingle[0], device.speeds[0]);
+          freshSingle[1] = fasterSpeed(freshSingle[1], device.speeds[1]);
+        }
+        for (let index = 0; index < 2; index++) {
+          const [merged, ids] = mergedWithIds[index];
+          if (!merged || !ids?.length || merged.avgTps <= (freshSingle[index]?.avgTps ?? 0)) continue;
+          if (!row.combinedSpeeds[index] || merged.avgTps > row.combinedSpeeds[index].speed.avgTps) {
+            const sourceSamples = new Map();
+            for (const id of ids) {
+              const owner = sampleOwners.get(id);
+              if (!owner) continue;
+              let list = sourceSamples.get(owner);
+              if (!list) sourceSamples.set(owner, list = []);
+              list.push(id);
+            }
+            if (sourceSamples.size > 1) row.combinedSpeeds[index] = { speed: merged, sourceSamples };
+          }
+        }
+      }
+      const speeds = [mergedSpeeds[0], mergedSpeeds[1]];
+      for (const device of row.devices.values()) {
+        if (!device.speeds) continue;
+        speeds[0] = fasterSpeed(speeds[0], device.speeds[0]);
+        speeds[1] = fasterSpeed(speeds[1], device.speeds[1]);
+      }
+      for (let index = 0; index < 2; index++) {
+        if (row.combinedSpeeds[index]) speeds[index] = fasterSpeed(speeds[index], row.combinedSpeeds[index].speed);
+      }
       for (const [index, speed] of speeds.entries()) {
         const board = usageBoardCount + index;
-        if ((speed?.avgTps ?? 0) !== score(row, board)) dirty[board] = true;
+        const previousSpeed = row.speeds[index];
+        const nextScore = speed?.avgTps ?? 0;
+        const prevScore = score(row, board);
+        if (nextScore === prevScore && speed?.submittedAt === previousSpeed?.submittedAt) continue;
+        const currentLeaders = leaders[board];
+        if (!dirty[board] && currentLeaders.length >= boardLimits[board]) {
+          const cutoffScore = score(currentLeaders.at(-1), board);
+          if (prevScore < cutoffScore && nextScore < cutoffScore) continue;
+        }
+        dirty[board] = true;
       }
       row.speeds = speeds;
+    }
+    for (const row of [...accountsWithRecent]) {
+      if (touched.has(row)) continue;
+      if (!accounts.has(row.id)) {
+        accountsWithRecent.delete(row);
+        continue;
+      }
+      let hasRecent = false;
+      for (const device of row.devices.values()) {
+        if (!device.recentSamples) continue;
+        const live = device.recentSamples.filter(sample => sample[1] > recentFrom && sample[1] <= at);
+        if (live.length) {
+          device.recentSamples = live;
+          hasRecent = true;
+        } else {
+          device.recentSamples = undefined;
+        }
+      }
+      if (!hasRecent) accountsWithRecent.delete(row);
     }
     if (touched.size || dirty.includes(true)) updateLeaders();
   }
@@ -358,13 +550,13 @@ export function createPacketReceiver(buffer, maxTokens, reply, flushMs = 1000) {
     const batch = pending;
     pending = [];
     const accepted = buffer.appendBatch(batch.map(({ entry }) => entry));
-    reply(batch.map(({ id }, index) => ({ id, accepted: accepted[index] })));
+    reply(batch.map(({ id }, index) => accepted[index] ? { id, accepted: true } : { id, accepted: false, reason: 'busy' }));
   }
 
   return ({ id, raw, account, at }) => {
     const packet = validatePacket(raw, account.id, at, maxTokens);
     if (!packet) {
-      reply([{ id, accepted: false }]);
+      reply([{ id, accepted: false, reason: 'invalid' }]);
       return;
     }
     pending.push({ id, entry: { account, packet, receivedAt: at, sequence: id } });

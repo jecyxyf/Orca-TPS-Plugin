@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { open, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, open, readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,10 @@ import { openReadonlyDatabase } from './sqlite.mjs';
 const BACKFILL_BYTES = 16 * 1024 * 1024;
 
 const MAX_LINE = 8 * 1024 * 1024;
+const MAX_SESSION_LINE_BYTES = 64 * 1024 * 1024;
+const MAX_GEMINI_JSON_BYTES = 64 * 1024 * 1024;
+const MAX_SIDECAR_TEXT_BYTES = 4 * 1024 * 1024;
+const PARTIAL_TAIL_GRACE_MS = 15_000;
 const DESKTOP_MATCH_MS = 30_000;
 const object = value => value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 const string = value => typeof value === 'string' && value.trim() ? value.trim() : null;
@@ -134,9 +138,12 @@ async function fileUnit(provider, file, cutoff, read, { companions = [], databas
     async read() {
       const result = await read(file, Number(before[0].size));
       const after = await snapshot();
+      const unchanged = stamp === after.map(version).join('|');
+      const stalePartial = unchanged && Number.isFinite(Number(before[0].mtimeMs)) &&
+        Date.now() - Number(before[0].mtimeMs) >= PARTIAL_TAIL_GRACE_MS;
       return {
         records: result.records.filter(row => row && row.completedAt >= cutoff),
-        complete: result.complete !== false && stamp === after.map(version).join('|')
+        complete: unchanged && (result.complete !== false || stalePartial)
       };
     }
   };
@@ -221,6 +228,30 @@ async function readJsonChunks(chunks, consume, { compactAt = 0, maxLine = MAX_LI
   return Boolean(last);
 }
 
+async function readBoundedRegularFile(file, maxBytes, signal) {
+  signal?.throwIfAborted();
+  const linkInfo = await lstat(file);
+  if (!linkInfo.isFile()) return null;
+  if (linkInfo.size > maxBytes) return { tooLarge: true, text: null };
+  const handle = await open(file, 'r');
+  try {
+    const fileInfo = await handle.stat();
+    if (!fileInfo.isFile()) return null;
+    if (fileInfo.size > maxBytes) return { tooLarge: true, text: null };
+    const buffer = Buffer.allocUnsafe(fileInfo.size);
+    let offset = 0;
+    while (offset < buffer.length) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    return { tooLarge: false, text: buffer.subarray(0, offset).toString('utf8') };
+  } finally {
+    await handle.close();
+  }
+}
+
 async function readGemini(file, bytes, signal) {
   let sessionId = null, cwd = null;
   const messages = new Map();
@@ -238,7 +269,10 @@ async function readGemini(file, bytes, signal) {
   }
   let complete = true;
   if (file.endsWith('.json')) {
-    const doc = json(await readFile(file, { encoding: 'utf8', signal }));
+    if (bytes > MAX_GEMINI_JSON_BYTES) return { complete: true, records: [] };
+    const loaded = await readBoundedRegularFile(file, MAX_GEMINI_JSON_BYTES, signal);
+    if (!loaded || loaded.tooLarge) return { complete: Boolean(loaded?.tooLarge), records: [] };
+    const doc = json(loaded.text);
     if (!doc) return { complete: false, records: [] };
     update(doc);
   } else {
@@ -269,10 +303,11 @@ async function readGemini(file, bytes, signal) {
 async function readGrok(file, bytes, signal) {
   const directory = path.dirname(file);
   const sessionId = path.basename(directory);
-  const summary = json(await readFile(path.join(directory, 'summary.json'), { encoding: 'utf8', signal }).catch(error => {
-    if (error.code === 'ENOENT') return '';
+  const summaryFile = await readBoundedRegularFile(path.join(directory, 'summary.json'), MAX_SIDECAR_TEXT_BYTES, signal).catch(error => {
+    if (error.code === 'ENOENT') return null;
     throw error;
-  }));
+  });
+  const summary = json(summaryFile?.text ?? '');
   const cwd = summary?.info?.cwd, records = [];
   let eventIndex = 0;
   const complete = await readJsonLines(file, bytes, (row, offset) => {
@@ -364,8 +399,8 @@ function workspaceDirectory(text) {
 
 async function readCopilot(file, bytes, signal) {
   const directory = path.dirname(file), sessionId = path.basename(directory);
-  const workspace = await readFile(path.join(directory, 'workspace.yaml'), { encoding: 'utf8', signal }).catch(() => '');
-  let cwd = workspaceDirectory(workspace);
+  const workspaceFile = await readBoundedRegularFile(path.join(directory, 'workspace.yaml'), MAX_SIDECAR_TEXT_BYTES, signal).catch(() => null);
+  let cwd = workspaceDirectory(workspaceFile?.text ?? '');
   const records = [];
   const complete = await readJsonLines(file, bytes, row => {
     if (row.type === 'session.start' || row.type === 'session.resume') cwd ??= string(row.data?.context?.cwd);
@@ -917,12 +952,23 @@ async function readHermesSource(root, cutoffMs) {
     if (metadata?.isFile() && metadata.mtimeMs >= cutoffMs) files.push({ file, metadata });
   }
   if (!files.length) return null;
-  files.sort((a, b) => a.file.localeCompare(b.file));
+  // Prefer newest log files so oversized rotated history never drops active usage.
+  files.sort((a, b) => b.metadata.mtimeMs - a.metadata.mtimeMs || a.file.localeCompare(b.file));
+  const selected = [];
+  let totalBytes = 0;
+  for (const entry of files) {
+    if (entry.metadata.size > HERMES_MAX_LOG_BYTES) continue;
+    if (selected.length && totalBytes + entry.metadata.size > HERMES_MAX_LOG_BYTES) continue;
+    selected.push(entry);
+    totalBytes += entry.metadata.size;
+  }
+  if (!selected.length) return null;
+  selected.sort((a, b) => a.file.localeCompare(b.file));
   return {
-    root, files: files.map(entry => entry.file),
-    bytes: files.reduce((sum, entry) => sum + entry.metadata.size, 0),
-    mtimeMs: Math.max(...files.map(entry => entry.metadata.mtimeMs)),
-    stamp: files.map(entry => `${path.basename(entry.file)}:${hermesFileStamp(entry.metadata)}`).join('|')
+    root, files: selected.map(entry => entry.file),
+    bytes: totalBytes,
+    mtimeMs: Math.max(...selected.map(entry => entry.metadata.mtimeMs)),
+    stamp: selected.map(entry => `${path.basename(entry.file)}:${hermesFileStamp(entry.metadata)}`).join('|')
   };
 }
 
@@ -945,36 +991,65 @@ export async function hermesSources(roots, cutoffMs = 0, onUnavailable) {
 }
 
 async function readHermesRecords(source, pace) {
-  if (source.bytes > HERMES_MAX_LOG_BYTES) throw new Error('hermes_log_too_large');
   const records = new Map();
+  let budget = HERMES_MAX_LOG_BYTES;
   for (const file of source.files) {
+    const meta = await hermesFileInfo(file);
+    if (!meta?.isFile() || meta.size > HERMES_MAX_LOG_BYTES || (records.size > 0 && meta.size > budget)) continue;
+    budget = Math.max(0, budget - meta.size);
     for (const record of await readHermesLog(file, pace)) records.set(record.id, record);
   }
-  const metadata = new Map((await hermesSessionCatalogue(source.root)).map(row => [row.id, row]));
+  const sessionIds = [...new Set([...records.values()].map(record => record.sessionId).filter(Boolean))];
+  const metadata = await hermesSessionMetadata(source.root, sessionIds);
   return [...records.values()].map(record => ({ ...record, cwd: metadata.get(record.sessionId)?.cwd,
     ...(metadata.get(record.sessionId)?.source === 'subagent' ? { isSubagent: true } : {}), provider: 'hermes' }));
 }
 
-async function hermesSessionCatalogue(root) {
+async function hermesSessionMetadata(root, sessionIds) {
+  const result = new Map();
+  if (!sessionIds.length) return result;
   const file = path.join(root, 'state.db');
   const metadata = await hermesFileInfo(file);
-  if (!metadata?.isFile()) return [];
+  if (!metadata?.isFile()) return result;
   const wal = await hermesFileInfo(file + '-wal');
   const version = hermesFileStamp(metadata) + ':' + (wal ? hermesFileStamp(wal) : '');
-  const cached = hermesCatalogues.get(file);
-  if (cached?.version === version) return cached.rows;
+  let cached = hermesCatalogues.get(file);
+  if (!cached || cached.version !== version) {
+    cached = { version, rows: new Map() };
+    rememberHermesEntry(hermesCatalogues, file, cached);
+  }
+  const missingIds = [];
+  for (const id of sessionIds) {
+    if (cached.rows.has(id)) {
+      const row = cached.rows.get(id);
+      if (row) result.set(id, row);
+    } else {
+      missingIds.push(id);
+    }
+  }
+  if (!missingIds.length) return result;
   let db;
   try {
     db = openReadonlyDatabase(file);
     const columns = new Set(db.prepare('PRAGMA table_info(sessions)').all().map(row => row.name));
-    if (!columns.has('id')) return [];
+    if (!columns.has('id')) return result;
     const cwd = columns.has('cwd') ? 'cwd' : 'NULL AS cwd';
     const source = columns.has('source') ? 'source' : 'NULL AS source';
-    const order = columns.has('started_at') ? 'ORDER BY started_at DESC' : '';
-    const rows = db.prepare(`SELECT id, ${cwd}, ${source} FROM sessions ${order} LIMIT ?`).all(HERMES_MAX_CATALOGUE_ROWS);
-    rememberHermesEntry(hermesCatalogues, file, { version, rows });
-    return rows;
-  } catch { return cached?.rows ?? []; }
+    for (let offset = 0; offset < missingIds.length; offset += 500) {
+      const chunk = missingIds.slice(offset, offset + 500);
+      const placeholders = chunk.map(() => '?').join(',');
+      const found = new Map();
+      for (const row of db.prepare(`SELECT id, ${cwd}, ${source} FROM sessions WHERE id IN (${placeholders})`).all(...chunk)) {
+        found.set(row.id, row);
+      }
+      for (const id of chunk) {
+        const row = found.get(id) ?? null;
+        if (cached.rows.size < 20_000) cached.rows.set(id, row);
+        if (row) result.set(id, row);
+      }
+    }
+    return result;
+  } catch { return result; }
   finally { db?.close(); }
 }
 
@@ -1373,7 +1448,8 @@ async function readSessionRows(file, consume, pace, compact = true) {
   if (!size) return true;
   let read = 0;
   const complete = await readJsonChunks(fileChunks(file, size), consume, {
-    compactAt: compact ? COMPACT_STRING_BYTES : 0, maxLine: Infinity, pace: bytes => { read += bytes; return pace(bytes); }
+    compactAt: compact ? COMPACT_STRING_BYTES : 0, maxLine: MAX_SESSION_LINE_BYTES,
+    pace: bytes => { read += bytes; return pace(bytes); }
   });
   if (read !== size) throw new Error('TPS usage file changed while reading');
   return complete;
@@ -1387,16 +1463,43 @@ async function codexHeader(file) {
     const buffer = Buffer.alloc(size), { bytesRead } = await handle.read(buffer, 0, size, 0);
     for (const line of buffer.subarray(0, bytesRead).toString('utf8').split('\n').slice(0, 30)) {
       const row = json(line), payload = row?.type === 'session_meta' ? object(row.payload) : null;
-      if (payload) return { sessionId: shortText(payload.id), cwd: shortText(payload.cwd) };
+      if (payload) {
+        const forkedFrom = shortText(payload.forked_from_id);
+        const forkedAt = forkedFrom
+          ? (millisecondTimestamp(payload.timestamp) ?? millisecondTimestamp(row.timestamp))
+          : null;
+        return {
+          sessionId: shortText(payload.id), cwd: shortText(payload.cwd),
+          forkedAt: Number.isFinite(forkedAt) ? forkedAt : null
+        };
+      }
     }
     return {};
   } finally { await handle.close(); }
 }
 
 async function codexFileRecords(file, pace) {
-  const { sessionId = null, cwd } = await codexHeader(file);
-  const parser = createCodexParser(sessionId, { limit: Infinity });
-  const complete = await readSessionRows(file, row => parser.feed([row]), pace);
+  const metadata = await stat(file);
+  if (!metadata.isFile()) throw new Error('not_a_regular_file');
+  if (metadata.size > USAGE_MAX_FILE_BYTES) throw Object.assign(new Error('session_file_too_large'), { code: 'too_large' });
+  let { sessionId = null, cwd = null, forkedAt = null } = await codexHeader(file);
+  let resolvedId = sessionId;
+  const fallbackId = 'file-' + sha(path.basename(file)).slice(0, 16);
+  const parser = createCodexParser(() => resolvedId, { limit: Infinity, forkedAt });
+  const complete = await readSessionRows(file, row => {
+    if (row.type === 'session_meta') {
+      const payload = object(row.payload);
+      if (payload) {
+        if (!sessionId) {
+          sessionId = shortText(payload.id);
+          resolvedId = sessionId;
+        }
+        cwd ??= shortText(payload.cwd);
+      }
+    }
+    parser.feed([row]);
+  }, pace);
+  if (!resolvedId) resolvedId = fallbackId;
   return { complete, records: parser.finish().map(record => ({ ...record, sessionId, cwd, provider: 'codex' })) };
 }
 
@@ -1451,11 +1554,14 @@ async function fileUsageUnit(provider, file, onUnavailable, excludeOhMyPi = fals
         result.records = result.records.concat(child.records);
         result.complete &&= child.complete;
       }
+      let unchanged = true;
       for (const item of [file, ...subagents]) {
         const current = await stat(item.path);
-        if (current.size !== item.size || current.mtimeMs !== item.mtimeMs) result.complete = false;
+        if (current.size !== item.size || current.mtimeMs !== item.mtimeMs) unchanged = false;
       }
-      return { records: result.records, complete: result.complete };
+      const newestMtime = Math.max(file.mtimeMs, ...subagents.map(item => item.mtimeMs));
+      const stalePartial = unchanged && (Date.now() - newestMtime >= PARTIAL_TAIL_GRACE_MS);
+      return { records: result.records, complete: unchanged && (result.complete !== false || stalePartial) };
     }
   };
 }
@@ -1542,6 +1648,9 @@ async function antigravityUsageUnits(brainRoot, cutoffMs, onUnavailable) {
 }
 
 async function readAntigravityUsage(transcript, conversationId) {
+  const metadata = await stat(transcript);
+  if (!metadata.isFile()) throw new Error('not_a_regular_file');
+  if (metadata.size > USAGE_MAX_FILE_BYTES) throw Object.assign(new Error('session_file_too_large'), { code: 'too_large' });
   const native = await readAntigravityTimings(transcript);
   const cursor = createJsonlCursor('', 'antigravity', '', { sessionId: conversationId, limit: Infinity });
   // Antigravity reads its model switches from message text, so its long strings stay whole.
@@ -1748,7 +1857,7 @@ function codexTokenSignature(info) {
 
 /** Incremental Codex parser: feed row batches in order, then finish. Same results as one call with all rows.
  *  `sessionId` may be a getter: the cursor can learn the id from a session_meta row that arrives after this parser is built. */
-export function createCodexParser(sessionId, { truncated = false, limit = 100 } = {}) {
+export function createCodexParser(sessionId, { truncated = false, limit = 100, forkedAt: initialForkedAt = null } = {}) {
   const sessionIdOf = typeof sessionId === 'function' ? sessionId : () => sessionId;
   const idPrefix = current => `codex_session:${current || 'session'}:`;
   let results = [];
@@ -1757,6 +1866,8 @@ export function createCodexParser(sessionId, { truncated = false, limit = 100 } 
   let totalHighWater = null;
   let currentModel = null;
   let eventIndex = 0;
+  let seenSessionMeta = false;
+  let forkedAt = Number.isFinite(initialForkedAt) ? initialForkedAt : null;
 
   let lastBoundaryMs = null;
   let requestStartMs = null;
@@ -1801,6 +1912,17 @@ export function createCodexParser(sessionId, { truncated = false, limit = 100 } 
     const i = rowIndex++;
     const atRaw = millisecondTimestamp(row.timestamp), at = Number.isFinite(atRaw) ? atRaw : null;
     const payload = object(row.payload);
+
+    if (row.type === 'session_meta') {
+      if (!seenSessionMeta) {
+        seenSessionMeta = true;
+        if (forkedAt === null && shortText(payload?.forked_from_id)) {
+          const ts = millisecondTimestamp(payload.timestamp) ?? at;
+          if (Number.isFinite(ts)) forkedAt = ts;
+        }
+      }
+      continue;
+    }
 
     if (row.type === 'turn_context') {
       const m = normalizeCodexModel(payload?.model ?? object(payload?.info)?.model);
@@ -1917,6 +2039,21 @@ export function createCodexParser(sessionId, { truncated = false, limit = 100 } 
     }
 
     if (isDuplicate) continue;
+
+    // Older/custom forked rollouts can replay pre-fork parent token_count rows; seed high-water without double-counting.
+    if (forkedAt !== null && at !== null && at < forkedAt - 1000) {
+      if (total !== null) {
+        totalHighWater = totalHighWater ? {
+          input: Math.max(totalHighWater.input, total.input),
+          cachedInput: Math.max(totalHighWater.cachedInput, total.cachedInput),
+          cacheWriteInput: Math.max(totalHighWater.cacheWriteInput, total.cacheWriteInput),
+          output: Math.max(totalHighWater.output, total.output)
+        } : { ...total };
+      }
+      resetInFlight(at);
+      lastTokenCountMs = at;
+      continue;
+    }
 
     let delta = null;
     if (last !== null) {
@@ -2150,7 +2287,7 @@ function createPiParser({ limit = 100 } = {}) {
       const latencyMs = row.type === 'model_usage' && typeof row.duration === 'number' && Number.isFinite(row.duration) && row.duration > 0
         ? estimatedLatencyMs(0, Math.round(row.duration)) : null;
       results.push(buildRecord({
-        id: `pi_session:${entryId}`,
+        id: `pi_session:${entryId}:${entryAt}`,
         rawId: entryId,
         completedAt: entryAt,
         dataSource: 'pi_session',
@@ -2187,7 +2324,7 @@ function createPiParser({ limit = 100 } = {}) {
               if (!Number.isFinite(at)) return;
               emittedChild = true;
               results.push(buildRecord({
-                id: `pi_session:${entryId}:sub:${subIdx}:${childIdx}`,
+                id: `pi_session:${entryId}:${at}:sub:${subIdx}:${childIdx}`,
                 completedAt: at,
                 dataSource: 'pi_session',
                 inputTokens: tokens.input,
@@ -2205,7 +2342,7 @@ function createPiParser({ limit = 100 } = {}) {
             const tokens = extractPiTokens(sr.usage);
             if (tokens) {
               results.push(buildRecord({
-                id: `pi_session:${entryId}:sub:${subIdx}`,
+                id: `pi_session:${entryId}:${entryAt}:sub:${subIdx}`,
                 completedAt: entryAt,
                 dataSource: 'pi_session',
                 inputTokens: tokens.input,
@@ -2240,7 +2377,7 @@ function createPiParser({ limit = 100 } = {}) {
       }
     }
     results.push(buildRecord({
-      id: `pi_session:${entryId}`,
+      id: `pi_session:${entryId}:${completedAt}`,
       rawId: entryId,
       completedAt,
       dataSource: 'pi_session',

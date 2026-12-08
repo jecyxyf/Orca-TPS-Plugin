@@ -576,6 +576,11 @@
     .ladder-preview { padding: 9px 11px; border-radius: 13px; background: var(--button-bg); }
     .ladder-preview p { margin: 0 0 6px; }
     .ladder-preview .ladder-note { margin-bottom: 8px; }
+    .ladder-login-code {
+      display: inline-block; padding: 2px 7px; border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 700; letter-spacing: .08em;
+      background: var(--card-bg, rgba(127, 127, 127, 0.14)); border: 1px solid var(--border);
+    }
     .ladder-rows { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 0; padding: 0; list-style: none; }
     .ladder-rows:empty { margin: 0; }
     .ladder-rows li {
@@ -1296,6 +1301,7 @@
             </div>
             <div class="ladder-preview" id="ladder-login-wait" hidden>
               <p><span data-i18n="github-authorize"></span></p>
+              <p id="ladder-login-code-row" hidden><span data-i18n="login-confirm-code"></span> <code class="ladder-login-code" id="ladder-login-code"></code></p>
               <div class="ladder-actions">
                 <button class="refresh ladder-secondary" id="ladder-stop-login" type="button"><span data-i18n="cancel"></span></button>
               </div>
@@ -2883,7 +2889,7 @@
         history_pending: 'preparing-upload-history', history_invalid: 'history-upload-invalid',
         new_day: 'new-ranking-day', usage_changed: 'usage-changed',
         usage_unready: 'usage-not-ready', invalid: 'upload-invalid',
-        rate_limited: 'rate-limited'
+        rate_limited: 'rate-limited', busy: 'rate-limited', storage_failed: 'session-save-failed'
       };
       const messageFor = code => Object.hasOwn(messages, code) ? t(messages[code]) : undefined;
       let session, pendingLogin, retryLogin, rankDays = 1, rankingMode = 'calendar';
@@ -2891,7 +2897,7 @@
       const RANK_REFRESH_MS = 10_000, RECENT_STATS_MS = 5 * 60_000, HOUR_MS = 3_600_000, DAY_MS = 24 * HOUR_MS;
       let rankingPending, rankWake, nextRankRefresh, rankingProblem, sessionPushVersion = 0, rankingSubscription;
       let uploadUnlockAt, uploadUnlockWake;
-      let rankingAccess, rankingPreferenceSubscription, rankingPreferenceVersion = 0, rankingPreferenceFailed = false;
+      let rankingAccess, rankingPreferenceSubscription, rankingPreferenceVersion = 0, rankingPreferenceFailed = false, rankingPreferenceRetry;
       let busy = false, restoringSession = false;
       let revision = 0, drawnRows = '', renderedDay = '', loginProblem = '', messageCode = '';
       let rankingNodes = new Map(), leaderboardFrame, nextRecentExpiry = Infinity;
@@ -2973,7 +2979,19 @@
           if (waiting.delete(avatar)) observer.unobserve(avatar);
         }
 
+        function release(avatar) {
+          if (!avatar) return;
+          stopWaiting(avatar);
+          slots.delete(avatar);
+        }
+
+        function pruneDisconnected() {
+          for (const node of [...slots]) if (node.isConnected === false) release(node);
+          for (const node of [...waiting]) if (node.isConnected === false) stopWaiting(node);
+        }
+
         function set(avatar, username = '', { retry = false } = {}) {
+          pruneDisconnected();
           const key = keyOf(username), changed = keyOf(avatar.dataset.username) !== key || !avatar.dataset.avatar;
           avatar.dataset.username = username;
           slots.add(avatar);
@@ -3003,7 +3021,7 @@
           slots.clear();
         }
 
-        return { set, dispose };
+        return { set, release, dispose };
       }
       // avatar-view:end
 
@@ -3075,6 +3093,7 @@
       // IntersectionObserver keeps observed nodes alive, so a row dropped from the list must be released here.
       function releaseRowObservers(row) {
         if (!row) return;
+        for (const avatar of row.querySelectorAll('.ladder-avatar')) avatarView.release(avatar);
         for (const stage of row.querySelectorAll('.hb-stage')) heartbeatObserver?.unobserve(stage);
         for (const chart of row.querySelectorAll('.ladder-chart')) {
           chartObserver?.unobserve(chart);
@@ -3610,6 +3629,9 @@
         element('sign-in').hidden = checkingLogin || signedIn || Boolean(pendingLogin);
         element('login').disabled = busy;
         element('login-wait').hidden = !pendingLogin;
+        const loginCode = pendingLogin?.loginCode ?? '';
+        element('login-code-row').hidden = !loginCode;
+        if (element('login-code').textContent !== loginCode) element('login-code').textContent = loginCode;
         element('account').hidden = !signedIn;
         element('upload-wrap').hidden = !signedIn;
         element('personal-data').hidden = !signedIn;
@@ -3906,14 +3928,24 @@
       });
       rankingPreferenceSubscription = bridge.on?.('tps.leaderboard.ranking-preference', preference => {
         if (lifetime.signal.aborted || typeof preference?.enabled !== 'boolean') return;
+        clearTimeout(rankingPreferenceRetry);
         rankingPreferenceVersion++;
         setRankingEnabled(preference.enabled);
-      });
-      void request('ranking-preference').then(preference => {
-        if (lifetime.signal.aborted) return;
-        if (!rankingPreferenceVersion) setRankingEnabled(preference.enabled !== false);
         rankToggle.disabled = false;
       });
+      async function loadRankingPreference() {
+        const preference = await request('ranking-preference');
+        if (lifetime.signal.aborted) return;
+        if (typeof preference?.enabled === 'boolean') {
+          if (!rankingPreferenceVersion) setRankingEnabled(preference.enabled === true);
+          rankToggle.disabled = false;
+          return;
+        }
+        if (!rankingPreferenceVersion) setRankingEnabled(false);
+        rankToggle.disabled = true;
+        rankingPreferenceRetry = setTimeout(() => { void loadRankingPreference(); }, 3000);
+      }
+      void loadRankingPreference();
       void refreshSession();
       const interval = setInterval(() => {
         if (group.hidden) return;
@@ -3937,6 +3969,7 @@
         clearTimeout(retryLogin);
         clearTimeout(rankWake);
         clearTimeout(uploadUnlockWake);
+        clearTimeout(rankingPreferenceRetry);
         clearInterval(interval);
       }, { once: true });
     })();

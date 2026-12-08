@@ -306,5 +306,7 @@
   "pose-idle": "Ofegante",
   "pose-flat": "No chão",
   "remote-sync-label": "Sinc. BD remoto",
-  "remote-sync-tip": "Sincroniza o banco local para hosts SSH conectados quando ativo. Desligado não afeta a coleta local."
+  "remote-sync-tip": "Sincroniza o banco local para hosts SSH conectados quando ativo. Desligado não afeta a coleta local.",
+  "login-confirm-code": "Código de verificação:",
+  "session-save-failed": "Não foi possível salvar sua sessão de login. Tente novamente mais tarde."
 }

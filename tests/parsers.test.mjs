@@ -392,3 +392,29 @@ test('history is limited to the newest hundred requests', () => {
   assert.equal(values.length, 100);
   assert.equal(values[0].id, 'codex_session:session:105');
 });
+
+test('forked Codex rollouts skip replayed pre-fork token_count rows while counting post-fork usage', () => {
+  const parsed = parseJsonl(text([
+    row(100, { type: 'session_meta', payload: { id: 'child-1', forked_from_id: 'parent-1', timestamp: iso(100_000) } }),
+    row(10, { type: 'event_msg', payload: usage(500, 500, 1000, 200) }),
+    row(50, { type: 'event_msg', payload: usage(900, 400, 1500, 400) }),
+    row(105, { type: 'event_msg', payload: { type: 'token_count', info: {
+      total_token_usage: { output_tokens: 1150, input_tokens: 2000, cached_input_tokens: 600 }
+    } } })
+  ]), 'codex');
+  assert.equal(parsed.records.length, 1);
+  assert.equal(parsed.records[0].outputTokens, 250);
+  assert.equal(parsed.records[0].freshInputTokens, 300);
+});
+
+test('Pi record IDs include timestamp so equal short entry IDs from different sessions do not collide', () => {
+  const one = parseJsonl(text([
+    row(10, { type: 'message', id: 'abcd1234', message: { role: 'assistant', usage: { input: 50, output: 100, cacheRead: 0, cacheWrite: 0 } } })
+  ]), 'pi');
+  const two = parseJsonl(text([
+    row(90, { type: 'message', id: 'abcd1234', message: { role: 'assistant', usage: { input: 60, output: 120, cacheRead: 0, cacheWrite: 0 } } })
+  ]), 'pi');
+  assert.notEqual(one.records[0].id, two.records[0].id);
+  assert.equal(one.records[0].rawId, 'abcd1234');
+  assert.equal(two.records[0].rawId, 'abcd1234');
+});

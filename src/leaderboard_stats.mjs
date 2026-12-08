@@ -5,6 +5,16 @@ const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]
 export function validInstallationId(value) {
   return typeof value === 'string' && value.length === 36 && uuidV4.test(value);
 }
+
+const LOGIN_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+export function loginConfirmationCode(challenge) {
+  if (typeof challenge !== 'string' || !challenge) return '';
+  const bytes = createHash('sha256').update('tps-login-code:' + challenge).digest();
+  let code = '';
+  for (let index = 0; index < 8; index++) code += LOGIN_CODE_ALPHABET[bytes[index] & 31];
+  return code.slice(0, 4) + '-' + code.slice(4);
+}
 export const RECENT_STATS_MS = 5 * 60_000;
 export const HOUR_MS = 3_600_000;
 export const RANKING_HOURS = [24, 168, 720];
@@ -102,10 +112,13 @@ export const leaderboardDayStart = day => Date.parse(`${day}T00:00:00+08:00`);
 const label = value => validStatsLabel(value) ? value : null;
 const add = (map, key, amount) => map.set(key, (map.get(key) ?? 0) + amount);
 
+const MAX_SAMPLE_PAYLOAD_BYTES = 420 * 1024;
+
 export function makeLeaderboardPacket(db, accountId, publishedAt) {
   const hourTotals = new Map(), daily = new Map(), samples = [];
   const firstHour = hourStart(publishedAt) - 720 * HOUR_MS;
   const recentFrom = publishedAt - SPEED_SAMPLE_WINDOW_MS;
+  let sampleBytes = 2;
   for (const row of db.details(firstHour)) {
     if (row.completedAt > publishedAt) continue;
     const tokens = requestTokens(row), hour = hourStart(row.completedAt);
@@ -114,8 +127,13 @@ export function makeLeaderboardPacket(db, accountId, publishedAt) {
     add(daily, db.calendar.day(row.completedAt), tokens);
     if (row.completedAt >= recentFrom && samples.length < MAX_RECENT_REQUESTS) {
       const id = createHash('sha256').update(JSON.stringify([row.provider, row.sessionId, row.id])).digest('hex').slice(0, 24);
-      samples.push([id, row.completedAt, tokens, row.tokensPerSecond > 0 ? row.tokensPerSecond : null,
-        label(row.model), label(row.provider)]);
+      const sample = [id, row.completedAt, tokens, row.tokensPerSecond > 0 ? row.tokensPerSecond : null,
+        label(row.model), label(row.provider)];
+      const encodedBytes = Buffer.byteLength(JSON.stringify(sample), 'utf8') + 1;
+      if (sampleBytes + encodedBytes <= MAX_SAMPLE_PAYLOAD_BYTES) {
+        samples.push(sample);
+        sampleBytes += encodedBytes;
+      }
     }
   }
   const hours = [...hourTotals].sort((a, b) => a[0] - b[0]);

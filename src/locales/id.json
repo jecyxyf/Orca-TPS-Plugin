@@ -306,5 +306,7 @@
   "pose-idle": "Terengah",
   "pose-flat": "Rebahan",
   "remote-sync-label": "Sinkron DB jarak jauh",
-  "remote-sync-tip": "Menyinkronkan basis data lokal ke host SSH terhubung saat aktif. Mati tidak memengaruhi pengumpulan lokal."
+  "remote-sync-tip": "Menyinkronkan basis data lokal ke host SSH terhubung saat aktif. Mati tidak memengaruhi pengumpulan lokal.",
+  "login-confirm-code": "Kode verifikasi:",
+  "session-save-failed": "Tidak dapat menyimpan sesi masuk Anda. Coba lagi nanti."
 }

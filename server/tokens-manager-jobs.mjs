@@ -3,13 +3,22 @@ import { TOKENS_DEFAULT_INTERVALS, tokensIntervals } from '../src/leaderboard_st
 import { createPacketBuffer, openPacketBuffer } from './tokens-manager-buffer.mjs';
 
 
-export function createTokensManagerJobs({ maxTokens, now, intervals: input, log, receiverCount = 8, flushMs = 100 }) {
+const MAX_PENDING = 512;
+const MAX_PENDING_PER_ACCOUNT = 64;
+const MAX_PENDING_BYTES = 16 * 1024 * 1024;
+const MAX_PENDING_BYTES_PER_ACCOUNT = 2 * 1024 * 1024;
+const MAX_ROUND_BYTES_PER_ACCOUNT = 2 * 1024 * 1024;
+
+export function createTokensManagerJobs({
+  maxTokens, now, intervals: input, log, receiverCount = 8, flushMs = 100,
+  roundBytes, maxRoundBytesPerAccount = MAX_ROUND_BYTES_PER_ACCOUNT
+}) {
   if (!Number.isSafeInteger(receiverCount) || receiverCount < 1) throw new Error('Invalid LEADERBOARD_TOKENS_RECEIVERS');
   if (!Number.isSafeInteger(flushMs) || flushMs < 1 || flushMs > 2_147_483_647) {
     throw new Error('Invalid LEADERBOARD_TOKENS_FLUSH_MS');
   }
   const intervals = tokensIntervals(input, TOKENS_DEFAULT_INTERVALS);
-  const buffer = createPacketBuffer();
+  const buffer = createPacketBuffer(roundBytes);
   const { release } = openPacketBuffer(buffer);
   const source = new URL('./tokens-manager-rankings.mjs', import.meta.url);
   const bans = new Map();
@@ -19,13 +28,29 @@ export function createTokensManagerJobs({ maxTokens, now, intervals: input, log,
   });
   const counters = Array.from({ length: receiverCount }, () => start('validate'));
   let rank = start('rank'), snapshot, sequence = 0, stopped = false;
-  let rankBusy = false, roundPending = false;
-  const pending = new Map(), changes = new Map();
+  let rankBusy = false, roundPending = false, pendingBytes = 0;
+  const pending = new Map(), pendingByAccount = new Map(), roundBytesByAccount = new Map(), changes = new Map();
+
+  function takePending(id) {
+    const job = pending.get(id);
+    if (!job) return null;
+    pending.delete(id);
+    pendingBytes = Math.max(0, pendingBytes - job.bytes);
+    const current = pendingByAccount.get(job.accountId);
+    if (current) {
+      current.count -= 1;
+      current.bytes = Math.max(0, current.bytes - job.bytes);
+      if (current.count <= 0) pendingByAccount.delete(job.accountId);
+    }
+    return job;
+  }
 
   function dispatchRank() {
     if (stopped || rankBusy) return;
     rankBusy = true;
-    rank.postMessage({ at: now(), takePackets: roundPending, changes: [...changes] });
+    const takePackets = roundPending;
+    if (takePackets) roundBytesByAccount.clear();
+    rank.postMessage({ at: now(), takePackets, changes: [...changes] });
     roundPending = false;
     changes.clear();
   }
@@ -58,17 +83,21 @@ export function createTokensManagerJobs({ maxTokens, now, intervals: input, log,
   function observeReceiver(worker, index) {
     const owner = worker.threadId;
     worker.on('message', results => {
-      for (const { id, accepted } of results) {
-        const job = pending.get(id);
+      for (const { id, accepted, reason } of results) {
+        const job = takePending(id);
         if (!job) continue;
-        pending.delete(id);
-        job.resolve(accepted);
+        if (accepted) {
+          roundBytesByAccount.set(job.accountId, (roundBytesByAccount.get(job.accountId) ?? 0) + job.bytes);
+          job.resolve('accepted');
+        } else {
+          job.resolve(reason === 'busy' ? 'busy' : 'invalid');
+        }
       }
     });
     worker.on('error', () => log('Tokens manager receiving worker restarted'));
     worker.on('exit', () => {
       release(owner);
-      for (const [id, job] of pending) if (job.worker === worker) { pending.delete(id); job.resolve(false); }
+      for (const [id, job] of [...pending]) if (job.worker === worker) { takePending(id); job.resolve('busy'); }
       if (!stopped) observeReceiver(counters[index] = start('validate'), index);
     });
   }
@@ -89,11 +118,25 @@ export function createTokensManagerJobs({ maxTokens, now, intervals: input, log,
       dispatchRank();
     },
     receive(account, raw) {
-      if (stopped || bans.get(account.id)?.banned || pending.size >= 512) return Promise.resolve(false);
+      if (stopped) return Promise.resolve('unavailable');
+      if (bans.get(account.id)?.banned) return Promise.resolve('banned');
+      const bytes = Buffer.byteLength(raw, 'utf8') + 256;
+      const inFlight = pendingByAccount.get(account.id) ?? { count: 0, bytes: 0 };
+      const roundUsed = roundBytesByAccount.get(account.id) ?? 0;
+      if (inFlight.count >= MAX_PENDING_PER_ACCOUNT ||
+          inFlight.bytes + bytes > MAX_PENDING_BYTES_PER_ACCOUNT ||
+          roundUsed + inFlight.bytes + bytes > maxRoundBytesPerAccount) {
+        return Promise.resolve('rate_limited');
+      }
+      if (pending.size >= MAX_PENDING || pendingBytes + bytes > MAX_PENDING_BYTES) {
+        return Promise.resolve('busy');
+      }
       const id = ++sequence, worker = counters[id % counters.length];
       const at = now();
+      pendingBytes += bytes;
+      pendingByAccount.set(account.id, { count: inFlight.count + 1, bytes: inFlight.bytes + bytes });
       return new Promise(resolve => {
-        pending.set(id, { worker, resolve });
+        pending.set(id, { worker, accountId: account.id, bytes, resolve });
         worker.postMessage({ id, raw, account: { id: account.id, username: account.username }, at });
       });
     },

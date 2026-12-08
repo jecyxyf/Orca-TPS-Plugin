@@ -306,5 +306,7 @@
   "pose-idle": "喘息",
   "pose-flat": "躺平",
   "remote-sync-label": "远程数据同步",
-  "remote-sync-tip": "开启后将本机数据库同步到已连接的 SSH 主机；关闭时不影响拉取远程数据到本地。"
+  "remote-sync-tip": "开启后将本机数据库同步到已连接的 SSH 主机；关闭时不影响拉取远程数据到本地。",
+  "login-confirm-code": "确认码：",
+  "session-save-failed": "无法保存登录凭证，请稍后重试。"
 }

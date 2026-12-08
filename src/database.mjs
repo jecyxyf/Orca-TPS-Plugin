@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { readFile, readdir } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readFile, readdir, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { HOUR_MS, USAGE_COUNTER, countUsageRecord, emptyUsageCounters, validInstallationId } from './leaderboard_stats.mjs';
-import { calendarFor, RETENTION_DAYS } from './personal_stats.mjs';
+import { calendarFor, inStatisticsTimeZone, RETENTION_DAYS } from './personal_stats.mjs';
 import { harnessFamily as channelProvider, normalizeComparePath } from './harnesses.mjs';
 import { openReadonlyDatabase, withTransaction } from './sqlite.mjs';
 
@@ -13,13 +13,21 @@ export const DETAIL_DAYS = 32;
 export const TOKENS_ROOT = process.env.ORCA_TPS_TOKENS_ROOT || path.join(homedir(), '.orca', 'tpsplugin');
 export const SYNC_TABLES = Object.freeze(['settings', 'scan_progress', 'buckets', 'seen', 'details', 'detail_channels']);
 const DATABASE_VERSION = 5;
-const CHANNEL_DETAILS = 100;
 const LEGACY_DATABASE_VERSION = 3;
+const CHANNEL_DETAILS = 100;
 const MAIN_DATABASE = 'tpslugin.db';
 const DAILY_DATABASE = 'daily.db';
+const LEGACY_MANAGER_MARKERS = Object.freeze([
+  'release-bundle.json', 'bundle-version', 'socket-key', 'tokens-manager.sock', '.bundle-install.sock'
+]);
+const LEGACY_MANAGER_ENTRIES = Object.freeze([
+  'bundles', 'bin', ...LEGACY_MANAGER_MARKERS
+]);
 const DAY_MS = 24 * HOUR_MS;
 const MAX_CHANGE_LOG = 256;
+const MAX_PINNED_CHANGE_LOG = 4096;
 const MAX_CHANGE_ROWS = 2000;
+const MAX_PINNED_CHANGE_ROWS = 32_000;
 const MAX_SYNC_BATCH_BYTES = 512 * 1024;
 export const PRUNE_DETAILS_SQL = `DELETE FROM details WHERE id>=? AND id<? AND day < ? AND (day < ? OR id NOT IN (
     SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY cwd ORDER BY at DESC, id) AS n FROM detail_channels WHERE cwd IS NOT NULL)
@@ -33,7 +41,7 @@ const scoped = (prefix, key) => key === null ? null : prefix + key;
 
 function openDatabase(filename) {
   const db = new DatabaseSync(filename, { enableExtensionLoading: false });
-  db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;');
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA journal_size_limit=16777216;');
   return db;
 }
 
@@ -86,9 +94,42 @@ export function pluginDatabasePath(root) {
   return path.join(root, 'sync', MAIN_DATABASE);
 }
 
+export function replicaDatabasePath(root, owner) {
+  if (!validInstallationId(owner)) throw new Error('Invalid primary owner');
+  return path.join(root, 'sync', 'replicas', owner + '.db');
+}
+
 export function legacyDatabasePath(root, name = MAIN_DATABASE) {
   const modern = path.join(root, 'database', name);
   return lstatSync(modern, { throwIfNoEntry: false }) ? modern : path.join(root, name);
+}
+
+export async function cleanupLegacyManager(root) {
+  const resolved = path.resolve(root);
+  if (resolved === path.parse(resolved).root || resolved === path.resolve(tmpdir())) return;
+  const hasFileMarker = LEGACY_MANAGER_MARKERS.some(name => Boolean(lstatSync(path.join(resolved, name), { throwIfNoEntry: false })));
+  const hasLegacyBin = Boolean(lstatSync(path.join(resolved, 'bin', 'token_manager.mjs'), { throwIfNoEntry: false }));
+  if (!hasFileMarker && !hasLegacyBin) return;
+  const isHome = resolved === path.resolve(homedir());
+  const targets = [];
+  for (const name of LEGACY_MANAGER_ENTRIES) {
+    if (name === 'bin') {
+      if (!hasLegacyBin) continue;
+      const entries = await readdir(path.join(resolved, 'bin'), { withFileTypes: true }).catch(() => null);
+      if (!entries || entries.some(entry => !entry.isFile() || !/^[a-z0-9_.-]+\.mjs$/i.test(entry.name))) continue;
+    } else if (name === 'bundles') {
+      if (!lstatSync(path.join(resolved, 'release-bundle.json'), { throwIfNoEntry: false }) &&
+          !lstatSync(path.join(resolved, 'bundle-version'), { throwIfNoEntry: false })) continue;
+      if (isHome) {
+        const entries = await readdir(path.join(resolved, 'bundles'), { withFileTypes: true }).catch(() => null);
+        if (!entries || !entries.some(entry => entry.isDirectory() &&
+            Boolean(lstatSync(path.join(resolved, 'bundles', entry.name, 'token_manager.mjs'), { throwIfNoEntry: false })))) continue;
+      }
+    }
+    targets.push(name);
+  }
+  await Promise.all(targets.map(name =>
+    rm(path.join(resolved, name), { recursive: true, force: true }).catch(() => {})));
 }
 
 export function adoptLocalPrimaryId(root, fallbackDeviceGuid) {
@@ -100,24 +141,183 @@ export function adoptLocalPrimaryId(root, fallbackDeviceGuid) {
     if (validInstallationId(saved)) localGuid = saved;
   } catch {}
   if (!localGuid) return null;
-  const db = openReadonlyDatabase(filename, 5000);
+  let db;
   try {
+    db = openReadonlyDatabase(filename, 5000);
     const get = db.prepare('SELECT value FROM settings WHERE key = ?');
     const owner = JSON.parse(get.get('primaryId')?.value ?? 'null');
     const guid = JSON.parse(get.get('deviceGuid')?.value ?? 'null');
     return guid === localGuid && validInstallationId(owner) ? owner : null;
   } catch { return null; }
-  finally { db.close(); }
+  finally { db?.close(); }
+}
+
+export class PluginDatabaseReinitialized extends Error {
+  constructor() {
+    super('The local usage database was reinitialized');
+  }
 }
 
 export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Date.now } = {}) {
   if (!validInstallationId(owner)) throw new Error('Invalid plugin database owner');
   const filename = pluginDatabasePath(root);
+  const fileIdentity = () => statSync(filename, { bigint: true, throwIfNoEntry: false });
+  const snapshots = new Set();
+  const minSnapshotRevision = () => {
+    let lowest = null;
+    for (const entry of snapshots) {
+      if (lowest === null || entry.revision < lowest) lowest = entry.revision;
+    }
+    return lowest;
+  };
+  let database, identity, closed = false, generation = 0, revisionFloor = 0;
+
+  function ensureCurrent(expectedGeneration) {
+    if (closed) throw new Error('The local usage database is closed');
+    const file = fileIdentity();
+    if (!database || !file || file.dev !== identity.dev || file.ino !== identity.ino) {
+      if (database) {
+        deviceGuid = database.deviceGuid;
+        timeZone = database.calendar.timeZone;
+        // A rebuilt primary must supersede every replica of the previous database.
+        revisionFloor = database.revision + 1;
+        for (const entry of [...snapshots]) entry.close();
+        database.close();
+        database = undefined;
+      }
+      const reopened = initializePrimary(root, filename, { owner, deviceGuid, timeZone, now, revisionFloor, minSnapshotRevision });
+      try {
+        identity = fileIdentity();
+        if (!identity) throw new Error('The local usage database disappeared during initialization');
+      } catch (error) {
+        reopened.close();
+        throw error;
+      }
+      database = reopened;
+      generation++;
+    }
+    if (expectedGeneration !== undefined && expectedGeneration !== generation) throw new PluginDatabaseReinitialized();
+    return generation;
+  }
+
+  function current() {
+    if (!database) ensureCurrent();
+    return database;
+  }
+
+  function forWrite() {
+    ensureCurrent();
+    return database;
+  }
+
+  ensureCurrent();
+  return {
+    get deviceGuid() { return current().deviceGuid; },
+    get calendar() { return current().calendar; },
+    get generation() { return generation; },
+    ensureCurrent,
+    setting: (...args) => current().setting(...args),
+    saveSetting(key, value, expectedGeneration, options) {
+      ensureCurrent(expectedGeneration);
+      database.saveSetting(key, value, options);
+    },
+    setTimeZone: (...args) => forWrite().setTimeZone(...args),
+    finishScan(at, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      database.finishScan(at);
+    },
+    register(guid, platform, zone, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.register(guid, platform, zone);
+    },
+    retireDevice(guid, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.retireDevice(guid);
+    },
+    importHistory(guid, sourceFile, platform, dailyFile, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.importHistory(guid, sourceFile, platform, dailyFile);
+    },
+    retainArchive: (...args) => forWrite().retainArchive(...args),
+    archived: () => current().archived(),
+    archiveRelays: guid => current().archiveRelays(guid),
+    devices: () => current().devices(),
+    readSyncBatch: (...args) => current().readSyncBatch(...args),
+    openSyncSnapshot(expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      const expectedDbGeneration = database.setting('generation');
+      const snapshotDb = openReadonlyDatabase(filename, 5000);
+      try {
+        snapshotDb.exec('BEGIN');
+        const get = snapshotDb.prepare('SELECT value FROM settings WHERE key = ?');
+        const snapshotOwner = JSON.parse(get.get('primaryId')?.value ?? 'null');
+        const snapshotGeneration = JSON.parse(get.get('generation')?.value ?? 'null');
+        const snapshotRevision = JSON.parse(get.get('revision')?.value ?? '0');
+        ensureCurrent(expectedGeneration);
+        if (snapshotOwner !== owner || typeof snapshotGeneration !== 'string' || !snapshotGeneration ||
+            snapshotGeneration !== expectedDbGeneration || !Number.isSafeInteger(snapshotRevision) || snapshotRevision < 0) {
+          throw new Error('The local usage database snapshot is invalid');
+        }
+        const readBatch = prepareSyncReader(snapshotDb);
+        let snapClosed = false;
+        const entry = {
+          revision: snapshotRevision,
+          close() {
+            if (snapClosed) return;
+            snapClosed = true;
+            snapshots.delete(entry);
+            try { if (snapshotDb.isTransaction) snapshotDb.exec('COMMIT'); } catch {}
+            snapshotDb.close();
+            if (snapshots.size === 0 && database && !closed) {
+              try { database.checkpoint(); } catch {}
+            }
+          }
+        };
+        snapshots.add(entry);
+        return {
+          owner: snapshotOwner,
+          dbGeneration: snapshotGeneration,
+          revision: snapshotRevision,
+          get closed() { return snapClosed; },
+          readSyncBatch: (...args) => readBatch(...args),
+          close: entry.close
+        };
+      } catch (error) {
+        try { if (snapshotDb.isTransaction) snapshotDb.exec('ROLLBACK'); } catch {}
+        snapshotDb.close();
+        throw error;
+      }
+    },
+    changesSince: revision => current().changesSince(revision),
+    view(guid) {
+      const view = current().view(guid);
+      if (!view) return;
+      const openedAt = generation;
+      return {
+        ...view,
+        get calendar() { return view.calendar; },
+        commitSource(...args) {
+          ensureCurrent(openedAt);
+          return view.commitSource(...args);
+        }
+      };
+    },
+    close() {
+      closed = true;
+      for (const entry of [...snapshots]) entry.close();
+      database?.close();
+      database = undefined;
+    }
+  };
+}
+
+function initializePrimary(root, filename, { owner, deviceGuid, timeZone, now, revisionFloor, minSnapshotRevision }) {
   mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
   if (lstatSync(filename, { throwIfNoEntry: false })) {
     const previous = openReadonlyDatabase(filename);
     try {
-      if (previous.prepare("SELECT value FROM settings WHERE key = 'primaryId'").get()?.value !== JSON.stringify(owner)) {
+      const hasSchema = previous.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
+      if (hasSchema && previous.prepare("SELECT value FROM settings WHERE key = 'primaryId'").get()?.value !== JSON.stringify(owner)) {
         throw new Error('This database belongs to another plugin instance');
       }
     } finally { previous.close(); }
@@ -125,7 +325,7 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
   const main = openDatabase(filename);
   try {
     const guid = readDeviceGuid(root, deviceGuid);
-    return initializeDatabase(main, guid, timeZone, now, owner);
+    return initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, minSnapshotRevision);
   } catch (error) {
     main.close();
     throw error;
@@ -177,21 +377,26 @@ const usageQueries = {
   deleteBucket: 'DELETE FROM buckets WHERE kind=? AND day=? AND at=? AND project=? AND provider=? AND model=?'
 };
 
-function initializeDatabase(main, guid, timeZone, now, owner) {
-  createSchema(main);
-  const m = prepare(main, usageQueries);
+function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, minSnapshotRevision = () => null) {
+  let m, calendar, priorLocalGuid = null;
   const setting = (key, fallback) => {
     const row = m.setting.get(key);
     return row ? JSON.parse(row.value) : fallback;
   };
   let activeSettings = null;
   const pendingSettings = new Map();
-  const saveSetting = (key, value) => {
+  const saveSetting = (key, value, { sync = false } = {}) => {
+    if (sync && !activeSettings) {
+      runChangeTransaction(() => {
+        saveSetting(key, value);
+        return true;
+      });
+      return;
+    }
     const encoded = JSON.stringify(value);
     m.save.run(key, encoded);
     if (key !== 'revision') (activeSettings ?? pendingSettings).set(key, encoded);
   };
-  let calendar = calendarFor(setting('timeZone', timeZone));
 
   function indexDetail(id, at, record, prefix = '', platform, change) {
     const cwd = scoped(prefix, normalizeComparePath(record.cwd, platform));
@@ -200,28 +405,34 @@ function initializeDatabase(main, guid, timeZone, now, owner) {
     change?.detail_channels.push([id, cwd, session, at]);
   }
 
-  const generation = setting('generation');
-  const version = setting('version');
   withTransaction(main, () => {
+    createSchema(main);
+    m = prepare(main, usageQueries);
+    calendar = calendarFor(setting('timeZone', timeZone));
+    const generation = setting('generation');
+    const version = setting('version');
     if (version === undefined && !generation && setting('primaryId') === undefined) {
       saveSetting('timeZone', calendar.timeZone);
       saveSetting('generation', randomUUID());
       saveSetting('version', DATABASE_VERSION);
       saveSetting('primaryId', owner);
-      saveSetting('revision', 0);
     } else if (setting('primaryId') !== owner || version !== DATABASE_VERSION) {
       throw new Error('This database belongs to another plugin instance');
     }
+    if (setting('revision', -1) < revisionFloor) saveSetting('revision', revisionFloor);
+    const previousGuid = setting('deviceGuid');
+    if (validInstallationId(previousGuid) && previousGuid !== guid) priorLocalGuid = previousGuid;
+    saveSetting('deviceGuid', guid);
   });
-  saveSetting('deviceGuid', guid);
 
-  let deltaBase = setting('revision', 0);
+  let revision = setting('revision', 0);
+  let deltaBase = revision;
   const changeLog = [];
 
   function runChangeTransaction(body, { fullSync = false } = {}) {
     const change = {
       settings: [], scan_progress: [], seen: [], details: [], detail_channels: [],
-      buckets: [], deleteBuckets: [], prunes: []
+      buckets: [], deleteBuckets: [], prunes: [], retires: []
     };
     const txSettings = new Map();
     let nextRevision = null;
@@ -241,6 +452,7 @@ function initializeDatabase(main, guid, timeZone, now, owner) {
       for (const [key, value] of txSettings) pendingSettings.set(key, value);
       return;
     }
+    revision = nextRevision;
     const mergedSettings = new Map(pendingSettings);
     for (const [key, value] of txSettings) mergedSettings.set(key, value);
     pendingSettings.clear();
@@ -252,13 +464,17 @@ function initializeDatabase(main, guid, timeZone, now, owner) {
     change.settings = [...mergedSettings.entries()];
     const rowCount = change.settings.length + change.scan_progress.length + change.seen.length +
       change.details.length + change.detail_channels.length + change.buckets.length + change.deleteBuckets.length;
-    if (rowCount > MAX_CHANGE_ROWS) {
+    const pinnedRevision = minSnapshotRevision();
+    const maxRows = pinnedRevision !== null ? MAX_PINNED_CHANGE_ROWS : MAX_CHANGE_ROWS;
+    if (rowCount > maxRows) {
       changeLog.length = 0;
       deltaBase = nextRevision;
       return;
     }
     changeLog.push({ revision: nextRevision, ...change });
+    const maxEntries = pinnedRevision !== null ? MAX_PINNED_CHANGE_LOG : MAX_CHANGE_LOG;
     while (changeLog.length > MAX_CHANGE_LOG) {
+      if (pinnedRevision !== null && changeLog.length <= maxEntries && changeLog[0].revision > pinnedRevision) break;
       changeLog.shift();
       deltaBase = changeLog[0].revision - 1;
     }
@@ -267,10 +483,14 @@ function initializeDatabase(main, guid, timeZone, now, owner) {
   function setTimeZone(timeZone) {
     const next = calendarFor(timeZone);
     if (next.timeZone === calendar.timeZone) return false;
-    runChangeTransaction(() => {
+    const plan = views.planReprojection(next);
+    if (!plan) return false;
+    runChangeTransaction(change => {
+      plan.apply(change);
       saveSetting('timeZone', next.timeZone);
       return true;
     });
+    plan.commit();
     calendar = next;
     return true;
   }
@@ -354,41 +574,64 @@ function initializeDatabase(main, guid, timeZone, now, owner) {
       .map(row => JSON.parse(row.record));
   }
 
+  const readSyncBatch = prepareSyncReader(main);
+
+  function changesSince(fromRevision) {
+    const current = setting('revision', 0);
+    if (fromRevision === current) return [];
+    if (!Number.isSafeInteger(fromRevision) || fromRevision < deltaBase || fromRevision > current) return null;
+    return changeLog.filter(item => item.revision > fromRevision);
+  }
+
+  const db = {
+    deviceGuid: guid, get calendar() { return calendar; }, setting, saveSetting, setTimeZone,
+    get revision() { return revision; },
+    finishScan: (at = now()) => db.pruneDevices(at),
+    readSyncBatch, changesSince,
+    checkpoint() { main.exec('PRAGMA wal_checkpoint(TRUNCATE)'); },
+    close() { main.close(); }
+  };
+  const views = pluginDatabaseViews(main, m, db, { commitSource, indexDetail, runChangeTransaction, channelDetails });
+  Object.assign(db, views);
+  if (priorLocalGuid) db.retireDevice(priorLocalGuid);
+  return db;
+}
+
+function prepareSyncReader(connection) {
   const syncQueries = {
     settings: {
-      first: main.prepare("SELECT key, value FROM settings WHERE key <> 'revision' ORDER BY key LIMIT ?"),
-      next: main.prepare("SELECT key, value FROM settings WHERE key <> 'revision' AND key > ? ORDER BY key LIMIT ?"),
+      first: connection.prepare("SELECT key, value FROM settings WHERE key <> 'revision' ORDER BY key LIMIT ?"),
+      next: connection.prepare("SELECT key, value FROM settings WHERE key <> 'revision' AND key > ? ORDER BY key LIMIT ?"),
       row: r => [r.key, r.value], cursor: r => r.key
     },
     scan_progress: {
-      first: main.prepare('SELECT source, stamp, scanned_at FROM scan_progress ORDER BY source LIMIT ?'),
-      next: main.prepare('SELECT source, stamp, scanned_at FROM scan_progress WHERE source > ? ORDER BY source LIMIT ?'),
+      first: connection.prepare('SELECT source, stamp, scanned_at FROM scan_progress ORDER BY source LIMIT ?'),
+      next: connection.prepare('SELECT source, stamp, scanned_at FROM scan_progress WHERE source > ? ORDER BY source LIMIT ?'),
       row: r => [r.source, r.stamp, r.scanned_at], cursor: r => r.source
     },
     buckets: {
-      first: main.prepare('SELECT kind, day, at, project, provider, model, counters FROM buckets ORDER BY kind, day, at, project, provider, model LIMIT ?'),
-      next: main.prepare('SELECT kind, day, at, project, provider, model, counters FROM buckets WHERE (kind, day, at, project, provider, model) > (?, ?, ?, ?, ?, ?) ORDER BY kind, day, at, project, provider, model LIMIT ?'),
+      first: connection.prepare('SELECT kind, day, at, project, provider, model, counters FROM buckets ORDER BY kind, day, at, project, provider, model LIMIT ?'),
+      next: connection.prepare('SELECT kind, day, at, project, provider, model, counters FROM buckets WHERE (kind, day, at, project, provider, model) > (?, ?, ?, ?, ?, ?) ORDER BY kind, day, at, project, provider, model LIMIT ?'),
       row: r => [r.kind, r.day, r.at, r.project, r.provider, r.model, r.counters],
       cursor: r => [r.kind, r.day, r.at, r.project, r.provider, r.model]
     },
     seen: {
-      first: main.prepare('SELECT id, day FROM seen ORDER BY id LIMIT ?'),
-      next: main.prepare('SELECT id, day FROM seen WHERE id > ? ORDER BY id LIMIT ?'),
+      first: connection.prepare('SELECT id, day FROM seen ORDER BY id LIMIT ?'),
+      next: connection.prepare('SELECT id, day FROM seen WHERE id > ? ORDER BY id LIMIT ?'),
       row: r => [r.id, r.day], cursor: r => r.id
     },
     details: {
-      first: main.prepare('SELECT id, day, at, record FROM details ORDER BY id LIMIT ?'),
-      next: main.prepare('SELECT id, day, at, record FROM details WHERE id > ? ORDER BY id LIMIT ?'),
+      first: connection.prepare('SELECT id, day, at, record FROM details ORDER BY id LIMIT ?'),
+      next: connection.prepare('SELECT id, day, at, record FROM details WHERE id > ? ORDER BY id LIMIT ?'),
       row: r => [r.id, r.day, r.at, r.record], cursor: r => r.id
     },
     detail_channels: {
-      first: main.prepare('SELECT id, cwd, session, at FROM detail_channels ORDER BY id LIMIT ?'),
-      next: main.prepare('SELECT id, cwd, session, at FROM detail_channels WHERE id > ? ORDER BY id LIMIT ?'),
+      first: connection.prepare('SELECT id, cwd, session, at FROM detail_channels ORDER BY id LIMIT ?'),
+      next: connection.prepare('SELECT id, cwd, session, at FROM detail_channels WHERE id > ? ORDER BY id LIMIT ?'),
       row: r => [r.id, r.cwd, r.session, r.at], cursor: r => r.id
     }
   };
-
-  function readSyncBatch(table, cursor = null, limit = 500, maxBytes = MAX_SYNC_BATCH_BYTES) {
+  return function readSyncBatch(table, cursor = null, limit = 500, maxBytes = MAX_SYNC_BATCH_BYTES) {
     const query = syncQueries[table];
     if (!query) throw new Error('Unknown sync table');
     const fetched = cursor === null
@@ -408,22 +651,7 @@ function initializeDatabase(main, guid, timeZone, now, owner) {
       last = item;
     }
     return { rows, nextCursor: last ? query.cursor(last) : cursor, done: !truncated && fetched.length < limit };
-  }
-
-  function changesSince(fromRevision) {
-    const current = setting('revision', 0);
-    if (fromRevision === current) return [];
-    if (!Number.isSafeInteger(fromRevision) || fromRevision < deltaBase || fromRevision > current) return null;
-    return changeLog.filter(item => item.revision > fromRevision);
-  }
-
-  const db = {
-    deviceGuid: guid, get calendar() { return calendar; }, setting, saveSetting, setTimeZone,
-    finishScan: (at = now()) => db.pruneDevices(at),
-    readSyncBatch, changesSince,
-    close() { main.close(); }
   };
-  return Object.assign(db, pluginDatabaseViews(main, m, db, { commitSource, indexDetail, runChangeTransaction, channelDetails }));
 }
 
 function pluginDatabaseViews(main, m, db, ops) {
@@ -439,7 +667,59 @@ function pluginDatabaseViews(main, m, db, ops) {
   const pruneBuckets = main.prepare('DELETE FROM buckets WHERE kind=? AND day<? AND project>=? AND project<?');
   const pruneSeen = main.prepare('DELETE FROM seen WHERE day<? AND id>=? AND id<?');
   const pruneCursors = main.prepare('DELETE FROM scan_progress WHERE scanned_at<? AND source>=? AND source<?');
+  const retireBuckets = main.prepare('DELETE FROM buckets WHERE project>=? AND project<?');
+  const retireSeen = main.prepare('DELETE FROM seen WHERE id>=? AND id<?');
+  const retireDetails = main.prepare('DELETE FROM details WHERE id>=? AND id<?');
+  const retireCursors = main.prepare('DELETE FROM scan_progress WHERE source>=? AND source<?');
+  const deleteSetting = main.prepare('DELETE FROM settings WHERE key = ?');
+  const deviceBuckets = main.prepare('SELECT kind, day, at, project, provider, model FROM buckets WHERE project>=? AND project<?');
   const pruned = new Map();
+
+  function planReprojection(nextCalendar) {
+    const updates = [];
+    for (const [guid, source] of sources) {
+      if (source.timeZone === nextCalendar.timeZone) continue;
+      const projected = inStatisticsTimeZone(view(guid), nextCalendar);
+      if (!projected) return null;
+      updates.push({
+        guid,
+        nextSource: { ...source, timeZone: nextCalendar.timeZone },
+        days: projected.buckets(0),
+        hours: projected.buckets(1)
+      });
+    }
+    return {
+      apply(change) {
+        if (!updates.length) return;
+        const nextSources = Object.fromEntries(sources);
+        for (const { guid, nextSource, days, hours } of updates) {
+          const limits = range(guid);
+          const prefix = keyPrefix(guid);
+          for (const row of deviceBuckets.all(...limits)) {
+            const dims = [row.kind, row.day, row.at, row.project, row.provider, row.model];
+            m.deleteBucket.run(...dims);
+            change.deleteBuckets.push(dims);
+          }
+          for (const [kind, rows] of [[0, days], [1, hours]]) {
+            for (const row of rows) {
+              const encoded = JSON.stringify(row.counters);
+              const project = prefix + row.project;
+              m.saveBucket.run(kind, row.day, row.at, project, row.provider, row.model, encoded);
+              change.buckets.push([kind, row.day, row.at, project, row.provider, row.model, encoded]);
+            }
+          }
+          nextSources[guid] = nextSource;
+        }
+        db.saveSetting('sources', nextSources);
+      },
+      commit() {
+        for (const { guid, nextSource } of updates) {
+          sources.set(guid, nextSource);
+          pruned.delete(guid);
+        }
+      }
+    };
+  }
 
   function pruneDevices(at) {
     for (const [guid, source] of sources) {
@@ -481,23 +761,45 @@ function pluginDatabaseViews(main, m, db, ops) {
     if (!source) return;
     const prefix = keyPrefix(guid);
     const limits = range(guid);
-    const calendar = calendarFor(source.timeZone);
+    const currentSource = () => sources.get(guid) ?? source;
+    const currentCalendar = () => calendarFor(currentSource().timeZone);
     const rowValues = (kind, from) => buckets.all(kind, from, ...limits).map(({ project, counters, ...row }) => ({
       ...row, project: project.slice(prefix.length), counters: JSON.parse(counters)
     }));
     return {
-      deviceGuid: guid, calendar,
+      deviceGuid: guid,
+      get calendar() { return currentCalendar(); },
       sourceStamp: key => m.source.get(prefix + key)?.stamp,
       cursors: () => cursors.all(...limits).map(({ source, stamp }) => [source.slice(prefix.length), stamp]),
-      commitSource: (key, stamp, records, at) => ops.commitSource(key, stamp, records, at, prefix, calendar, source.platform),
+      commitSource: (key, stamp, records, at) => ops.commitSource(key, stamp, records, at, prefix, currentCalendar(), currentSource().platform),
       details: (from = 0) => details.all(from, ...limits).map(row => JSON.parse(row.record)),
       buckets: (kind, from = '') => rowValues(kind, from),
-      channelDetails: (cwd, sessions) => ops.channelDetails(normalizeComparePath(cwd, source.platform), sessions, prefix)
+      channelDetails: (cwd, sessions) => ops.channelDetails(normalizeComparePath(cwd, currentSource().platform), sessions, prefix)
     };
   }
 
+  function retireDevice(guid) {
+    if (!validInstallationId(guid) || !sources.has(guid)) return false;
+    const limits = range(guid);
+    const nextSources = Object.fromEntries([...sources].filter(([id]) => id !== guid));
+    ops.runChangeTransaction(change => {
+      retireBuckets.run(...limits);
+      retireSeen.run(...limits);
+      retireDetails.run(...limits);
+      retireCursors.run(...limits);
+      deleteSetting.run('published:' + guid);
+      deleteSetting.run('account:' + guid);
+      db.saveSetting('sources', nextSources);
+      change.retires.push(guid);
+      return true;
+    });
+    sources.delete(guid);
+    pruned.delete(guid);
+    return true;
+  }
+
   function importHistory(guid, filename, platform, dailyFile = path.join(path.dirname(filename), DAILY_DATABASE)) {
-    if (!lstatSync(filename, { throwIfNoEntry: false })) return false;
+    if (!lstatSync(filename, { throwIfNoEntry: false })?.isFile()) return false;
     if (db.setting(`imported:${guid}`)) return true;
     const old = openReadonlyDatabase(filename, 5000);
     let daily, unapplied;
@@ -582,7 +884,7 @@ function pluginDatabaseViews(main, m, db, ops) {
   }
 
   return {
-    register, view, importHistory, retainArchive, pruneDevices,
+    register, retireDevice, view, importHistory, retainArchive, pruneDevices, planReprojection,
     devices: () => [...sources.keys()],
     archiveRelays: guid => db.setting(`archiveRelays:${guid}`, {}),
     archived: () => archives.filter(guid => !db.setting(`imported:${guid}`)).map(guid => db.setting(`archive:${guid}`))

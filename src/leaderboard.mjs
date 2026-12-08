@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { sourceMessage } from './locales.mjs';
 import { createAvatarCache, githubLoginKey } from './leaderboard-avatars.mjs';
 import { createWindowViews } from './leaderboard-windows.mjs';
-import { HOUR_MS, RELEASE_VERSION_HEADER, TOKENS_LEADERBOARD } from './leaderboard_stats.mjs';
+import { HOUR_MS, loginConfirmationCode, RELEASE_VERSION_HEADER, TOKENS_LEADERBOARD } from './leaderboard_stats.mjs';
 
 const METHOD = 'tps.leaderboard';
 const SECRET = 'leaderboard-session';
@@ -38,6 +38,8 @@ export function startLeaderboard(orca, {
   };
   const windows = createWindowViews(viewOptions);
   const calendarWindows = createWindowViews({ ...viewOptions, mode: 'calendar' });
+  const secretName = base.origin === DEFAULT_ENDPOINT ? SECRET : SECRET + ':' + base.origin;
+  const accountCacheKey = base.origin === DEFAULT_ENDPOINT ? ACCOUNT_CACHE : ACCOUNT_CACHE + ':' + base.origin;
   const host = orca.host;
   const revocations = new Map();
   let token = '', login, username = '', accountId, banned = false, sessionProblem = '';
@@ -54,8 +56,8 @@ export function startLeaderboard(orca, {
 
   const ready = (async () => {
     const [account, saved] = await Promise.allSettled([
-      orca.storage.get(ACCOUNT_CACHE),
-      secretAvailable('secrets.get') ? host.call('secrets.get', { key: SECRET }) : undefined
+      orca.storage.get(accountCacheKey),
+      secretAvailable('secrets.get') ? host.call('secrets.get', { key: secretName }) : undefined
     ]);
     restoreCredentials(saved.value?.value);
     const cached = account.value;
@@ -71,9 +73,9 @@ export function startLeaderboard(orca, {
 
   function restoreCredentials(value) {
     if (typeof value !== 'string') return;
-    // Earlier installs stored the active token as a plain string in this same secret.
+    // Earlier installs stored the active token as a plain string; adopt it only for the default production origin.
     if (tokenPattern.test(value)) {
-      token = value;
+      if (base.origin === DEFAULT_ENDPOINT) token = value;
       return;
     }
     let saved;
@@ -103,13 +105,13 @@ export function startLeaderboard(orca, {
   function saveAccount() {
     const profile = username ? { origin: base.origin, session: sessionKey(token), username, lastSyncAt,
       ...(accountId === undefined ? {} : { accountId }) } : null;
-    accountWrite = accountWrite.then(() => orca.storage.set(ACCOUNT_CACHE, profile)).catch(() => {});
+    accountWrite = accountWrite.then(() => orca.storage.set(accountCacheKey, profile)).catch(() => {});
   }
 
   function persistCredentials() {
     const pending = [...revocations].map(([token, { expiresAt }]) => ({ token, expiresAt }));
     const operation = token || pending.length ? 'secrets.set' : 'secrets.delete';
-    const payload = { key: SECRET };
+    const payload = { key: secretName };
     if (operation === 'secrets.set') payload.value = JSON.stringify({ origin: base.origin, token, pending });
     credentialWrite = credentialWrite.then(async () => {
       if (!secretAvailable(operation)) {
@@ -232,10 +234,19 @@ export function startLeaderboard(orca, {
 
   function beginLogin() {
     const verifier = randomBytes(32).toString('base64url');
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
     const url = new URL('/auth/plugin/start', base);
-    url.searchParams.set('challenge', createHash('sha256').update(verifier).digest('base64url'));
-    login = { verifier, url: url.href, expiresAt: 0 };
-    return { loginUrl: login.url, interval: LOGIN_POLL, timeout: LOGIN_TIMEOUT };
+    url.searchParams.set('challenge', challenge);
+    const loginCode = loginConfirmationCode(challenge);
+    login = { verifier, url: url.href, loginCode, expiresAt: 0 };
+    return { loginUrl: login.url, loginCode, interval: LOGIN_POLL, timeout: LOGIN_TIMEOUT };
+  }
+
+  function queueRevocation(credential) {
+    if (!tokenPattern.test(credential ?? '')) return;
+    revocations.set(credential, { expiresAt: now().getTime() + SESSION_MAX_AGE, retryAt: 0 });
+    void persistCredentials();
+    revokeSessions();
   }
 
   async function pollLogin(days) {
@@ -248,11 +259,25 @@ export function startLeaderboard(orca, {
       return { code: 'login_expired' };
     }
     const result = await request('/api/auth/plugin/poll', { auth: false, body: { verifier: attempt.verifier } });
-    if (attempt !== login) return { code: 'login_expired' };
+    if (attempt !== login) {
+      if (tokenPattern.test(result.token ?? '')) queueRevocation(result.token);
+      return { code: 'login_expired' };
+    }
     if (tokenPattern.test(result.token ?? '')) {
       login = undefined;
       await saveToken(result.token);
-      if (token !== result.token || lifetime.signal.aborted) return { code: 'login_expired' };
+      if (token !== result.token || lifetime.signal.aborted) {
+        queueRevocation(result.token);
+        return { code: 'login_expired' };
+      }
+      if (host && credentialStorageFailed) {
+        revocations.set(result.token, { expiresAt: now().getTime() + SESSION_MAX_AGE, retryAt: Infinity });
+        await saveToken('');
+        const pending = revocations.get(result.token);
+        if (pending) pending.retryAt = 0;
+        revokeSessions();
+        return { code: 'storage_failed', ...panelState(days) };
+      }
       if (validUsername(result.username)) rememberUsername(result.username);
       void request('/api/auth/plugin/poll', { auth: false, body: { verifier: attempt.verifier, received: true } });
       return { code: 'signed_in', ...panelState(days) };

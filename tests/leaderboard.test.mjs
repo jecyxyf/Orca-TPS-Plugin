@@ -21,7 +21,11 @@ const ORIGIN = 'http://127.0.0.1:8787';
 const TODAY = '2026-11-18';
 const START = leaderboardDayStart(TODAY);
 const SESSION_SECRET = 'leaderboard-session';
-const savedToken = secrets => JSON.parse(secrets.get(SESSION_SECRET) ?? '{}').token;
+const secretKeyFor = endpoint => {
+  const origin = new URL(endpoint).origin;
+  return origin === 'https://itps8.com' ? SESSION_SECRET : SESSION_SECRET + ':' + origin;
+};
+const savedToken = (secrets, key = SESSION_SECRET) => JSON.parse(secrets.get(key) ?? '{}').token;
 
 async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVersion } = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), 'tps-board-test-'));
@@ -93,16 +97,27 @@ async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVe
       cookie: complete.headers.getSetCookie().find(value => value.startsWith('orca_admin='))?.split(';')[0]
     };
   }
-  async function authorizePlugin(link, githubName) {
+  async function authorizePlugin(link, githubName, expectedCode) {
     const linkUrl = new URL(link);
     assert.equal(linkUrl.origin, endpoint);
     const start = await call(linkUrl.pathname + linkUrl.search);
-    assert.equal(start.status, 303);
-    const target = new URL(start.headers.get('location'));
+    assert.equal(start.status, 200);
+    const html = await start.text();
+    if (expectedCode) assert.ok(html.includes(expectedCode), 'confirm page must display the matching code');
+    const state = /name="state" value="([^"]+)"/.exec(html)?.[1];
+    assert.ok(state, 'confirm page must carry the login state');
+    const cookie = start.headers.getSetCookie()[0].split(';')[0];
+    // Callback before explicit POST confirmation must be rejected.
+    const prematureCallback = '/auth/github/callback?' + new URLSearchParams({ code: githubName, state });
+    assert.equal((await call(prematureCallback, { headers: { cookie } })).status, 400);
+    // Cross-origin confirmation POST must be rejected.
+    assert.equal((await form('/auth/plugin/confirm', cookie, { state, action: 'confirm' }, 'https://evil.example')).status, 403);
+    const confirmed = await form('/auth/plugin/confirm', cookie, { state, action: 'confirm' });
+    assert.equal(confirmed.status, 303);
+    const target = new URL(confirmed.headers.get('location'));
     assert.equal(target.origin, 'https://github.com');
     assert.equal(target.searchParams.get('code_challenge_method'), 'S256');
     assert.equal(target.searchParams.get('redirect_uri'), ORIGIN + '/auth/github/callback');
-    const cookie = start.headers.getSetCookie()[0].split(';')[0];
     const callback = '/auth/github/callback?' + new URLSearchParams({ code: githubName, state: target.searchParams.get('state') });
     assert.equal((await call(callback)).status, 400);
     const result = await call(callback, { headers: { cookie } });
@@ -208,6 +223,8 @@ test('rate limits use the visitor IP only when the connection comes from a trust
 
   for (let i = 0; i < 240; i++) assert.equal(await request(proxyIp, '2001:db8::1'), 200);
   assert.equal(await request(proxyIp, '2001:0DB8:0:0:0:0:0:1'), 429, 'equivalent spellings share a limit');
+  assert.equal(await request(proxyIp, '2001:db8::2'), 429, 'addresses in the same IPv6 /64 share a limit');
+  assert.equal(await request(proxyIp, '2001:db8:0:1::1'), 200, 'another IPv6 /64 has a separate limit');
   assert.equal(await request(proxyIp, '192.0.2.10'), 200, 'another visitor on the same proxy has a separate limit');
   assert.equal(await request('::ffff:172.18.0.1', '2001:db8::1'), 429, 'a mapped proxy address uses the same visitor limit');
   assert.equal(await request('::ffff:127.0.0.1', '2001:db8::1'), 429, 'loopback proxies still use the visitor limit');
@@ -226,7 +243,8 @@ test('normal clients sharing one exit keep their upload and download allowances'
   const store = { session: digest => accounts.get(digest) };
   const clients = Array.from({ length: 10 }, (_, id) => ({ id: id + 1, token: String(id).repeat(43) }));
   const accounts = new Map(clients.map(({ id, token }) => [createHash('sha256').update(token).digest('hex'), { id }]));
-  const server = createLeaderboardServer({ store, baseUrl: ORIGIN, now: () => START, tokensJobs });
+  let clock = START;
+  const server = createLeaderboardServer({ store, baseUrl: ORIGIN, now: () => clock, tokensJobs });
   function request(path, token) {
     return new Promise(resolve => {
       const req = Readable.from([Buffer.from('{}')]);
@@ -237,14 +255,144 @@ test('normal clients sharing one exit keep their upload and download allowances'
     });
   }
   for (let i = 0; i < clients.length; i++) assert.equal(await request('config'), 200);
-  for (let round = 0; round < 20; round++) for (const { token } of clients) {
-    assert.equal(await request('snapshot'), 200);
-    assert.equal(await request('packets', token), 202);
+  for (let round = 0; round < 20; round++) {
+    for (const { token } of clients) {
+      assert.equal(await request('snapshot'), 200);
+      assert.equal(await request('packets', token), 202);
+    }
+    clock += 3000;
   }
-  for (let packet = 20; packet < 336; packet++) assert.equal(await request('packets', clients[0].token), 202);
+  for (let packet = 20; packet < 336; packet++) {
+    if (packet % 64 === 0) clock += 3000;
+    assert.equal(await request('packets', clients[0].token), 202);
+  }
   assert.equal(await request('packets', clients[0].token), 202);
   assert.equal(await request('packets', clients[1].token), 202);
   assert.equal(await request('snapshot'), 200);
+});
+
+test('rate-limits packet uploads per account with burst and minute caps without blocking other accounts', async () => {
+  const tokensJobs = { intervals: { uploadMs: 3000 }, snapshot: () => new Uint8Array([123, 125]), receive: async () => true };
+  const clients = [
+    { id: 1, token: 'a'.repeat(43) },
+    { id: 2, token: 'b'.repeat(43) }
+  ];
+  const accounts = new Map(clients.map(({ id, token }) => [createHash('sha256').update(token).digest('hex'), { id }]));
+  const store = { session: digest => accounts.get(digest) };
+  let clock = START;
+  const server = createLeaderboardServer({ store, baseUrl: ORIGIN, now: () => clock, tokensJobs });
+  function upload(token) {
+    return new Promise(resolve => {
+      const req = Readable.from([Buffer.from('{}')]);
+      Object.assign(req, { method: 'POST', url: '/api/tokens-manager/packets',
+        socket: { remoteAddress: '192.0.2.10' }, headers: { authorization: 'Bearer ' + token } });
+      let code;
+      server.emit('request', req, { setHeader() {}, writeHead(value) { code = value; }, end() { resolve(code); } });
+    });
+  }
+  // 3-second burst cap (128 per account).
+  for (let i = 0; i < 128; i++) assert.equal(await upload(clients[0].token), 202);
+  assert.equal(await upload(clients[0].token), 429);
+  assert.equal(await upload(clients[1].token), 202);
+
+  // Minute cap (1500 per account across 3-second slots within the same minute).
+  let sent = 128;
+  while (sent < 1500) {
+    clock += 3000;
+    const chunk = Math.min(128, 1500 - sent);
+    for (let i = 0; i < chunk; i++) assert.equal(await upload(clients[0].token), 202);
+    sent += chunk;
+  }
+  clock += 3000;
+  assert.equal(await upload(clients[0].token), 429);
+  assert.equal(await upload(clients[1].token), 202);
+});
+
+test('rate-limits login start endpoints per IP independently of login polling', async () => {
+  const store = { session: () => null, administrator: () => null };
+  const server = createLeaderboardServer({
+    store, baseUrl: ORIGIN, clientId: 'id', clientSecret: 'secret', now: () => START
+  });
+  function hit(method, url, remoteAddress, body) {
+    return new Promise(resolve => {
+      const req = Readable.from(body ? [Buffer.from(body)] : []);
+      Object.assign(req, { method, url, socket: { remoteAddress }, headers: {} });
+      let code;
+      server.emit('request', req, { setHeader() {}, writeHead(value) { code = value; }, end() { resolve(code); } });
+    });
+  }
+  for (let i = 0; i < 20; i++) {
+    const challenge = String(i).padStart(43, 'c');
+    assert.equal(await hit('GET', '/auth/plugin/start?challenge=' + challenge, '192.0.2.50'), 200);
+  }
+  assert.equal(await hit('GET', '/auth/plugin/start?challenge=' + 'z'.repeat(43), '192.0.2.50'), 429);
+  assert.equal(await hit('GET', '/auth/plugin/start?challenge=' + 'y'.repeat(43), '192.0.2.51'), 200);
+  assert.equal(await hit('POST', '/api/auth/plugin/poll', '192.0.2.50', JSON.stringify({ verifier: 'v'.repeat(43) })), 202);
+});
+
+test('plugin login confirmation supports canceling and frees pending slots after completion', async t => {
+  const api = await fixture(t);
+  const verifier = 'v'.repeat(43);
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  const start = await api.call('/auth/plugin/start?challenge=' + challenge);
+  assert.equal(start.status, 200);
+  const html = await start.text();
+  const state = /name="state" value="([^"]+)"/.exec(html)?.[1];
+  const cookie = start.headers.getSetCookie()[0].split(';')[0];
+  const canceled = await api.form('/auth/plugin/confirm', cookie, { state, action: 'cancel' });
+  assert.equal(canceled.status, 200);
+  const polled = await api.call('/api/auth/plugin/poll', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ verifier })
+  });
+  assert.equal(polled.status, 410);
+  assert.equal((await polled.json()).code, 'login_denied');
+  // Re-opening the same finished challenge is rejected.
+  assert.equal((await api.call('/auth/plugin/start?challenge=' + challenge)).status, 409);
+});
+
+test('caps active sessions per account and maps overload outcomes to 429 and 503', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'tps-store-cap-'));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const store = openLeaderboardStore(path.join(directory, 'state.bin'));
+  const tokens = [];
+  for (let i = 0; i < 25; i++) {
+    const token = String(i).padStart(43, 't');
+    const hash = createHash('sha256').update(token).digest('hex');
+    assert.equal(store.issueSession({ id: 7, login: 'alice' }, hash, 'plugin', START + 1000 + i, START), true);
+    tokens.push({ token, hash });
+  }
+  for (let i = 0; i < 5; i++) assert.equal(store.session(tokens[i].hash, 'plugin', START), undefined);
+  for (let i = 5; i < 25; i++) assert.equal(store.session(tokens[i].hash, 'plugin', START)?.username, 'alice');
+
+  let nextOutcome = 'busy';
+  const server = createLeaderboardServer({
+    store, baseUrl: ORIGIN, now: () => START,
+    tokensJobs: { intervals: { publishMs: 3000 }, snapshot: () => new Uint8Array([123, 125]), receive: async () => nextOutcome }
+  });
+  function sendPacket(token) {
+    return new Promise(resolve => {
+      const req = Readable.from([Buffer.from('{}')]);
+      Object.assign(req, { method: 'POST', url: '/api/tokens-manager/packets',
+        socket: { remoteAddress: '192.0.2.10' }, headers: { authorization: 'Bearer ' + token } });
+      let status, retryAfter, body = '';
+      server.emit('request', req, {
+        setHeader(name, value) { if (name.toLowerCase() === 'retry-after') retryAfter = value; },
+        writeHead(code) { status = code; },
+        end(chunk) { if (chunk) body += chunk; resolve({ status, retryAfter, body: JSON.parse(body) }); }
+      });
+    });
+  }
+  const activeToken = tokens.at(-1).token;
+  const busyRes = await sendPacket(activeToken);
+  assert.equal(busyRes.status, 503);
+  assert.equal(busyRes.body.code, 'unavailable');
+  assert.equal(busyRes.retryAfter, '3');
+
+  nextOutcome = 'rate_limited';
+  const limitedRes = await sendPacket(activeToken);
+  assert.equal(limitedRes.status, 429);
+  assert.equal(limitedRes.body.code, 'rate_limited');
+  assert.ok(Number(limitedRes.retryAfter) >= 1);
 });
 
 test('viewer receives every rolling window and the speed board in one download and retains it on failure', async t => {
@@ -423,7 +571,8 @@ test('the ranking switch defaults to off, makes no idle network calls, and stays
 
   await setEnabled(false);
   const login = await run('login');
-  await api.authorizePlugin(login.loginUrl, 'alice');
+  assert.match(login.loginCode, /^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/);
+  await api.authorizePlugin(login.loginUrl, 'alice', login.loginCode);
   const signedIn = await run('poll');
   assert.equal(signedIn.code, 'signed_in');
   assert.equal((await run('sync')).code, 'sync_queued');
@@ -567,7 +716,7 @@ test('a non-JSON 401 clears the saved session and stops account retries', async 
     storage: { get: async () => undefined, set: async () => {} },
     grantedCapabilities: ['secrets:own'],
     host: { has: () => true, call: async method => {
-      if (method === 'secrets.get') return { value: token };
+      if (method === 'secrets.get') return { value: JSON.stringify({ origin: ORIGIN, token }) };
       if (method === 'secrets.delete') deleted = true;
     } },
     panels: { handle(_, fn) { handler = fn; return { dispose() {} }; } }
@@ -599,7 +748,7 @@ test('manager resumes a lifted ban and reports an expired session to the panel',
   const stop = startLeaderboard({
     storage: { get: async () => undefined, set: async () => {} },
     grantedCapabilities: ['secrets:own'],
-    host: { has: () => true, call: async () => ({ value: token }) },
+    host: { has: () => true, call: async () => ({ value: JSON.stringify({ origin: ORIGIN, token }) }) },
     panels: { handle(_, fn) { handler = fn; return { dispose() {} }; } }
   }, {
     endpoint: ORIGIN, now: () => new Date(clock),
@@ -708,7 +857,8 @@ test('login retries a lost authorization response and logout does not wait for t
 test('an offline logout survives a restart and revokes only the old session', { timeout: 8000 }, async t => {
   const api = await fixture(t);
   const oldToken = await api.login();
-  const storage = new Map(), secrets = new Map([[SESSION_SECRET, oldToken]]);
+  const secretKey = secretKeyFor(api.endpoint);
+  const storage = new Map(), secrets = new Map([[secretKey, JSON.stringify({ origin: new URL(api.endpoint).origin, token: oldToken })]]);
   let handle, offline = true, attempts = 0;
   const orca = {
     storage: { get: async key => storage.get(key), set: async (key, value) => storage.set(key, value) },
@@ -740,7 +890,7 @@ test('an offline logout survives a restart and revokes only the old session', { 
   const signedOut = await run('logout');
   assert.equal(signedOut.signedIn, false);
   assert.equal(signedOut.logoutPending, true);
-  assert.ok(!savedToken(secrets));
+  assert.ok(!savedToken(secrets, secretKey));
   assert.ok([...secrets.values()].some(value => value.includes(oldToken)), 'pending token is kept in encrypted storage');
   assert.ok(!JSON.stringify([...storage]).includes(oldToken), 'plain storage never holds the token');
   stop();
@@ -753,7 +903,7 @@ test('an offline logout survives a restart and revokes only the old session', { 
 
   await api.authorizePlugin((await run('login')).loginUrl, 'bob');
   assert.equal((await run('poll')).board.username, 'bob');
-  const newToken = savedToken(secrets);
+  const newToken = savedToken(secrets, secretKey);
   assert.ok(newToken && newToken !== oldToken);
   offline = false;
   api.advance(16_000);
@@ -762,7 +912,123 @@ test('an offline logout survives a restart and revokes only the old session', { 
   assert.equal((await run('session')).logoutPending, false);
   assert.equal((await api.get(oldToken, '/api/tokens-manager/account')).status, 401);
   assert.equal((await api.get(newToken, '/api/tokens-manager/account')).status, 200);
-  assert.equal(savedToken(secrets), newToken);
-  assert.ok(!secrets.get(SESSION_SECRET).includes(oldToken));
+  assert.equal(savedToken(secrets, secretKey), newToken);
+  assert.ok(!secrets.get(secretKey).includes(oldToken));
+});
+
+test('secrets are isolated per server origin and legacy plain-string tokens only apply to production', async t => {
+  const prodToken = 'p'.repeat(43);
+  const secrets = new Map([[SESSION_SECRET, prodToken]]);
+  const sentAuth = [];
+  const makeOrca = () => {
+    let handler;
+    return {
+      orca: {
+        storage: { get: async () => undefined, set: async () => {} },
+        grantedCapabilities: ['secrets:own'],
+        host: {
+          has: () => true,
+          call: async (method, { key, value }) => {
+            if (method === 'secrets.get') return { value: secrets.get(key) };
+            if (method === 'secrets.set') secrets.set(key, value);
+            if (method === 'secrets.delete') secrets.delete(key);
+          }
+        },
+        panels: { handle(_, fn) { handler = fn; return { dispose() {} }; } }
+      },
+      run: action => handler({ action })
+    };
+  };
+
+  // Non-production endpoint must NOT adopt the legacy plain-string production token.
+  const testHost = makeOrca();
+  const stopTest = startLeaderboard(testHost.orca, {
+    endpoint: 'https://test.itps8.com', now: () => new Date(START), manager: managerClient(),
+    async fetcher(url, options) {
+      if (options?.headers?.Authorization) sentAuth.push([url.origin, options.headers.Authorization]);
+      return Response.json({ accountId: 1, username: 'alice', banned: false });
+    }
+  });
+  t.after(stopTest);
+  assert.equal((await testHost.run('session')).signedIn, false);
+  assert.deepEqual(sentAuth, []);
+  await stopTest();
+
+  // Production endpoint DOES adopt the legacy plain-string token and keeps it untouched when test server signs in/out.
+  const prodHost = makeOrca();
+  const stopProd = startLeaderboard(prodHost.orca, {
+    endpoint: 'https://itps8.com', now: () => new Date(START), manager: managerClient(),
+    async fetcher() { return Response.json({ accountId: 1, username: 'alice', banned: false }); }
+  });
+  t.after(stopProd);
+  assert.equal((await prodHost.run('session')).signedIn, true);
+  await stopProd();
+});
+
+test('canceling an in-flight login poll or failing secret storage revokes the issued session', async t => {
+  const api = await fixture(t);
+  let handle, releasePoll, pollStarted, deliveredToken, failSave = false, sawAck = false;
+  const pollWait = new Promise(resolve => { pollStarted = resolve; });
+  const pollGate = new Promise(resolve => { releasePoll = resolve; });
+  const stop = startLeaderboard({
+    storage: { get: async () => undefined, set: async () => {} },
+    grantedCapabilities: ['secrets:own'],
+    host: {
+      has: () => true,
+      call: async method => {
+        if (method === 'secrets.set' && failSave) throw new Error('keychain locked');
+        return {};
+      }
+    },
+    panels: { handle(_, fn) { handle = fn; return { dispose() {} }; } }
+  }, {
+    endpoint: api.endpoint, now: () => new Date(api.clock()), manager: managerClient(),
+    async fetcher(url, options) {
+      if (url.pathname === '/api/auth/plugin/poll') {
+        const body = JSON.parse(options.body);
+        if (body.received) sawAck = true;
+        else if (pollStarted) {
+          const trigger = pollStarted;
+          pollStarted = null;
+          trigger();
+          await pollGate;
+        }
+      }
+      const res = await fetch(url, options);
+      if (url.pathname === '/api/auth/plugin/poll' && res.status === 200) {
+        const clone = res.clone();
+        const data = await clone.json();
+        if (data.token) deliveredToken = data.token;
+      }
+      return res;
+    }
+  });
+  t.after(() => { releasePoll(); stop(); });
+
+  // Case 1: cancel while poll is in flight -> server-issued token is revoked.
+  const first = await handle({ action: 'login' });
+  await api.authorizePlugin(first.loginUrl, 'alice', first.loginCode);
+  const inFlight = handle({ action: 'poll' });
+  await pollWait;
+  await handle({ action: 'cancel', loginUrl: first.loginUrl });
+  releasePoll();
+  assert.equal((await inFlight).code, 'login_expired');
+  assert.ok(deliveredToken);
+  for (let i = 0; i < 30 && (await api.get(deliveredToken)).status !== 401; i++) await delay(20);
+  assert.equal((await api.get(deliveredToken)).status, 401, 'canceled in-flight login token must be revoked');
+
+  // Case 2: secret storage failure during login -> returns storage_failed, does not ack, and revokes token.
+  deliveredToken = undefined;
+  sawAck = false;
+  failSave = true;
+  const second = await handle({ action: 'login' });
+  await api.authorizePlugin(second.loginUrl, 'bob', second.loginCode);
+  const failed = await handle({ action: 'poll' });
+  assert.equal(failed.code, 'storage_failed');
+  assert.equal(failed.signedIn, false);
+  assert.equal(sawAck, false, 'must not acknowledge receipt when saving credentials failed');
+  assert.ok(deliveredToken);
+  for (let i = 0; i < 30 && (await api.get(deliveredToken)).status !== 401; i++) await delay(20);
+  assert.equal((await api.get(deliveredToken)).status, 401, 'unsaved login token must be revoked');
 });
 

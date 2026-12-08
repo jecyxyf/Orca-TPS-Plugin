@@ -306,5 +306,7 @@
   "pose-idle": "Keucht",
   "pose-flat": "Flachlinie",
   "remote-sync-label": "Remote-DB-Sync",
-  "remote-sync-tip": "Synchronisiert die lokale Datenbank bei Aktivierung mit verbundenen SSH-Hosts. Aus beeinträchtigt das lokale Sammeln nicht."
+  "remote-sync-tip": "Synchronisiert die lokale Datenbank bei Aktivierung mit verbundenen SSH-Hosts. Aus beeinträchtigt das lokale Sammeln nicht.",
+  "login-confirm-code": "Bestätigungscode:",
+  "session-save-failed": "Die Anmeldesitzung konnte nicht gespeichert werden. Bitte später erneut versuchen."
 }

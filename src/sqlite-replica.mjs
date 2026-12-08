@@ -1,6 +1,6 @@
 import { zstdCompressSync } from 'node:zlib';
 import { transferId } from './collection-transport.mjs';
-import { SYNC_TABLES } from './database.mjs';
+import { PluginDatabaseReinitialized, SYNC_TABLES } from './database.mjs';
 
 const DEFAULT_BATCH_ROWS = 500;
 const MAX_DELTA_BATCH_ROWS = 500;
@@ -10,7 +10,8 @@ const compress = value => zstdCompressSync(Buffer.from(JSON.stringify(value))).t
 function countChangeRows(change) {
   return (change.settings?.length ?? 0) + (change.scan_progress?.length ?? 0) + (change.seen?.length ?? 0) +
     (change.details?.length ?? 0) + (change.detail_channels?.length ?? 0) +
-    (change.buckets?.length ?? 0) + (change.deleteBuckets?.length ?? 0) + (change.prunes?.length ?? 0);
+    (change.buckets?.length ?? 0) + (change.deleteBuckets?.length ?? 0) +
+    (change.prunes?.length ?? 0) + (change.retires?.length ?? 0);
 }
 
 function splitDeltaBatches(changes, maxRows = MAX_DELTA_BATCH_ROWS, maxBytes = MAX_DELTA_BATCH_BYTES) {
@@ -34,7 +35,7 @@ function splitDeltaBatches(changes, maxRows = MAX_DELTA_BATCH_ROWS, maxBytes = M
 }
 
 export function createReplicaSync({
-  db, targets, onError = () => {}, every = 3000, batchSize = DEFAULT_BATCH_ROWS,
+  db, targets, enabled = () => true, onError = () => {}, every = 3000, batchSize = DEFAULT_BATCH_ROWS,
   send = (collector, method, data) => collector.request(method, data)
 }) {
   const states = new Map();
@@ -45,52 +46,91 @@ export function createReplicaSync({
     return states.get(id);
   };
 
-  async function syncFull(collector, owner, mode, { baseRevision, startCursor = null, reset = false }) {
-    const key = transferId();
-    const begun = await send(collector, 'replicaBegin', { key, owner, mode, baseRevision, reset });
-    if (begun?.alreadyReady) return begun.revision;
+  function checkSync(generation) {
+    abort.signal.throwIfAborted();
+    if (!enabled()) throw new Error('Remote database sync is disabled');
+    db.ensureCurrent(generation);
+  }
+
+  async function syncFull(collector, owner, mode, {
+    generation, startCursor = null, reset = false, overrideBaseRevision = null, replace = false
+  }) {
+    checkSync(generation);
+    const snapshot = db.openSyncSnapshot(generation);
     try {
-      const startIndex = startCursor?.table ? Math.max(0, SYNC_TABLES.indexOf(startCursor.table)) : 0;
-      for (let index = startIndex; index < SYNC_TABLES.length; index++) {
-        const table = SYNC_TABLES[index];
-        let cursor = index === startIndex && startCursor?.table === table ? startCursor.cursor ?? null : null;
-        while (true) {
-          abort.signal.throwIfAborted();
-          const { rows, nextCursor, done } = db.readSyncBatch(table, cursor, batchSize);
-          const resumeCursor = done
-            ? (index + 1 < SYNC_TABLES.length ? { table: SYNC_TABLES[index + 1], cursor: null } : { table, cursor: nextCursor, done: true })
-            : { table, cursor: nextCursor };
-          if (rows.length) {
-            await send(collector, 'replicaBatch', {
-              key, table, data: compress(rows),
-              ...(mode === 'create' ? { nextCursor: resumeCursor } : {})
-            });
-          } else if (mode === 'create' && done && index + 1 < SYNC_TABLES.length) {
-            await send(collector, 'replicaBatch', { key, table, data: compress([]), nextCursor: resumeCursor });
-          }
-          if (done) break;
-          cursor = nextCursor;
-        }
+      const { dbGeneration } = snapshot;
+      // Resume an interrupted create whenever the primary still retains deltas from syncBase to this snapshot.
+      const allResumeChanges = !reset && overrideBaseRevision !== null && overrideBaseRevision <= snapshot.revision
+        ? db.changesSince(overrideBaseRevision)
+        : null;
+      const resuming = allResumeChanges !== null;
+      const effectiveReset = !resuming;
+      let effectiveCursor = resuming ? startCursor : null;
+      let resumeDelta = resuming ? allResumeChanges.filter(change => change.revision <= snapshot.revision) : [];
+      const baseRevision = snapshot.revision;
+      const key = transferId();
+      const begun = await send(collector, 'replicaBegin', {
+        key, owner, dbGeneration, mode, baseRevision, reset: effectiveReset, ...(replace ? { replace: true } : {})
+      });
+      if (begun?.alreadyReady) return begun.revision;
+      if (begun?.reset) {
+        effectiveCursor = null;
+        resumeDelta = [];
       }
-      abort.signal.throwIfAborted();
-      const finished = await send(collector, 'replicaEnd', { key, revision: baseRevision });
-      return finished?.revision ?? baseRevision;
-    } catch (error) {
-      await send(collector, 'replicaEnd', { key, abort: true }).catch(() => {});
-      throw error;
+      try {
+        const startIndex = effectiveCursor?.done ? SYNC_TABLES.length
+          : effectiveCursor?.table ? Math.max(0, SYNC_TABLES.indexOf(effectiveCursor.table)) : 0;
+        for (let index = startIndex; index < SYNC_TABLES.length; index++) {
+          const table = SYNC_TABLES[index];
+          let cursor = index === startIndex && effectiveCursor?.table === table ? effectiveCursor.cursor ?? null : null;
+          while (true) {
+            checkSync(generation);
+            const { rows, nextCursor, done } = snapshot.readSyncBatch(table, cursor, batchSize);
+            const resumeCursor = done
+              ? (index + 1 < SYNC_TABLES.length ? { table: SYNC_TABLES[index + 1], cursor: null } : { table, cursor: nextCursor, done: true })
+              : { table, cursor: nextCursor };
+            if (rows.length) {
+              await send(collector, 'replicaBatch', {
+                key, table, data: compress(rows),
+                ...(mode === 'create' ? { nextCursor: resumeCursor } : {})
+              });
+            } else if (mode === 'create' && done && index + 1 < SYNC_TABLES.length) {
+              await send(collector, 'replicaBatch', { key, table, data: compress([]), nextCursor: resumeCursor });
+            }
+            if (done) break;
+            cursor = nextCursor;
+          }
+        }
+        snapshot.close();
+        if (resumeDelta.length) {
+          for (const batch of splitDeltaBatches(resumeDelta, batchSize)) {
+            checkSync(generation);
+            await send(collector, 'replicaBatch', { key, delta: true, data: compress(batch) });
+          }
+        }
+        checkSync(generation);
+        const finished = await send(collector, 'replicaEnd', { key, revision: baseRevision });
+        return finished?.revision ?? baseRevision;
+      } catch (error) {
+        await send(collector, 'replicaEnd', { key, abort: true }).catch(() => {});
+        throw error;
+      }
+    } finally {
+      snapshot.close();
     }
   }
 
-  async function syncDelta(collector, owner, changes) {
+  async function syncDelta(collector, owner, dbGeneration, baseRevision, changes, generation) {
     if (!changes.length) return;
+    checkSync(generation);
     const key = transferId();
-    await send(collector, 'replicaBegin', { key, owner, mode: 'delta' });
+    await send(collector, 'replicaBegin', { key, owner, dbGeneration, mode: 'delta', baseRevision });
     try {
       for (const batch of splitDeltaBatches(changes, batchSize)) {
-        abort.signal.throwIfAborted();
+        checkSync(generation);
         await send(collector, 'replicaBatch', { key, delta: true, data: compress(batch) });
       }
-      abort.signal.throwIfAborted();
+      checkSync(generation);
       const targetRevision = changes.at(-1).revision;
       await send(collector, 'replicaEnd', { key, revision: targetRevision });
       return targetRevision;
@@ -102,40 +142,53 @@ export function createReplicaSync({
 
   async function syncTarget({ id, collector }) {
     const state = stateFor(id);
+    const generation = db.generation;
     try {
+      checkSync(generation);
       const owner = db.setting('primaryId');
-      if (typeof owner !== 'string' || !owner) return;
+      const dbGeneration = db.setting('generation');
+      if (typeof owner !== 'string' || !owner || typeof dbGeneration !== 'string' || !dbGeneration) return;
       const remote = await send(collector, 'replicaStatus', { owner });
-      abort.signal.throwIfAborted();
-      let syncedRevision = remote.exists && remote.syncCursor === null ? remote.revision : -1;
+      checkSync(generation);
+      const generationMatches = remote.generation === dbGeneration;
+      let syncedRevision = remote.exists && remote.syncCursor === null && generationMatches ? remote.revision : -1;
 
       if (!remote.exists || remote.syncCursor !== null) {
         const localRevision = db.setting('revision', 0);
-        const canResume = remote.exists && remote.syncCursor !== null &&
-          Number.isSafeInteger(remote.syncBase) && db.changesSince(remote.syncBase) !== null;
-        const baseRevision = canResume ? remote.syncBase : localRevision;
+        const canResume = remote.exists && remote.syncCursor !== null && generationMatches &&
+          Number.isSafeInteger(remote.syncBase) && remote.syncBase <= localRevision &&
+          db.changesSince(remote.syncBase) !== null;
         syncedRevision = await syncFull(collector, owner, 'create', {
-          baseRevision,
+          generation,
           startCursor: canResume ? remote.syncCursor : null,
-          reset: !canResume
+          reset: !canResume,
+          overrideBaseRevision: canResume ? remote.syncBase : null
         });
+      } else if (!generationMatches) {
+        // Remote holds a completed replica from a previous primary generation; rebuild into a stage file
+        // so the existing readable replica remains intact if the transfer is interrupted.
+        syncedRevision = await syncFull(collector, owner, 'stage', { generation });
+      } else if (syncedRevision > db.setting('revision', 0)) {
+        // Remote revision is ahead of the primary in the same generation; replace it via a staged rebuild.
+        syncedRevision = await syncFull(collector, owner, 'stage', { generation, replace: true });
       }
 
       // Catch up any new revisions committed while seeding or since the last check.
+      checkSync(generation);
       const latestRevision = db.setting('revision', 0);
       if (syncedRevision < latestRevision) {
         const changes = db.changesSince(syncedRevision);
         if (changes !== null) {
-          await syncDelta(collector, owner, changes);
+          await syncDelta(collector, owner, dbGeneration, syncedRevision, changes, generation);
         } else {
-          const baseRevision = db.setting('revision', 0);
-          const stagedRevision = await syncFull(collector, owner, 'stage', { baseRevision });
+          const stagedRevision = await syncFull(collector, owner, 'stage', { generation });
+          checkSync(generation);
           const tail = db.changesSince(stagedRevision);
-          if (tail?.length) await syncDelta(collector, owner, tail);
+          if (tail?.length) await syncDelta(collector, owner, dbGeneration, stagedRevision, tail, generation);
         }
       }
     } catch (error) {
-      if (!abort.signal.aborted) onError(id, error);
+      if (!abort.signal.aborted && enabled() && !(error instanceof PluginDatabaseReinitialized)) onError(id, error);
     } finally {
       state.busy = false;
     }

@@ -28,11 +28,27 @@ input{border:1px solid var(--line);background:white;color:var(--ink);min-width:0
 .account-table{min-width:510px}.ban-reason{max-width:18rem;overflow-wrap:anywhere}.ban-form{display:flex;justify-content:flex-end;align-items:center;gap:.4rem}
 .ban-form input{width:9rem}
 .empty{padding:.8rem 0}
+.confirm-code{display:inline-block;font:700 1.6rem/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.14em;padding:.55rem .9rem;background:white;border:2px solid var(--accent);border-radius:6px;margin:.6rem 0}
+.confirm-actions{display:flex;gap:.65rem;flex-wrap:wrap;margin-top:1rem}
 </style><main>${content}</main><script src="/admin/local-time.js" defer></script></html>`;
 }
 
 export function pluginLoginResult(message) {
   return layout(`<header><h1>TPS Plugin</h1></header><section><p role="status">${escape(message)}</p></section>`, 'TPS Plugin GitHub 登录');
+}
+
+export function pluginLoginConfirm({ code, state }) {
+  return layout(`<header><h1>TPS Plugin</h1></header><section>
+    <h2>确认授权 Orca 登录天梯榜</h2>
+    <p>请确认您是从自己的 Orca 点击打开此页面。新版面板会显示一致的确认码，旧版 1.6.8 面板不显示确认码，确认本人发起即可继续：</p>
+    <p class="confirm-code" role="status">${escape(code)}</p>
+    <p class="muted">如果您没有在 Orca 中发起登录，请点击取消或直接关闭此页面。</p>
+    <form class="confirm-actions" method="post" action="/auth/plugin/confirm">
+      <input type="hidden" name="state" value="${escape(state)}">
+      <button class="primary" type="submit" name="action" value="confirm">确认并前往 GitHub 登录</button>
+      <button type="submit" name="action" value="cancel">取消</button>
+    </form>
+  </section>`, '确认登录 TPS Plugin');
 }
 
 export function adminLogin(message = '', available = true) {

@@ -256,6 +256,27 @@ test('streamed Codex usage equals a whole-file parse, and a file name is counted
   await writeFile(path.join(second, 'rollout-dup.jsonl'), jsonl(rows));
   const units = await discoverUsageUnits(now - 365 * DAY_MS, { roots: { codex: [first, second] }, includeDefaults: false });
   assert.equal(units.length, 1, 'the same file name in two roots is one unit');
+
+  // An untouched file with a broken trailing line stabilizes as complete after the partial-tail grace window.
+  const staleBroken = path.join(root, 'rollout-broken-stale.jsonl');
+  await writeFile(staleBroken, jsonl(rows) + '{"broken":');
+  const staleAt = new Date(Date.now() - 30_000);
+  await utimes(staleBroken, staleAt, staleAt);
+  const brokenUnits = await discoverUsageUnits(0, { roots: { codex: [root] }, includeDefaults: false });
+  const brokenUnit = brokenUnits.find(u => u.stamp.includes(path.basename(staleBroken)) || u.bytes > 0 && u.mtimeMs <= staleAt.getTime() + 1000);
+  assert.ok(brokenUnit);
+  assert.equal((await brokenUnit.read()).complete, true, 'stale broken tail stops infinite re-reads');
+
+  // Two Codex rollouts without session_meta get distinct fallback IDs instead of colliding on codex_session:session:1.
+  const noMetaDir = path.join(root, 'no-meta');
+  await mkdir(noMetaDir, { recursive: true });
+  await writeFile(path.join(noMetaDir, 'rollout-one.jsonl'), jsonl(rows.slice(1)));
+  await writeFile(path.join(noMetaDir, 'rollout-two.jsonl'), jsonl(rows.slice(1)));
+  const noMetaUnits = await discoverUsageUnits(0, { roots: { codex: [noMetaDir] }, includeDefaults: false });
+  assert.equal(noMetaUnits.length, 2);
+  const idsA = (await noMetaUnits[0].read()).records.map(r => r.id);
+  const idsB = (await noMetaUnits[1].read()).records.map(r => r.id);
+  assert.notEqual(idsA[0], idsB[0]);
 });
 
 test('model speed averages per-request TPS across agents, ranks fastest first, and skips sparse or unnamed models', async t => {

@@ -306,5 +306,7 @@
   "pose-idle": "Essoufflé",
   "pose-flat": "À plat",
   "remote-sync-label": "Sync BD distante",
-  "remote-sync-tip": "Synchronise la base locale vers les hôtes SSH connectés si activé. Désactivé n'affecte pas la collecte locale."
+  "remote-sync-tip": "Synchronise la base locale vers les hôtes SSH connectés si activé. Désactivé n'affecte pas la collecte locale.",
+  "login-confirm-code": "Code de vérification :",
+  "session-save-failed": "Impossible d'enregistrer votre session de connexion. Réessayez plus tard."
 }

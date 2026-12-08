@@ -306,5 +306,7 @@
   "pose-idle": "息切れ",
   "pose-flat": "ゴロ寝",
   "remote-sync-label": "リモートDB同期",
-  "remote-sync-tip": "オンでローカルDBを接続中のSSHホストへ同期します。オフでもリモート使用量のローカル収集には影響しません。"
+  "remote-sync-tip": "オンでローカルDBを接続中のSSHホストへ同期します。オフでもリモート使用量のローカル収集には影響しません。",
+  "login-confirm-code": "確認コード:",
+  "session-save-failed": "ログインセッションを保存できませんでした。しばらくしてからもう一度お試しください。"
 }

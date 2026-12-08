@@ -41,7 +41,8 @@ export async function snapshotDatabase(source, destination) {
 export function sealSnapshot(destination) {
   const snapshot = new DatabaseSync(destination, { enableExtensionLoading: false });
   try {
-    snapshot.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL');
+    snapshot.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000');
+    try { snapshot.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {}
     if (snapshot.prepare('PRAGMA journal_mode=DELETE').get().journal_mode !== 'delete') {
       throw new Error('Could not close the snapshot journal');
     }

@@ -306,5 +306,7 @@
   "pose-idle": "Jadeando",
   "pose-flat": "Plana",
   "remote-sync-label": "Sincronizar BD remota",
-  "remote-sync-tip": "Sincroniza la base local con hosts SSH conectados al activarlo. Desactivado no afecta la recopilación local."
+  "remote-sync-tip": "Sincroniza la base local con hosts SSH conectados al activarlo. Desactivado no afecta la recopilación local.",
+  "login-confirm-code": "Código de verificación:",
+  "session-save-failed": "No se pudo guardar tu sesión de inicio de sesión. Inténtalo de nuevo más tarde."
 }
