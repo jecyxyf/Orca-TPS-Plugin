@@ -1109,7 +1109,7 @@ function createInProcessCollector(remoteRoot, onCall) {
   };
 }
 
-function makeTestCollection(root, { routes = [], hosts = {}, syncEnabled = true, scanEvery = 40, replicaEvery = 60, onRemoteCall, store, parser, fetcher } = {}) {
+function makeTestCollection(root, { routes = [], hosts = {}, syncEnabled = true, scanEvery = 40, replicaEvery = 60, onRemoteCall, store, parser, fetcher, removeRemote } = {}) {
   const mem = store ?? new Map([['tps:replica-sync-enabled', syncEnabled]]);
   const collectors = [];
   return createPluginCollection({
@@ -1118,10 +1118,11 @@ function makeTestCollection(root, { routes = [], hosts = {}, syncEnabled = true,
     log: () => {}
   }, {
     root, initialZone: 'UTC', endpoint: 'https://example.invalid',
-    lookup: async () => routes,
+    lookup: async () => typeof routes === 'function' ? routes() : routes,
     scanEvery, replicaEvery, replicaBatchSize: 100,
     parser: parser ?? { async *readSince() {} },
     ...(fetcher ? { fetcher } : {}),
+    ...(removeRemote ? { removeRemote } : {}),
     openRemote: async dest => {
       const targetRoot = hosts[dest.host];
       if (!targetRoot) throw new Error('Unknown test host: ' + dest.host);
@@ -2614,7 +2615,8 @@ test('rollback detection catches diverged syncBase and unverified in-changeLog r
     assert.deepEqual(modes1, ['stage']);
   } finally { db1.close(); }
 
-  // Case 2: normal upgrade (remote.revision === deltaBase, lastPushed=null) sends delta WITHOUT rotating!
+  // Case 2: an unverified same-generation replica at rev === deltaBase (lastPushed=null) rotates and rebuilds via stage,
+  // while a verified peer (lastPushed === preUpgradeRev) sends delta WITHOUT rotating!
   const dir2 = await directory(t);
   const owner2 = randomUUID(), dev2 = randomUUID();
   let db2 = openPluginDatabase(dir2, { owner: owner2, deviceGuid: dev2, timeZone: 'UTC', now: () => now });
@@ -2627,23 +2629,40 @@ test('rollback detection catches diverged syncBase and unverified in-changeLog r
   db2 = openPluginDatabase(dir2, { owner: owner2, deviceGuid: dev2, timeZone: 'UTC', now: () => now });
   try {
     db2.view(dev2).commitSource('s1', '1', [syncRecord('r1', now - 5000)], now);
-    const modes2 = [];
-    const sync2 = createReplicaSync({
+    const modesVerified = [];
+    const syncVerified = createReplicaSync({
       db: db2, every: 0,
       targets: () => [{ id: 'p', collector: {} }],
-      lastPushedRevision: () => null,
+      lastPushedRevision: () => preUpgradeRev,
       send: async (_c, method, data) => {
         if (method === 'replicaStatus') return { exists: true, owner: owner2, generation: g2, revision: preUpgradeRev, syncCursor: null, syncBase: null };
-        if (method === 'replicaBegin') { modes2.push(data.mode); return { ok: true }; }
+        if (method === 'replicaBegin') { modesVerified.push(data.mode); return { ok: true }; }
         if (method === 'replicaEnd') return { revision: data.revision };
         return { ok: true };
       }
     });
-    sync2.tick();
-    await waitFor(() => modes2.length > 0);
-    await sync2.close();
-    assert.equal(db2.setting('generation'), g2, 'normal upgrade must NOT rotate generation');
-    assert.deepEqual(modes2, ['delta']);
+    syncVerified.tick();
+    await waitFor(() => modesVerified.length > 0);
+    await syncVerified.close();
+    assert.equal(db2.setting('generation'), g2, 'verified peer must NOT rotate generation');
+    assert.deepEqual(modesVerified, ['delta']);
+
+    const modesUnverified = [];
+    const syncUnverified = createReplicaSync({
+      db: db2, every: 0,
+      targets: () => [{ id: 'p2', collector: {} }],
+      lastPushedRevision: () => null,
+      send: async (_c, method, data) => {
+        if (method === 'replicaStatus') return { exists: true, owner: owner2, generation: g2, revision: preUpgradeRev, syncCursor: null, syncBase: null };
+        if (method === 'replicaBegin') { modesUnverified.push(data.mode); return { alreadyReady: true, revision: db2.setting('revision', 0) }; }
+        return {};
+      }
+    });
+    syncUnverified.tick();
+    await waitFor(() => modesUnverified.length > 0);
+    await syncUnverified.close();
+    assert.notEqual(db2.setting('generation'), g2, 'unverified peer at rev === deltaBase must rotate generation');
+    assert.deepEqual(modesUnverified, ['stage']);
   } finally { db2.close(); }
 
   // Case 3: interrupted create with diverged syncBase > lastPushed rotates generation and resets create instead of resuming.
@@ -2691,4 +2710,72 @@ test('replaceDeviceDay refuses to promote a local alias (~) back to a primary re
     assert.equal(applied, 0, 'refuses to promote local ~ alias to primary and double-count');
     assert.equal(pair.dst.view(guid).buckets(0).reduce((s, b) => s + b.counters[0], 0), 1);
   } finally { pair.close(); }
+});
+
+test('syncFull aborts mid-transfer on concurrent generation rotation, and removeRemoteData preserves offline peer records', async t => {
+  // Part 1: syncFull aborts cleanly without committing if generation rotates during table batches.
+  const dir = await directory(t);
+  const owner = randomUUID(), dev = randomUUID();
+  const db = openPluginDatabase(dir, { owner, deviceGuid: dev, timeZone: 'UTC', now: () => now });
+  try {
+    db.register(dev, 'linux', 'UTC');
+    db.view(dev).commitSource('s', '1', [syncRecord('x1', now - 4000)], now);
+    let aborted = false, committed = false;
+    let rotated = false;
+    const sync = createReplicaSync({
+      db, every: 0,
+      targets: () => [{ id: 'p', collector: {} }],
+      send: async (_c, method, data) => {
+        if (method === 'replicaStatus') return { exists: false };
+        if (method === 'replicaBegin') return { ok: true, reset: true };
+        if (method === 'replicaBatch' && !rotated) {
+          rotated = true;
+          db.rotateGeneration();
+          return { ok: true };
+        }
+        if (method === 'replicaEnd') {
+          if (data?.abort) aborted = true;
+          else committed = true;
+          return {};
+        }
+        return { ok: true };
+      }
+    });
+    sync.tick();
+    await waitFor(() => aborted || committed);
+    await sync.close();
+    assert.equal(aborted, true, 'syncFull aborted obsolete generation transfer');
+    assert.equal(committed, false, 'syncFull did NOT commit stale generation');
+  } finally { db.close(); }
+
+  // Part 2: removeRemoteData removes only cleaned hosts from sync-peers.json, keeping offline peers intact.
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini'), offline = path.join(base, 'offline');
+  const owner1 = randomUUID();
+  seedLocalDeviceData(pc1, owner1, [syncRecord('p1', now - 5000)]);
+  const { guid: miniGuid } = seedLocalDeviceData(mini, randomUUID(), [syncRecord('m1', now - 4000)]);
+  const { guid: offlineGuid } = seedLocalDeviceData(offline, randomUUID(), [syncRecord('o1', now - 3000)]);
+  const offlineRoute = { id: 'ssh:offline', name: 'offline', aliases: [], destination: { host: 'offline.local', port: 22, username: 'u' } };
+  let onlineRoutes = [...miniOnlyRoute, offlineRoute];
+  const store = new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]]);
+  const p1 = await makeTestCollection(pc1, {
+    routes: () => onlineRoutes,
+    hosts: { 'mini.local': mini, 'offline.local': offline },
+    store,
+    removeRemote: async dest => { if (dest.host === 'offline.local') throw new Error('offline'); }
+  });
+  try {
+    p1.start();
+    await waitFor(async () => {
+      const peers = (await readSyncPeersConfig(pc1)).peers;
+      return peers[miniGuid]?.pushedRevision > 0 && peers[offlineGuid]?.pushedRevision > 0;
+    }, 10000);
+    // Take offline.local offline, then run removeRemoteData (cleans mini.local only).
+    onlineRoutes = miniOnlyRoute;
+    const res = await p1.removeRemoteData();
+    assert.equal(res.removed, 1);
+    const peersAfter = (await readSyncPeersConfig(pc1)).peers;
+    assert.equal(peersAfter[miniGuid], undefined, 'cleaned host removed from sync-peers.json');
+    assert.ok(peersAfter[offlineGuid]?.pushedRevision > 0, 'offline host push history preserved for rollback detection');
+  } finally { await p1.close(); }
 });

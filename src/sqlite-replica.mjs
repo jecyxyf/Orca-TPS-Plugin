@@ -89,6 +89,10 @@ export function createReplicaSync({
           let cursor = index === startIndex && effectiveCursor?.table === table ? effectiveCursor.cursor ?? null : null;
           while (true) {
             checkSync(generation);
+            if (db.setting('generation') !== dbGeneration) {
+              await send(collector, 'replicaEnd', { key, abort: true }).catch(() => {});
+              return null;
+            }
             const { rows, nextCursor, done } = snapshot.readSyncBatch(table, cursor, batchSize);
             const resumeCursor = done
               ? (index + 1 < SYNC_TABLES.length ? { table: SYNC_TABLES[index + 1], cursor: null } : { table, cursor: nextCursor, done: true })
@@ -109,10 +113,18 @@ export function createReplicaSync({
         if (resumeDelta.length) {
           for (const batch of splitDeltaBatches(resumeDelta, batchSize)) {
             checkSync(generation);
+            if (db.setting('generation') !== dbGeneration) {
+              await send(collector, 'replicaEnd', { key, abort: true }).catch(() => {});
+              return null;
+            }
             await send(collector, 'replicaBatch', { key, delta: true, data: compress(batch) });
           }
         }
         checkSync(generation);
+        if (db.setting('generation') !== dbGeneration) {
+          await send(collector, 'replicaEnd', { key, abort: true }).catch(() => {});
+          return null;
+        }
         const finished = await send(collector, 'replicaEnd', { key, revision: baseRevision });
         return {
           revision: finished?.revision ?? baseRevision,
@@ -193,30 +205,30 @@ export function createReplicaSync({
       let dbGeneration = db.setting('generation');
       if (typeof dbGeneration !== 'string' || !dbGeneration) return;
       let generationMatches = remote.generation === dbGeneration;
-      // Capture whether remote is ahead BEFORE pulling, since recovery merges advance local revision.
+      // Capture whether remote is ahead or unverified BEFORE pulling, since recovery merges advance local revision.
       const lastPushed = lastPushedRevision ? lastPushedRevision(id, dbGeneration) : null;
       const localRev = db.setting('revision', 0);
-      const localDeltaBase = Number.isSafeInteger(db.deltaBase) ? db.deltaBase : localRev;
-      const unverifiedInChangeLog = Boolean(lastPushedRevision) && lastPushed === null;
+      const unverifiedPeer = Boolean(lastPushedRevision) && lastPushed === null;
       const remoteAhead = remote.exists && remote.syncCursor === null && generationMatches && (
         remote.revision > localRev ||
         (lastPushed !== null && remote.revision > lastPushed) ||
-        (unverifiedInChangeLog && remote.revision > localDeltaBase)
+        unverifiedPeer
       );
-      const partialAhead = remote.exists && remote.syncCursor !== null && generationMatches &&
-        Number.isSafeInteger(remote.syncBase) && (
+      const partialAhead = remote.exists && remote.syncCursor !== null && generationMatches && (
+        unverifiedPeer ||
+        (Number.isSafeInteger(remote.syncBase) && (
           remote.syncBase > localRev ||
-          (lastPushed !== null && remote.syncBase > lastPushed) ||
-          (unverifiedInChangeLog && remote.syncBase > localDeltaBase)
-        );
+          (lastPushed !== null && remote.syncBase > lastPushed)
+        ))
+      );
       // Permanently rotate local generation when a same-generation remote replica (completed or partial)
-      // holds a revision/syncBase this process never pushed (rollback detected), so retries and restarts
-      // can never resume or apply deltas onto diverged history.
+      // holds an unverified or ahead revision/syncBase, so retries and restarts can never resume or apply
+      // deltas onto diverged history or overwrite an unmerged backup.
       if ((remoteAhead || partialAhead) && typeof db.rotateGeneration === 'function') {
         dbGeneration = db.rotateGeneration(generation);
         generationMatches = false;
       }
-      // A completed replica from another generation, or one ahead of us, is our only backup of data this
+      // A completed replica from another generation, or one ahead/unverified, is our only backup of data this
       // database may have lost. Merge it back first and never overwrite it before that succeeded.
       const replacesBackup = remote.exists && remote.syncCursor === null && (!generationMatches || remoteAhead);
       const backupKey = replacesBackup ? `${remote.generation ?? 'none'}:${remote.revision}` : null;
@@ -233,8 +245,7 @@ export function createReplicaSync({
 
       if (!remote.exists || remote.syncCursor !== null) {
         const localRevision = db.setting('revision', 0);
-        const verifiedSyncBase = !lastPushedRevision ||
-          (lastPushed !== null ? remote.syncBase <= lastPushed : remote.syncBase <= localDeltaBase);
+        const verifiedSyncBase = !lastPushedRevision || (lastPushed !== null && remote.syncBase <= lastPushed);
         const canResume = remote.exists && remote.syncCursor !== null && generationMatches &&
           validSyncCursor(remote.syncCursor) && verifiedSyncBase &&
           Number.isSafeInteger(remote.syncBase) && remote.syncBase <= localRevision &&

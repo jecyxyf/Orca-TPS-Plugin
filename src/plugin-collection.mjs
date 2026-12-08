@@ -384,6 +384,10 @@ export async function createPluginCollection(orca, {
     }
     peer.collector = collector;
     const identity = await collector.request('identify', { owner });
+    if (signal.aborted || peers.get(peer.key) !== peer) {
+      await collector.close();
+      throw new Error('Collection closed');
+    }
     db.ensureCurrent(generation);
     if (!validInstallationId(identity.guid) || !['linux', 'darwin', 'win32'].includes(identity.platform)) {
       throw new Error('Remote device identity is unavailable');
@@ -411,7 +415,7 @@ export async function createPluginCollection(orca, {
       advance.delete(previousGuid);
     }
     if (previousGuid !== peer.guid) {
-      db.saveSetting('peerDevices', { ...peerDevices, [peer.key]: peer.guid }, generation, { sync: true });
+      db.saveSetting('peerDevices', { ...db.setting('peerDevices', {}), [peer.key]: peer.guid }, generation, { sync: true });
     }
     try {
       await pullRemoteSync(peer.guid, collector, generation, identity.syncState ?? null);
@@ -754,21 +758,33 @@ export async function createPluginCollection(orca, {
       if (!destinations.has(address)) destinations.set(address, route.destination);
     }
     let removed = 0, failed = 0;
-    for (const destination of destinations.values()) {
+    const removedAddresses = new Set();
+    for (const [address, destination] of destinations.entries()) {
       try {
         await removeRemote(destination, { signal });
         removed += 1;
+        removedAddresses.add(address);
       } catch (error) {
         failed += 1;
         log('remote cleanup', error);
       }
     }
     if (removed > 0) {
-      const localEntry = peersConfig.peers['local-replicas'];
+      // Remove only peers whose remote directories were actually cleaned, keeping offline/failed peers'
+      // push history intact for rollback detection.
+      const peerDevices = db.setting('peerDevices', {});
+      const removedGuids = new Set();
+      for (const address of removedAddresses) {
+        if (peerDevices[address]) removedGuids.add(peerDevices[address]);
+      }
+      const remaining = {};
+      for (const [peerKey, record] of Object.entries(peersConfig.peers)) {
+        if (peerKey === 'local-replicas' || !removedGuids.has(peerKey)) remaining[peerKey] = record;
+      }
       peersConfig = {
         version: 1,
         updatedAt: clock(),
-        peers: localEntry ? { 'local-replicas': localEntry } : {}
+        peers: remaining
       };
       const writing = peersConfigWrite.then(() => saveSyncPeersConfig(root, peersConfig));
       peersConfigWrite = writing.catch(() => {});
