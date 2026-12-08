@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.6.9] - 2026-12-08
+
+### Changed
+
+- Replaced the standalone background Tokens Manager daemon with direct plugin-owned collection: local logs and SQLite databases are scanned directly, and connected SSH hosts use a temporary Node.js SSH collector that deletes its temporary modules immediately after loading and exits automatically when Orca closes.
+- Unified local and remote usage storage in `~/.orca/tpsplugin/sync/tpslugin.db` with automatic first-run migration from legacy Tokens Manager databases and cleanup of legacy manager program files while leaving old `database` directories intact; kept the plugin ID unified as `tps-plugin` for in-place upgrades from 1.6.5–1.6.8.1.
+- Hardened the leaderboard service with browser confirmation-code sign-in (preserving 1.6.8 client compatibility), IPv6 `/64` rate limiting, per-account burst, minute, and round-byte caps, `Retry-After` backoff, session limits, stricter packet-size and TPS validation, and an 8-device per-account merge cap.
+- Expanded `.gitattributes` `export-ignore` rules to keep GitHub Release source archives compact while leaving repository assets, tests, and server code intact.
+
+### Added
+
+- Added a **Remote DB sync** toggle in **Personal Stats** (off by default) and the `replicaHosts` setting to sync zstd-compressed SQLite batches every 3 seconds to isolated remote replica paths (`~/.orca/tpsplugin/sync/replicas/<primaryId>.db`), supporting resumable initial creation, incremental deltas, and atomic staged rebuilds.
+- Added automatic local primary database recovery when the SQLite file is removed at runtime, bucket re-projection on statistics time-zone changes, and per-endpoint leaderboard credential isolation.
+
+### Fixed
+
+- Fixed Antigravity model parsing to read `Model Selection` strictly from `USER_INPUT` setting changes, decode proto3-omitted `generationIndex` `0` on first-step responses, resolve real models on `CHECKPOINT` steps without borrowing adjacent latency, and automatically rescan affected transcripts.
+- Hardened session parsers with file-size bounds, stale partial-tail handling, pre-fork Codex guards, Hermes budget selection, and Pi ID collision fixes, and fixed panel avatar observer cleanup and startup ranking preference handling.
+
 ## [1.6.8.1] - 2026-11-30
 
 ### Fixed
