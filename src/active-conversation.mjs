@@ -4,6 +4,7 @@ import path from 'node:path';
 
 const PROFILE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const REMOTE_HOST = /^(?:runtime|ssh):[^\s]+$/;
+const REMOTE_IDENTITY = /^identity:wt2:(?:runtime|ssh)(?:%3A|:)/i;
 const text = value => typeof value === 'string' && value.length > 0 && value.length <= 32768 && !/[\u0000-\u001f\u007f]/.test(value) ? value : null;
 const list = value => Array.isArray(value) ? value : [];
 const empty = id => ({ target: null, notice: [id] });
@@ -92,6 +93,21 @@ function buildWorkspaceTarget(workspace, sessions, { fallbackTitle, platform }) 
   };
 }
 
+function indexWorkspaces(rows) {
+  const byId = new Map();
+  for (const row of rows) {
+    const id = text(row?.id);
+    if (id && !byId.has(id)) byId.set(id, row);
+  }
+  for (const row of rows) {
+    for (const alias of list(row?.lookupIds)) {
+      const key = text(alias);
+      if (key && !byId.has(key)) byId.set(key, row);
+    }
+  }
+  return byId;
+}
+
 /**
  * Pure Host-API channel selection using workspace.readContext, workspace.list, and agents.list.
  */
@@ -99,11 +115,7 @@ export function selectHostConversation({ context, workspaces, agentsByWorkspace 
   includeRemote = false, includeOpen = true, platform = process.platform
 } = {}) {
   const rows = list(workspaces);
-  const byId = new Map();
-  for (const row of rows) {
-    const id = text(row?.id);
-    if (id && !byId.has(id)) byId.set(id, row);
-  }
+  const byId = indexWorkspaces(rows);
 
   let openTargets;
   if (includeOpen) {
@@ -120,13 +132,16 @@ export function selectHostConversation({ context, workspaces, agentsByWorkspace 
   const focusedId = text(context?.workspaceId);
   if (!focusedId) return { ...empty('notice.no-conversation'), ...(openTargets ? { openTargets } : {}) };
   const focused = byId.get(focusedId);
-  if (!focused) return { ...empty('notice.no-conversation'), ...(openTargets ? { openTargets } : {}) };
+  if (!focused) {
+    const code = !includeRemote && REMOTE_IDENTITY.test(focusedId) ? 'notice.remote-conversation' : 'notice.no-conversation';
+    return { ...empty(code), ...(openTargets ? { openTargets } : {}) };
+  }
   const hostId = text(focused.hostId) ?? 'local';
   const remote = REMOTE_HOST.test(hostId);
   if (hostId !== 'local' && (!remote || !includeRemote)) {
     return { ...empty('notice.remote-conversation'), ...(openTargets ? { openTargets } : {}) };
   }
-  const sessions = normalizeHostAgents(agentsByWorkspace.get(focusedId));
+  const sessions = normalizeHostAgents(agentsByWorkspace.get(focused.id) ?? agentsByWorkspace.get(focusedId));
   const target = buildWorkspaceTarget(focused, sessions, { fallbackTitle: context?.displayName, platform });
   if (!target) return { ...empty('notice.empty-channel-requests'), ...(openTargets ? { openTargets } : {}) };
   if (openTargets && !openTargets.some(item => item.key === target.key)) openTargets.unshift(target);
@@ -134,11 +149,12 @@ export function selectHostConversation({ context, workspaces, agentsByWorkspace 
 }
 
 /**
- * Reads active and open workspaces exclusively through Orca's official Host API.
+ * Reads active and open workspaces exclusively through Orca's official Host API
+ * plus optional paired remote environment listings when SSH sync is enabled.
  * Never reads Orca's private profile-state.db.
  */
 export function createHostConversationReader(orca, {
-  includeRemote = () => false, includeOpen = true, platform = process.platform
+  includeRemote = () => false, includeOpen = true, listRemoteWorkspaces, platform = process.platform
 } = {}) {
   const host = orca?.host;
   const hasMethod = name => Boolean(host?.call) && (!host.has || host.has(name));
@@ -158,6 +174,16 @@ export function createHostConversationReader(orca, {
     }
   }
 
+  async function listFocusedAgents() {
+    if (!canReadAgents()) return [];
+    try {
+      const response = await host.call('agents.list');
+      return list(response?.agents);
+    } catch {
+      return [];
+    }
+  }
+
   async function read() {
     if (!canReadWorkspaces()) return empty('notice.orca-read-failed');
     const allowRemote = typeof includeRemote === 'function' ? Boolean(includeRemote()) : Boolean(includeRemote);
@@ -166,18 +192,32 @@ export function createHostConversationReader(orca, {
         hasCachedContext ? Promise.resolve(cachedContext) : host.call('workspace.readContext'),
         host.call('workspace.list', { includeStatus: true })
       ]);
-      const workspaces = list(listed?.workspaces);
+      const localWorkspaces = list(listed?.workspaces);
+      const localById = indexWorkspaces(localWorkspaces);
       const focusedId = text(context?.workspaceId);
+      const needsRemoteWait = Boolean(focusedId && !localById.has(focusedId));
+      let remoteWorkspaces = allowRemote && typeof listRemoteWorkspaces === 'function'
+        ? list(await Promise.resolve().then(() => listRemoteWorkspaces({ wait: needsRemoteWait })).catch(() => []))
+        : [];
+      let workspaces = remoteWorkspaces.length ? [...localWorkspaces, ...remoteWorkspaces] : localWorkspaces;
+      let byId = remoteWorkspaces.length ? indexWorkspaces(workspaces) : localById;
+      if (needsRemoteWait && !byId.has(focusedId) && allowRemote && typeof listRemoteWorkspaces === 'function') {
+        remoteWorkspaces = list(await Promise.resolve().then(() => listRemoteWorkspaces({ force: true, wait: true })).catch(() => remoteWorkspaces));
+        workspaces = remoteWorkspaces.length ? [...localWorkspaces, ...remoteWorkspaces] : localWorkspaces;
+        byId = remoteWorkspaces.length ? indexWorkspaces(workspaces) : localById;
+      }
+      const focusedRow = focusedId ? byId.get(focusedId) : null;
       const agentsByWorkspace = new Map();
       const queries = [];
-      if (focusedId && workspaces.some(row => row?.id === focusedId)) {
-        queries.push(listAgents(focusedId).then(agents => agentsByWorkspace.set(focusedId, agents)));
+      if (focusedRow) {
+        const fetchFocused = focusedRow.paired ? listFocusedAgents() : listAgents(focusedRow.id);
+        queries.push(fetchFocused.then(agents => agentsByWorkspace.set(focusedRow.id, agents)));
       }
       if (includeOpen && canReadAgents()) {
-        for (const row of workspaces) {
+        for (const row of localWorkspaces) {
           if (queries.length >= 16) break;
           const id = text(row?.id);
-          if (!id || id === focusedId || !(row?.status?.terminalCount > 0)) continue;
+          if (!id || id === focusedRow?.id || !(row?.status?.terminalCount > 0)) continue;
           const hostId = text(row?.hostId) ?? 'local';
           if (hostId !== 'local' && (!allowRemote || !REMOTE_HOST.test(hostId))) continue;
           queries.push(listAgents(id).then(agents => agentsByWorkspace.set(id, agents)));

@@ -1009,12 +1009,12 @@ test('changing a remote host device GUID retires the old GUID instead of double 
 
 test('SSH discovery never runs while SSH data sync is off, disconnects on off, and removeRemoteData cleans unique hosts', async t => {
   const local = await directory(t);
-  let lookupCalls = 0, closedCollectors = 0;
+  let lookupCalls = 0, closedCollectors = 0, peerChangeEvents = 0;
   const removedHosts = [];
   const routes = [
-    { id: 'ssh:a', name: 'box-a', aliases: [], destination: { host: '10.0.0.1', port: 22, username: 'u' } },
+    { id: 'ssh:a', name: 'box-a', aliases: ['runtime:env-a'], destination: { host: '10.0.0.1', port: 22, username: 'u' } },
     { id: 'ssh:a-dup', name: 'box-a-alias', aliases: [], destination: { host: '10.0.0.1', port: 22, username: 'u' } },
-    { id: 'ssh:b', name: 'box-b', aliases: [], destination: { host: '10.0.0.2', port: 22, username: 'u' } }
+    { id: 'ssh:b', name: 'box-b', aliases: ['runtime:env-b'], destination: { host: '10.0.0.2', port: 22, username: 'u' } }
   ];
   const store = new Map();
   const plugin = await createPluginCollection({
@@ -1025,6 +1025,7 @@ test('SSH discovery never runs while SSH data sync is off, disconnects on off, a
     root: local, initialZone: 'UTC', endpoint: 'https://example.invalid',
     lookup: async () => { lookupCalls += 1; return routes; },
     scanEvery: 30, replicaEvery: 0,
+    onPeersChanged: () => { peerChangeEvents += 1; },
     parser: { async *readSince() {} },
     openRemote: async dest => ({
       closed: false,
@@ -1043,8 +1044,12 @@ test('SSH discovery never runs while SSH data sync is off, disconnects on off, a
 
     await plugin.setReplicaSyncEnabled(true);
     await waitFor(() => lookupCalls >= 1);
+    await waitFor(() => plugin.connectedEnvironments().length === 2);
+    assert.deepEqual(plugin.connectedEnvironments().sort(), ['env-a', 'env-b']);
+    assert.ok(peerChangeEvents >= 1, 'onPeersChanged must fire when peers are discovered');
     await delay(80);
     await plugin.setReplicaSyncEnabled(false);
+    assert.deepEqual(plugin.connectedEnvironments(), [], 'connectedEnvironments must be empty when SSH sync is off');
     assert.ok(closedCollectors >= 1, 'turning SSH data sync off must close active SSH collectors');
     const callsAfterOff = lookupCalls;
     await delay(120);

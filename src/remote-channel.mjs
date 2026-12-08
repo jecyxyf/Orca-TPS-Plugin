@@ -12,6 +12,20 @@ class RemoteReadError extends Error {
 }
 
 const validHostId = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(value);
+const UNESCAPED_IDENTITY_PART = /^[A-Za-z0-9._~-]+$/;
+const encodeIdentityPart = value => UNESCAPED_IDENTITY_PART.test(value) ? value : encodeURIComponent(value);
+
+export function pairedWorkspaceIds(row, hostId) {
+  const ids = [];
+  const instanceId = typeof row?.instanceId === 'string' && row.instanceId ? row.instanceId
+    : typeof row?.identity?.instanceId === 'string' && row.identity.instanceId ? row.identity.instanceId : null;
+  if (instanceId && typeof hostId === 'string' && hostId) {
+    ids.push(`identity:wt2:${encodeIdentityPart(hostId)}:${encodeIdentityPart(instanceId)}`);
+  }
+  if (typeof row?.id === 'string' && row.id) ids.push(row.id);
+  if (typeof row?.identity?.key === 'string' && row.identity.key) ids.push(`identity:${row.identity.key}`);
+  return [...new Set(ids)];
+}
 
 export async function readSshTargets(targetIds) {
   const profile = await readOrcaProfile();
@@ -143,6 +157,97 @@ export function createConnectedSshLookup(orca, lookupSsh = readSshTargets, rpc =
     }
     for (const [alias, target] of routes) target?.aliases.push(alias);
     return [...connected.values()];
+  };
+}
+
+export function createPairedWorkspaceLookup(orca, {
+  getEnvironmentIds = () => [], rpc = createOrcaRpc(), ttlMs = 15_000, timeoutMs = 3_000, now = Date.now
+} = {}) {
+  const perEnvCache = new Map();
+  let lastKey = '';
+  let lastAt = -Infinity;
+  let inFlight = null;
+
+  function toWorkspaceRows(envId, worktrees) {
+    const hostId = `runtime:${envId}`;
+    const rows = [];
+    for (const row of Array.isArray(worktrees) ? worktrees : []) {
+      const worktreePath = typeof row?.path === 'string' && row.path ? row.path : null;
+      const lookupIds = pairedWorkspaceIds(row, hostId);
+      if (!lookupIds.length || !worktreePath) continue;
+      const branch = typeof row?.branch === 'string' ? row.branch.replace(/^refs\/heads\//, '') || null : null;
+      rows.push({
+        id: lookupIds[0],
+        lookupIds,
+        kind: branch ? 'worktree' : 'folder',
+        name: typeof row?.displayName === 'string' && row.displayName ? row.displayName : worktreePath,
+        path: worktreePath,
+        branch,
+        hostId,
+        paired: true
+      });
+    }
+    return rows;
+  }
+
+  const cachedRows = envIds => envIds.flatMap(id => perEnvCache.get(id) ?? []);
+
+  function refresh(envIds, key, force, signal) {
+    if (inFlight && inFlight.key === key && (!force || inFlight.forced)) return inFlight.promise;
+    const job = {
+      key,
+      forced: force,
+      promise: (async () => {
+        const results = await Promise.allSettled(envIds.map(async envId => {
+          const timeout = timeoutMs > 0 ? new AbortController() : null;
+          const timer = timeout ? setTimeout(() => timeout.abort(new Error('Remote workspace lookup timed out')), timeoutMs) : null;
+          const callSignal = signal && timeout ? AbortSignal.any([signal, timeout.signal]) : (signal ?? timeout?.signal);
+          try {
+            const response = await rpc(['worktree', 'list'], envId, callSignal);
+            return [envId, toWorkspaceRows(envId, response?.worktrees)];
+          } finally {
+            clearTimeout(timer);
+          }
+        }));
+        const active = new Set(envIds);
+        for (const cachedId of perEnvCache.keys()) {
+          if (!active.has(cachedId)) perEnvCache.delete(cachedId);
+        }
+        for (const outcome of results) {
+          if (outcome.status === 'fulfilled') {
+            const [envId, rows] = outcome.value;
+            perEnvCache.set(envId, rows);
+          }
+        }
+        lastKey = key;
+        lastAt = now();
+        return cachedRows(envIds);
+      })().finally(() => {
+        if (inFlight === job) inFlight = null;
+      })
+    };
+    inFlight = job;
+    return job.promise;
+  }
+
+  return async ({ force = false, wait = true, signal } = {}) => {
+    if (!orca?.grantedCapabilities?.includes('workspace:read')) return [];
+    const envIds = [...new Set((getEnvironmentIds() ?? []).filter(validHostId))].sort();
+    if (!envIds.length) {
+      perEnvCache.clear();
+      lastKey = '';
+      lastAt = -Infinity;
+      return [];
+    }
+    const key = envIds.join(',');
+    const hasCached = key === lastKey && lastAt > -Infinity;
+    const fresh = hasCached && now() - lastAt < ttlMs;
+    if (!force && fresh) return cachedRows(envIds);
+    if (!force && (!wait || hasCached)) {
+      void refresh(envIds, key, false, signal).catch(() => {});
+      return cachedRows(envIds);
+    }
+    return refresh(envIds, key, force, signal);
   };
 }
 

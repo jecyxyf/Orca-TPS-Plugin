@@ -9,6 +9,7 @@ import {
   readOrcaProfile,
   selectHostConversation
 } from '../src/active-conversation.mjs';
+import { createPairedWorkspaceLookup, pairedWorkspaceIds } from '../src/remote-channel.mjs';
 
 test('platform defaults and explicit Orca data directory are portable', () => {
   assert.equal(activeProfileUserData({ platform: 'linux', home: '/home/a', env: {} }), '/home/a/.config/orca');
@@ -148,4 +149,199 @@ test('readOrcaProfile validates membership and traversal and falls back to valid
   const profile = await readOrcaProfile({ userDataPath: root });
   assert.equal(profile?.profileId, 'local-default');
   assert.equal(profile?.stateFile, path.join(root, 'profiles', 'local-default', 'profile-state.db'));
+});
+
+test('createPairedWorkspaceLookup maps paired remote environments and createHostConversationReader resolves MAC and Mini workspaces', async () => {
+  assert.deepEqual(
+    pairedWorkspaceIds({
+      id: 'repo::/Volumes/Data/Users/xyf/proj',
+      instanceId: 'inst-1',
+      identity: { key: 'wt2:local:inst-1', instanceId: 'inst-1' }
+    }, 'runtime:env-mac'),
+    [
+      'identity:wt2:runtime%3Aenv-mac:inst-1',
+      'repo::/Volumes/Data/Users/xyf/proj',
+      'identity:wt2:local:inst-1'
+    ]
+  );
+
+  let rpcCalls = 0;
+  let nowMs = 1000;
+  let envs = ['env-mac', 'env-mini'];
+  const listPaired = createPairedWorkspaceLookup(
+    { grantedCapabilities: ['workspace:read'] },
+    {
+      getEnvironmentIds: () => envs,
+      now: () => nowMs,
+      ttlMs: 5000,
+      async rpc(args, environment) {
+        rpcCalls += 1;
+        assert.deepEqual(args, ['worktree', 'list']);
+        if (environment === 'env-mac') {
+          return {
+            worktrees: [
+              {
+                id: 'c973::/Volumes/Data/Users/xyf/workspace/hf',
+                instanceId: 'bd78',
+                identity: { key: 'wt2:local:bd78', instanceId: 'bd78' },
+                path: '/Volumes/Data/Users/xyf/workspace/hf',
+                displayName: '0.0.1',
+                branch: 'refs/heads/0.0.1'
+              },
+              {
+                id: '7aae::/Volumes/Data/Users/xyf',
+                path: '/Volumes/Data/Users/xyf',
+                displayName: 'xyf'
+              }
+            ]
+          };
+        }
+        return {
+          worktrees: [
+            {
+              id: '045d::/home/xyf/orca/workspaces/AgentsWorld',
+              instanceId: '511f',
+              identity: { key: 'wt2:local:511f', instanceId: '511f' },
+              path: '/home/xyf/orca/workspaces/AgentsWorld',
+              displayName: 'main',
+              branch: 'refs/heads/main'
+            }
+          ]
+        };
+      }
+    }
+  );
+
+  const hostCalls = [];
+  let allowRemote = false;
+  const orca = {
+    grantedCapabilities: ['workspace:read', 'agent:read'],
+    host: {
+      has: () => true,
+      async call(method, params) {
+        hostCalls.push([method, params]);
+        if (method === 'workspace.readContext') {
+          return { workspaceId: 'identity:wt2:runtime%3Aenv-mac:bd78', displayName: '0.0.1', branch: '0.0.1', terminals: [] };
+        }
+        if (method === 'workspace.list') {
+          return { workspaces: [{ id: 'ws-local', kind: 'worktree', name: 'local', path: '/home/u/local', hostId: 'local' }] };
+        }
+        if (method === 'agents.list') {
+          if (params?.workspaceId) throw Object.assign(new Error('not found locally'), { code: 'selector_not_found' });
+          return { agents: [{ agent: 'codex', sessionId: 'mac-sess-1', state: 'working' }] };
+        }
+        return null;
+      }
+    }
+  };
+
+  const reader = createHostConversationReader(orca, {
+    includeRemote: () => allowRemote,
+    listRemoteWorkspaces: listPaired,
+    platform: 'linux'
+  });
+
+  // When SSH sync is off, remote identity reports remote-conversation and makes zero paired RPC calls.
+  const disabled = await reader.read();
+  assert.equal(disabled.target, null);
+  assert.deepEqual(disabled.notice, ['notice.remote-conversation']);
+  assert.equal(rpcCalls, 0);
+
+  // When SSH sync is on, MAC Git worktree matches encoded runtime identity and fetches focused agents without workspaceId.
+  allowRemote = true;
+  const macGit = await reader.read();
+  assert.equal(macGit.target.executionHostId, 'runtime:env-mac');
+  assert.equal(macGit.target.worktreePath, '/Volumes/Data/Users/xyf/workspace/hf');
+  assert.deepEqual(macGit.target.sessions, [{ provider: 'codex', sessionId: 'mac-sess-1' }]);
+  assert.equal(rpcCalls, 2);
+  assert.ok(hostCalls.some(([m, p]) => m === 'agents.list' && p === undefined));
+
+  // Cached lookup within TTL resolves MAC raw folder ID and Mini worktree without extra RPCs.
+  reader.setContext({ workspaceId: '7aae::/Volumes/Data/Users/xyf', displayName: 'xyf', branch: '', terminals: [] });
+  const macFolder = await reader.read();
+  assert.equal(macFolder.target.executionHostId, 'runtime:env-mac');
+  assert.equal(macFolder.target.worktreePath, '/Volumes/Data/Users/xyf');
+  assert.equal(rpcCalls, 2);
+
+  reader.setContext({ workspaceId: 'identity:wt2:runtime%3Aenv-mini:511f', displayName: 'main', branch: 'main', terminals: [] });
+  const miniWorktree = await reader.read();
+  assert.equal(miniWorktree.target.executionHostId, 'runtime:env-mini');
+  assert.equal(miniWorktree.target.worktreePath, '/home/xyf/orca/workspaces/AgentsWorld');
+  assert.equal(rpcCalls, 2);
+});
+
+test('paired remote timeout or hang never blocks local workspace switches and isolates unhealthy sibling hosts', async () => {
+  let nowMs = 1000;
+  let releaseHang;
+  const listPaired = createPairedWorkspaceLookup(
+    { grantedCapabilities: ['workspace:read'] },
+    {
+      getEnvironmentIds: () => ['env-hang', 'env-ok'],
+      now: () => nowMs,
+      ttlMs: 10_000,
+      timeoutMs: 40,
+      rpc(_args, environment, signal) {
+        if (environment === 'env-hang') {
+          return new Promise((resolve, reject) => {
+            releaseHang = () => resolve({ worktrees: [] });
+            signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }
+        return Promise.resolve({
+          worktrees: [
+            {
+              id: 'ok::/home/xyf/ok',
+              instanceId: 'ok-1',
+              identity: { key: 'wt2:local:ok-1', instanceId: 'ok-1' },
+              path: '/home/xyf/ok',
+              displayName: 'main',
+              branch: 'refs/heads/main'
+            }
+          ]
+        });
+      }
+    }
+  );
+
+  let focused = { workspaceId: 'ws-local', displayName: 'local', branch: 'main', terminals: [] };
+  const orca = {
+    grantedCapabilities: ['workspace:read', 'agent:read'],
+    host: {
+      has: () => true,
+      async call(method) {
+        if (method === 'workspace.readContext') return focused;
+        if (method === 'workspace.list') {
+          return { workspaces: [{ id: 'ws-local', kind: 'worktree', name: 'local', path: '/home/u/local', hostId: 'local' }] };
+        }
+        if (method === 'agents.list') return { agents: [] };
+        return null;
+      }
+    }
+  };
+
+  const reader = createHostConversationReader(orca, {
+    includeRemote: () => true,
+    listRemoteWorkspaces: listPaired,
+    platform: 'linux'
+  });
+
+  // Switching on a local workspace returns immediately even while env-hang is still hanging.
+  const t0 = Date.now();
+  const localResult = await reader.read();
+  assert.equal(localResult.target.worktreePath, '/home/u/local');
+  assert.ok(Date.now() - t0 < 35, 'local workspace read must not block on cold remote lookup');
+
+  // Focusing the healthy remote host waits at most timeoutMs for env-hang to abort, then resolves env-ok.
+  reader.setContext({ workspaceId: 'identity:wt2:runtime%3Aenv-ok:ok-1', displayName: 'main', branch: 'main', terminals: [] });
+  const remoteResult = await reader.read();
+  assert.equal(remoteResult.target.executionHostId, 'runtime:env-ok');
+  assert.equal(remoteResult.target.worktreePath, '/home/xyf/ok');
+
+  // Once cached, even after TTL expires, stale-while-revalidate returns cached env-ok immediately without blocking.
+  nowMs += 20_000;
+  const t1 = Date.now();
+  const staleResult = await reader.read();
+  assert.equal(staleResult.target.worktreePath, '/home/xyf/ok');
+  assert.ok(Date.now() - t1 < 35, 'stale-while-revalidate must return cached remote workspace immediately');
+  releaseHang?.();
 });

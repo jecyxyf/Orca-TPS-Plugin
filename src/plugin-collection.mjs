@@ -42,7 +42,7 @@ export async function createPluginCollection(orca, {
   fetcher = fetch, lookup = createConnectedSshLookup(orca), openRemote = openRemoteCollector,
   removeRemote = removeRemoteTpsDirectory,
   copy = transferFile, parser = new HarnessParser(), scanEvery = 1000, replicaEvery = 3000,
-  replicaBatchSize, replicaSend, onChange = () => {}, onServerVersion = () => {}
+  replicaBatchSize, replicaSend, onChange = () => {}, onServerVersion = () => {}, onPeersChanged = () => {}
 }) {
   await cleanupLegacyManager(root);
   let owner = await orca.storage.get(PRIMARY_KEY);
@@ -229,6 +229,7 @@ export async function createPluginCollection(orca, {
   }
 
   function disconnectPeers() {
+    const hadLabels = labels.size > 0;
     const closing = [];
     if (discovery) closing.push(discovery);
     for (const peer of peers.values()) {
@@ -239,6 +240,7 @@ export async function createPluginCollection(orca, {
     byDevice.clear();
     labels.clear();
     nextDiscovery = 0;
+    if (hadLabels) onPeersChanged();
     return Promise.allSettled(closing);
   }
 
@@ -247,6 +249,7 @@ export async function createPluginCollection(orca, {
     const online = await lookup(signal);
     signal.throwIfAborted();
     if (!replicaSyncEnabled) return;
+    const beforeLabels = [...labels.keys()].sort().join(',');
     const byAddress = new Map();
     for (const route of online) {
       const address = sourceAddress(route.destination);
@@ -265,6 +268,7 @@ export async function createPluginCollection(orca, {
       if (byDevice.get(peer.guid) === peer) byDevice.delete(peer.guid);
       if (peer.collector) track(peer.collector.close());
     }
+    if ([...labels.keys()].sort().join(',') !== beforeLabels) onPeersChanged();
   }
 
   function startScan(peer, run) {
@@ -450,6 +454,14 @@ export async function createPluginCollection(orca, {
       publishRound();
     },
     read, tick, setReplicaHosts, removeRemoteData,
+    connectedEnvironments() {
+      if (!replicaSyncEnabled) return [];
+      const envIds = [];
+      for (const label of labels.keys()) {
+        if (label.startsWith('runtime:')) envIds.push(label.slice('runtime:'.length));
+      }
+      return [...new Set(envIds)];
+    },
     replicaSyncEnabled: () => replicaSyncEnabled,
     setReplicaSyncEnabled,
     setTargets(value) { selected = value ?? []; },

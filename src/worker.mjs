@@ -13,6 +13,7 @@ import { legacyLocalUsageDatabasePath, localUsageDatabasePath } from './harnesse
 import { startLeaderboard } from './leaderboard.mjs';
 import { compareReleaseVersions, releaseVersionFromManifest, validInstallationId } from './leaderboard_stats.mjs';
 import { createPluginCollection } from './plugin-collection.mjs';
+import { createPairedWorkspaceLookup } from './remote-channel.mjs';
 
 const PANEL_VIEW_KEY = 'panel-view';
 const PANEL_VIEWS = new Set(['current-data', 'usage', 'leaderboard']);
@@ -79,6 +80,7 @@ export default async function activate(orca) {
   const client = collection = await createPluginCollection(orca, {
     endpoint, deviceGuid, initialZone: await setZoneFromSettings(), releaseVersion: pluginVersion,
     onServerVersion: updateServiceVersion,
+    onPeersChanged() { void controller?.checkActive({ force: true }); },
     onChange(summary) {
       try { orca.panels.post('tps.usage.changed', summary); } catch {}
     }
@@ -89,8 +91,12 @@ export default async function activate(orca) {
     if (result.ok) await orca.settings?.set('timeZone', requested || '');
     return result;
   }
+  const listPairedWorkspaces = createPairedWorkspaceLookup(orca, {
+    getEnvironmentIds: () => client.connectedEnvironments()
+  });
   const conversationReader = createHostConversationReader(orca, {
     includeRemote: () => client.replicaSyncEnabled(),
+    listRemoteWorkspaces: listPairedWorkspaces,
     includeOpen: true
   });
   registrations.push(
