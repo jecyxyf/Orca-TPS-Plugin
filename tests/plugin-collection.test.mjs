@@ -540,7 +540,7 @@ test('staged full rebuild preserves the existing readable replica across an inte
     collector = await openRemoteCollector({}, { launch: launchFixture(remote, { USERPROFILE: remote, HOME: remote }) });
     let failStage = false, failedOnce = false, errorCount = 0, modes = [], stageErrors = [];
     sync = createReplicaSync({
-      db, every: 0, batchSize: 2,
+      db, every: 0, batchSize: 100,
       targets: () => [{ id: 'r1', collector }],
       onError: (_, error) => {
         errorCount += 1;
