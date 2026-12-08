@@ -8,14 +8,16 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- Replaced the standalone background Tokens Manager daemon with direct plugin-owned collection: local logs and SQLite databases are scanned directly, and connected SSH hosts use a temporary Node.js SSH collector that deletes its temporary modules immediately after loading and exits automatically when Orca closes.
-- Unified local and remote usage storage in `~/.orca/tpsplugin/sync/tpslugin.db` with automatic first-run migration from legacy Tokens Manager databases and cleanup of legacy manager program files while leaving old `database` directories intact; kept the plugin ID unified as `tps-plugin` for in-place upgrades from 1.6.5–1.6.8.1.
-- Hardened the leaderboard service with browser confirmation-code sign-in (preserving 1.6.8 client compatibility), IPv6 `/64` rate limiting, per-account burst, minute, and round-byte caps, `Retry-After` backoff, session limits, stricter packet-size and TPS validation, and an 8-device per-account merge cap.
-- Expanded `.gitattributes` `export-ignore` rules to keep GitHub Release source archives compact while leaving repository assets, tests, and server code intact.
+- Replaced the standalone background Tokens Manager daemon with direct plugin-owned collection: local logs and SQLite databases are scanned directly, and SSH collection is opt-in (off by default) via the Personal Stats **SSH data sync** toggle, using a temporary Node.js SSH collector that deletes its temporary modules immediately after loading and exits automatically when Orca closes.
+- Replaced private `profile-state.db` workspace/session polling with Orca’s official Host API (`workspace.readContext`, `workspace.list`, `agents.list` with `agent:read`) and workspace/agent events (`workspace.changed`, `workspace.created`, `workspace.removed`, `agent.status.changed`), and raised the minimum Orca version to `1.4.260`.
+- Unified local and remote usage storage in `~/.orca/tpsplugin/sync/tpslugin.db`, moved panel cache out of Orca’s private userData directory to `~/.orca/tpsplugin/panel-cache.sqlite`, preserved automatic migration from legacy Tokens Manager databases, and kept the plugin ID unified as `tps-plugin` for in-place upgrades from 1.6.5–1.6.8.1.
+- Hardened the leaderboard service at `https://itps8.com` with browser confirmation-code sign-in (preserving 1.6.8 client compatibility), IPv6 `/64` rate limiting, per-account burst, minute, and round-byte caps, `Retry-After` backoff, session limits, stricter packet-size and TPS validation, an 8-device per-account merge cap, and zero requests before the user signs in or opens Leaderboard.
+- Expanded `.gitattributes` `export-ignore` rules to keep GitHub Release source archives compact, removed the obsolete `VALIDATION.json`, and updated README privacy disclosures.
 
 ### Added
 
-- Added a **Remote DB sync** toggle in **Personal Stats** (off by default) and the `replicaHosts` setting to sync zstd-compressed SQLite batches every 3 seconds to isolated remote replica paths (`~/.orca/tpsplugin/sync/replicas/<primaryId>.db`), supporting resumable initial creation, incremental deltas, and atomic staged rebuilds.
+- Added opt-in **SSH data sync** in **Personal Stats** (off by default) and the `replicaHosts` setting to enable SSH token collection and sync zstd-compressed SQLite batches every 3 seconds to isolated remote replica paths (`~/.orca/tpsplugin/sync/replicas/<primaryId>.db`), supporting resumable initial creation, incremental deltas, and atomic staged rebuilds.
+- Added **Remove Local TPS Data** (deleting local `~/.orca/tpsplugin`, plugin storage, and saved leaderboard tokens) and **Remove TPS Data from SSH Hosts** (disabling SSH sync before removing `~/.orca/tpsplugin` on connected SSH hosts) commands.
 - Added automatic local primary database recovery when the SQLite file is removed at runtime, bucket re-projection on statistics time-zone changes, and per-endpoint leaderboard credential isolation.
 
 ### Fixed

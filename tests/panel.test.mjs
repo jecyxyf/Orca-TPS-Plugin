@@ -32,9 +32,11 @@ test('version notices identify a newer leaderboard server above every tab', asyn
   assert.deepEqual(container.messages, []);
 });
 
-test('personal stats places a default-off Remote DB sync toggle with tooltip icon beside the mode switch', async () => {
+test('personal stats places a default-off SSH data sync toggle with hover popover beside the mode switch', async () => {
   const html = await readFile(panelPath, 'utf8');
-  assert.match(html, /class="war-controls-top"[\s\S]*?data-usage-mode="hourly"[\s\S]*?id="usage-remote-sync"[^>]+role="switch"[^>]+aria-checked="false"[^>]+data-i18n-title="remote-sync-tip"[\s\S]*?id="usage-remote-sync-tip"[^>]+data-i18n-title="remote-sync-tip"/);
+  assert.match(html, /class="war-controls-top"[\s\S]*?data-usage-mode="hourly"[\s\S]*?class="usage-remote-sync" title=""[\s\S]*?id="usage-remote-sync"[^>]+role="switch"[^>]+aria-checked="false"[^>]+data-i18n-title="remote-sync-tip"[\s\S]*?id="usage-remote-sync-tip"[^>]+title=""[^>]+aria-describedby="usage-remote-sync-popover"[\s\S]*?id="usage-remote-sync-popover"[^>]+role="tooltip"[^>]+data-i18n="remote-sync-tip"/);
+  assert.doesNotMatch(html, /\.usage-sync-tip\s*\{[^}]*cursor:\s*help/);
+  assert.match(html, /\.usage-sync-tip\s*\{[^}]*cursor:\s*default/);
   assert.match(html, /id="ladder-sign-in"[\s\S]*?id="ladder-login"[\s\S]*?class="ladder-login-icon"[\s\S]*?data-i18n="github-login"/);
   assert.match(html, /bridge\.request\('tps\.replica-sync'/);
   assert.match(html, /bridge\.on\('tps\.replica-sync\.changed'/);

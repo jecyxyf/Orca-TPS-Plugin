@@ -169,7 +169,7 @@
   "status.refreshing": "更新中",
   "status.partial-data": "一部のデータを取得できません。パネルを確認してください。",
   "status.click-refresh": "クリックして更新",
-  "notice.status-unavailable": "ステータスバーを利用できません。Orca 1.4.251 以降を使用してください。",
+  "notice.status-unavailable": "ステータスバーを利用できません。Orca 1.4.260 以降を使用してください。",
   "notice.read-current-failed": "現在の会話を読み込めませんでした。しばらくしてから更新してください。",
   "notice.empty-channel-requests": "このチャンネルには集計対象のリクエストがありません。",
   "notice.empty-conversation-requests": "この会話には集計対象のリクエストがありません。",
@@ -305,8 +305,8 @@
   "pose-walk": "全力疾走",
   "pose-idle": "息切れ",
   "pose-flat": "ゴロ寝",
-  "remote-sync-label": "リモートDB同期",
-  "remote-sync-tip": "オンでローカルDBを接続中のSSHホストへ同期します。オフでもリモート使用量のローカル収集には影響しません。",
+  "remote-sync-label": "SSHデータ同期",
+  "remote-sync-tip": "オンにすると接続中のSSHホストからトークン使用量を収集し、DB複製を同期します。オフのときはSSH接続を行いません。",
   "login-confirm-code": "確認コード:",
   "session-save-failed": "ログインセッションを保存できませんでした。しばらくしてからもう一度お試しください。"
 }

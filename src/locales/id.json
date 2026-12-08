@@ -169,7 +169,7 @@
   "status.refreshing": "Memuat ulang",
   "status.partial-data": "Sebagian data tidak tersedia. Lihat panel.",
   "status.click-refresh": "Klik untuk memuat ulang",
-  "notice.status-unavailable": "Bilah status tidak tersedia. Gunakan Orca 1.4.251 atau lebih baru.",
+  "notice.status-unavailable": "Bilah status tidak tersedia. Gunakan Orca 1.4.260 atau lebih baru.",
   "notice.read-current-failed": "Gagal membaca percakapan saat ini. Coba muat ulang nanti.",
   "notice.empty-channel-requests": "Tidak ada permintaan untuk dihitung di kanal ini.",
   "notice.empty-conversation-requests": "Tidak ada permintaan untuk dihitung dalam percakapan ini.",
@@ -305,8 +305,8 @@
   "pose-walk": "Lari Kencang",
   "pose-idle": "Terengah",
   "pose-flat": "Rebahan",
-  "remote-sync-label": "Sinkron DB jarak jauh",
-  "remote-sync-tip": "Menyinkronkan basis data lokal ke host SSH terhubung saat aktif. Mati tidak memengaruhi pengumpulan lokal.",
+  "remote-sync-label": "Sinkron data SSH",
+  "remote-sync-tip": "Saat aktif, mengumpulkan penggunaan token dari host SSH terhubung dan menyinkronkan salinan basis data. Saat mati, tidak membuat koneksi SSH.",
   "login-confirm-code": "Kode verifikasi:",
   "session-save-failed": "Tidak dapat menyimpan sesi masuk Anda. Coba lagi nanti."
 }

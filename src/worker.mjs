@@ -1,28 +1,53 @@
-import { readFile } from 'node:fs/promises';
+import { lstatSync } from 'node:fs';
+import { readFile, rm } from 'node:fs/promises';
+import path from 'node:path';
 import { parseEnv } from 'node:util';
 import manifest from '../orca-plugin.json' with { type: 'json' };
 import { createLocalePreferences } from './locales.mjs';
-import { readActiveConversation } from './active-conversation.mjs';
+import { createHostConversationReader } from './active-conversation.mjs';
 import { createTpsController } from './controller.mjs';
 import { createChannelCache } from './channel-cache.mjs';
+import { TOKENS_ROOT } from './database.mjs';
 import { openLocalUsageDb } from './local-usage-db.mjs';
-import { localUsageDatabasePath } from './harnesses.mjs';
+import { legacyLocalUsageDatabasePath, localUsageDatabasePath } from './harnesses.mjs';
 import { startLeaderboard } from './leaderboard.mjs';
 import { compareReleaseVersions, releaseVersionFromManifest, validInstallationId } from './leaderboard_stats.mjs';
 import { createPluginCollection } from './plugin-collection.mjs';
 
 const PANEL_VIEW_KEY = 'panel-view';
 const PANEL_VIEWS = new Set(['current-data', 'usage', 'leaderboard']);
-
 const INSTALLATION_KEY = 'leaderboard:installation-id';
+const DEFAULT_LEADERBOARD_ENDPOINT = 'https://itps8.com';
+const LEADERBOARD_SECRET = 'leaderboard-session';
+const LEADERBOARD_ACCOUNT_KEY = 'leaderboard:account';
+const STORAGE_KEYS = [
+  PANEL_VIEW_KEY, 'panel-language', 'tps:database-primary', 'tps:replica-sync-enabled',
+  'leaderboard:ranking-enabled', LEADERBOARD_ACCOUNT_KEY, INSTALLATION_KEY
+];
 const pluginVersion = releaseVersionFromManifest(manifest.version);
 let controller, collection, stopLeaderboard, stopPanelView, db, locales;
 let registrations = [];
 
+async function migrateLegacyPanelCache(currentPath) {
+  const legacyPath = legacyLocalUsageDatabasePath();
+  if (legacyPath === currentPath || !lstatSync(legacyPath, { throwIfNoEntry: false })?.isFile()) return undefined;
+  let guid;
+  let legacyDb;
+  try {
+    legacyDb = openLocalUsageDb(legacyPath);
+    guid = legacyDb.legacyDeviceGuid();
+  } catch { /* Ignore unreadable legacy cache. */ }
+  finally { legacyDb?.close(); }
+  await rm(path.dirname(legacyPath), { recursive: true, force: true }).catch(() => {});
+  return guid;
+}
+
 export default async function activate(orca) {
   await deactivate();
-  db = openLocalUsageDb(localUsageDatabasePath());
-  const migrationGuid = db.legacyDeviceGuid();
+  const cachePath = localUsageDatabasePath();
+  const migratedLegacyGuid = await migrateLegacyPanelCache(cachePath);
+  db = openLocalUsageDb(cachePath);
+  const migrationGuid = db.legacyDeviceGuid() ?? migratedLegacyGuid;
   const deviceGuid = validInstallationId(migrationGuid) ? migrationGuid : await orca.storage.get(INSTALLATION_KEY);
   const language = locales = await createLocalePreferences(orca.storage);
   const icons = readFile(new URL('./harness-icons.svg', import.meta.url), 'utf8')
@@ -32,7 +57,9 @@ export default async function activate(orca) {
     : language.select(payload.code, () => { void controller?.refreshLocale(); })));
   stopPanelView = registerPanelView(orca, language.t);
   const localEnv = await readFile(new URL('../.env.leaderboard.local', import.meta.url), 'utf8').catch(() => '');
-  const endpoint = process.env.ORCA_TPS_LEADERBOARD_URL || parseEnv(localEnv).ORCA_TPS_LEADERBOARD_URL || 'https://itps8.com';
+  const endpoint = process.env.ORCA_TPS_LEADERBOARD_URL || parseEnv(localEnv).ORCA_TPS_LEADERBOARD_URL || DEFAULT_LEADERBOARD_ENDPOINT;
+  let endpointOrigin;
+  try { endpointOrigin = new URL(endpoint).origin; } catch {}
   let serviceVersion;
   const versionStatus = () => ({
     pluginVersion,
@@ -62,23 +89,58 @@ export default async function activate(orca) {
     if (result.ok) await orca.settings?.set('timeZone', requested || '');
     return result;
   }
-  registrations.push(orca.panels.handle('tps.summary', client.summary),
+  const conversationReader = createHostConversationReader(orca, {
+    includeRemote: () => client.replicaSyncEnabled(),
+    includeOpen: true
+  });
+  registrations.push(
+    orca.panels.handle('tps.summary', client.summary),
     orca.panels.handle('tps.timezone', setTimeZone),
     orca.panels.handle('tps.replica-sync', async payload => {
       if (typeof payload?.enabled !== 'boolean') return { enabled: client.replicaSyncEnabled() };
       const result = await client.setReplicaSyncEnabled(payload.enabled);
       try { orca.panels.post('tps.replica-sync.changed', { enabled: result.enabled }); } catch {}
+      void controller?.checkActive({ force: true });
       return result;
-    }));
+    }),
+    orca.commands.register('tps.removeRemoteData', async () => {
+      const result = await client.removeRemoteData();
+      try { orca.panels.post('tps.replica-sync.changed', { enabled: client.replicaSyncEnabled() }); } catch {}
+      void controller?.checkActive({ force: true });
+      orca.log?.(`TPS remote data cleanup: removed=${result.removed} failed=${result.failed}`);
+      return result;
+    }),
+    orca.commands.register('tps.removeLocalData', async () => {
+      await deactivate();
+      await rm(TOKENS_ROOT, { recursive: true, force: true }).catch(() => {});
+      await rm(path.dirname(legacyLocalUsageDatabasePath()), { recursive: true, force: true }).catch(() => {});
+      const storageKeys = new Set(STORAGE_KEYS);
+      const secretKeys = new Set([LEADERBOARD_SECRET]);
+      if (endpointOrigin && endpointOrigin !== DEFAULT_LEADERBOARD_ENDPOINT) {
+        storageKeys.add(`${LEADERBOARD_ACCOUNT_KEY}:${endpointOrigin}`);
+        secretKeys.add(`${LEADERBOARD_SECRET}:${endpointOrigin}`);
+      }
+      const cleanups = [...storageKeys].map(key =>
+        orca.storage.delete ? orca.storage.delete(key) : orca.storage.set(key, null)
+      );
+      if (orca.grantedCapabilities?.includes('secrets:own') && orca.host?.has?.('secrets.delete')) {
+        for (const key of secretKeys) cleanups.push(orca.host.call('secrets.delete', { key }));
+      }
+      await Promise.allSettled(cleanups);
+      orca.log?.('TPS local data removed');
+      return { removed: true };
+    })
+  );
   if (orca.settings?.onDidChange) registrations.push(orca.settings.onDidChange(({ key }) => {
     if (key === 'timeZone') void Promise.resolve(setZoneFromSettings()).then(client.setTimeZone).catch(() => {});
     if (key === 'replicaHosts') void client.setReplicaHosts().catch(() => {});
   }));
   controller = createTpsController(orca, {
     cache: createChannelCache(db), locales: language,
-    pollMs: 250, livePollMs: 250, focusPollMs: 1000,
-    backgroundPollMs: 3000, backgroundLimit: 1, watchWorkspace: true,
-    readActive: () => readActiveConversation({ includeRemote: true, includeOpen: true }),
+    pollMs: 1000, livePollMs: 1000, focusPollMs: 5000,
+    backgroundPollMs: 5000, backgroundLimit: 1, watchWorkspace: true,
+    readActive: conversationReader.read,
+    onWorkspaceChanged: conversationReader.setContext,
     readSession: client.read,
     onOpenTargets: client.setTargets
   });

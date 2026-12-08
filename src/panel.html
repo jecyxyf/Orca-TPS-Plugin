@@ -916,13 +916,26 @@
     .usage-remote-sync-label { font-size: 11px; font-weight: 600; color: var(--tab-unselected, var(--muted)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .usage-sync-toggle { grid-area: auto; width: 28px; height: 24px; flex: none; }
     .usage-sync-tip {
+      position: relative;
       display: inline-grid; place-items: center; flex: none;
       width: 16px; height: 16px; border-radius: 50%;
-      color: var(--icon-color, var(--muted)); opacity: .78; cursor: help;
+      color: var(--icon-color, var(--muted)); opacity: .78; cursor: default;
       transition: opacity .15s ease, color .15s ease;
     }
-    .usage-sync-tip:hover { opacity: 1; color: var(--ink); }
+    .usage-sync-tip:hover, .usage-sync-tip:focus-visible { opacity: 1; color: var(--ink); }
     .usage-sync-tip svg { width: 13px; height: 13px; display: block; }
+    .usage-sync-popover {
+      position: absolute; top: calc(100% + 6px); inset-inline-end: 0; z-index: 6;
+      width: max-content; max-width: min(240px, calc(100vw - 44px));
+      padding: 6px 9px; border-radius: 8px;
+      background: var(--ink); color: var(--surface);
+      font-size: 11px; font-weight: 500; line-height: 1.45;
+      white-space: normal; text-align: start;
+      box-shadow: var(--shadow); pointer-events: none;
+      opacity: 0; visibility: hidden; transition: opacity .12s ease;
+    }
+    .usage-sync-tip:is(:hover, :focus-visible) .usage-sync-popover { opacity: 1; visibility: visible; }
+    #war:has(.usage-sync-tip:is(:hover, :focus-visible)) { position: relative; z-index: 3; }
     .war-period-tabs { width: 100%; min-width: 0; grid-template-columns: repeat(4, minmax(0, 1fr)); }
     .war-tab { min-width: 0; padding: 5px 4px; border: 0; border-radius: 10px; background: transparent; color: var(--tab-unselected, var(--muted)); font-size: 11px; font-weight: 650; cursor: pointer; }
     .war-period-tabs .war-tab { padding: 6px 4px; font-size: 13px; }
@@ -1434,16 +1447,17 @@
                 </svg>
               </button>
             </div>
-            <div class="usage-remote-sync">
+            <div class="usage-remote-sync" title="">
               <span class="usage-remote-sync-label" id="usage-remote-sync-label" data-i18n="remote-sync-label"></span>
               <button class="ladder-rank-toggle usage-sync-toggle" id="usage-remote-sync" data-testid="usage-remote-sync" type="button" role="switch" aria-checked="false"
                       aria-labelledby="usage-remote-sync-label" data-i18n-title="remote-sync-tip" disabled><span aria-hidden="true"></span></button>
-              <span class="usage-sync-tip" id="usage-remote-sync-tip" role="img" tabindex="0" data-i18n-title="remote-sync-tip" data-i18n-aria-label="remote-sync-tip">
+              <span class="usage-sync-tip" id="usage-remote-sync-tip" tabindex="0" title="" aria-describedby="usage-remote-sync-popover" data-i18n-aria-label="remote-sync-tip">
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <circle cx="8" cy="8" r="6.5"/>
                   <path d="M8 7.2v3.6"/>
                   <circle cx="8" cy="4.8" r=".6" fill="currentColor" stroke="none"/>
                 </svg>
+                <span class="usage-sync-popover" id="usage-remote-sync-popover" role="tooltip" data-i18n="remote-sync-tip"></span>
               </span>
             </div>
           </div>

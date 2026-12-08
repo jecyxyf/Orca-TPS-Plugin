@@ -32,7 +32,7 @@ jobs:
         run: |
           node -e '
             const fs = require("node:fs");
-            for (const file of ["orca-plugin.json", "package.json", "VALIDATION.json"]) {
+            for (const file of ["orca-plugin.json", "package.json"]) {
               const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
               if (!parsed) throw new Error(`Invalid JSON: ${file}`);
             }

@@ -169,7 +169,7 @@
   "status.refreshing": "Refreshing",
   "status.partial-data": "Some data is unavailable. See the panel.",
   "status.click-refresh": "Click to refresh",
-  "notice.status-unavailable": "The status bar is unavailable. Use Orca 1.4.251 or later.",
+  "notice.status-unavailable": "The status bar is unavailable. Use Orca 1.4.260 or later.",
   "notice.read-current-failed": "Could not read the current conversation. Try refreshing later.",
   "notice.empty-channel-requests": "This channel has no requests to count.",
   "notice.empty-conversation-requests": "This conversation has no requests to count.",
@@ -305,8 +305,8 @@
   "pose-walk": "Sprinting",
   "pose-idle": "Panting",
   "pose-flat": "Flatline",
-  "remote-sync-label": "Remote DB sync",
-  "remote-sync-tip": "Syncs your local database to connected SSH hosts when on. Off does not affect collecting remote usage locally.",
+  "remote-sync-label": "SSH data sync",
+  "remote-sync-tip": "When on, collects token usage from connected SSH hosts and syncs database replicas. When off, makes no SSH connections.",
   "login-confirm-code": "Verification code:",
   "session-save-failed": "Could not save your sign-in session. Try again later."
 }

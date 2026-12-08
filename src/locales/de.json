@@ -169,7 +169,7 @@
   "status.refreshing": "Wird aktualisiert",
   "status.partial-data": "Einige Daten sind nicht verfügbar. Details stehen im Bereich.",
   "status.click-refresh": "Zum Aktualisieren klicken",
-  "notice.status-unavailable": "Die Statusleiste ist nicht verfügbar. Verwenden Sie Orca 1.4.251 oder neuer.",
+  "notice.status-unavailable": "Die Statusleiste ist nicht verfügbar. Verwenden Sie Orca 1.4.260 oder neuer.",
   "notice.read-current-failed": "Die aktuelle Unterhaltung konnte nicht gelesen werden. Versuchen Sie später zu aktualisieren.",
   "notice.empty-channel-requests": "Dieser Kanal enthält keine auswertbaren Anfragen.",
   "notice.empty-conversation-requests": "Diese Unterhaltung enthält keine auswertbaren Anfragen.",
@@ -305,8 +305,8 @@
   "pose-walk": "Sprintet",
   "pose-idle": "Keucht",
   "pose-flat": "Flachlinie",
-  "remote-sync-label": "Remote-DB-Sync",
-  "remote-sync-tip": "Synchronisiert die lokale Datenbank bei Aktivierung mit verbundenen SSH-Hosts. Aus beeinträchtigt das lokale Sammeln nicht.",
+  "remote-sync-label": "SSH-Datensync",
+  "remote-sync-tip": "Erfasst bei Aktivierung Token-Daten verbundener SSH-Hosts und synchronisiert Datenbankkopien. Im deaktivierten Zustand werden keine SSH-Verbindungen aufgebaut.",
   "login-confirm-code": "Bestätigungscode:",
   "session-save-failed": "Die Anmeldesitzung konnte nicht gespeichert werden. Bitte später erneut versuchen."
 }

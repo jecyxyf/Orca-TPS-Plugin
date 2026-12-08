@@ -536,3 +536,35 @@ test('initial startup with no active target clears loading state immediately', a
   assert.equal(controller.state().emptyMessage, '当前没有打开对话。');
   controller.stop();
 });
+
+test('watchWorkspace subscribes to workspace and agent events and forwards workspace.changed context', async () => {
+  const host = fakeHost();
+  const listeners = new Map();
+  const seenContexts = [];
+  let reads = 0;
+  host.orca.events = {
+    on(event, fn) {
+      listeners.set(event, fn);
+      return { dispose: () => listeners.delete(event) };
+    }
+  };
+  const controller = createTpsController(host.orca, {
+    watchWorkspace: true, livePollMs: 0, focusPollMs: 60_000,
+    onWorkspaceChanged: ctx => seenContexts.push(ctx),
+    readActive: async () => { reads += 1; return { target: target('ev-' + reads) }; },
+    readSession: async active => result(active.sessionId, 30, 0.8, false)
+  });
+  await controller.start();
+  assert.deepEqual([...listeners.keys()].sort(), ['agent.status.changed', 'workspace.changed', 'workspace.created', 'workspace.removed']);
+  listeners.get('workspace.changed')({ context: { workspaceId: 'ws-next' } });
+  await settle();
+  await settle();
+  assert.deepEqual(seenContexts, [{ workspaceId: 'ws-next' }]);
+  assert.equal(reads, 2);
+  listeners.get('agent.status.changed')({ workspaceId: 'ws-next', state: 'done' });
+  await settle();
+  await settle();
+  assert.equal(reads, 3);
+  controller.stop();
+  assert.equal(listeners.size, 0);
+});

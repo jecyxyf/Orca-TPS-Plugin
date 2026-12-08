@@ -169,7 +169,7 @@
   "status.refreshing": "正在重新整理",
   "status.partial-data": "部分資料無法使用，詳見面板",
   "status.click-refresh": "點擊重新整理",
-  "notice.status-unavailable": "狀態列暫無法使用，請使用 Orca 1.4.251 或更新版本。",
+  "notice.status-unavailable": "狀態列暫無法使用，請使用 Orca 1.4.260 或更新版本。",
   "notice.read-current-failed": "暫時無法讀取目前對話，請稍後重新整理。",
   "notice.empty-channel-requests": "目前頻道還沒有可統計的請求紀錄。",
   "notice.empty-conversation-requests": "目前對話還沒有可統計的請求紀錄。",
@@ -305,8 +305,8 @@
   "pose-walk": "狂奔",
   "pose-idle": "喘息",
   "pose-flat": "躺平",
-  "remote-sync-label": "遠端資料同步",
-  "remote-sync-tip": "開啟後將本機資料庫同步至已連線的 SSH 主機；關閉時不影響收集遠端資料至本機。",
+  "remote-sync-label": "SSH資料採集同步",
+  "remote-sync-tip": "開啟後透過 SSH 收集已連線主機的 Token 資料並同步資料庫副本；關閉時不發起任何 SSH 連線。",
   "login-confirm-code": "確認碼：",
   "session-save-failed": "無法儲存登入憑證，請稍後再試。"
 }

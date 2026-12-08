@@ -245,23 +245,25 @@ test('plugin removes legacy manager files while keeping old databases, collects 
 
     assert.equal(plugin.replicaSyncEnabled(), false);
     plugin.start();
-    // Remote token data is still collected into the local database even while remote DB sync is off.
+    // While SSH data sync is off, local logs are scanned with zero SSH connections or remote touches.
+    await waitFor(() => plugin.summary().progress.done === 1);
+    const primaryOwner = store.get('tps:database-primary');
+    const remoteReplica = replicaDatabasePath(remote, primaryOwner);
+    await delay(160);
+    assert.equal(existsSync(path.join(remote, 'bin')), true,
+      'SSH hosts must not be contacted while SSH data sync is off');
+    assert.equal(await replicaRevision(remoteReplica), null,
+      'remote database must not be created while SSH data sync is off');
+    assert.equal(syncLog.length, 0);
+    assert.equal(configCalls.length, 0, 'signed-out plugin must not fetch leaderboard /config');
+
+    // Turning on SSH data sync enables SSH collection (cleaning remote legacy manager) and chunked replica sync.
+    assert.deepEqual(await plugin.setReplicaSyncEnabled(true), { enabled: true, saved: true });
     await waitFor(() => plugin.summary().progress.done === 2);
     for (const name of ['bundles', 'bin', 'release-bundle.json', 'bundle-version', 'socket-key', 'tokens-manager.sock', '.bundle-install.sock']) {
       assert.equal(existsSync(path.join(remote, name)), false, `remote legacy manager artifact ${name} must be deleted`);
     }
     assert.equal(existsSync(path.join(remote, 'database', 'tpslugin.db')), true, 'remote old database directory must be left untouched');
-
-    const primaryOwner = store.get('tps:database-primary');
-    const remoteReplica = replicaDatabasePath(remote, primaryOwner);
-    await delay(160);
-    assert.equal(await replicaRevision(remoteReplica), null,
-      'remote database must not be created while Remote DB sync is off');
-    assert.equal(syncLog.length, 0);
-    assert.equal(configCalls.length, 0, 'signed-out plugin must not fetch leaderboard /config');
-
-    // Turning on Remote DB sync creates the remote replica under sync/replicas/<owner>.db and syncs in batches.
-    assert.deepEqual(await plugin.setReplicaSyncEnabled(true), { enabled: true, saved: true });
     await waitFor(async () => {
       const localRev = (await replicaRevision(pluginDatabasePath(local)))?.revision;
       const remoteRev = (await completedReplica(remote, primaryOwner))?.revision;
@@ -449,7 +451,7 @@ test('moving the primary during a scan rebuilds local data and refreshes an enab
   const after = { ...request(250), id: 'after-move' };
   const scanPaused = Promise.withResolvers(), resumeScan = Promise.withResolvers();
   let source = { key: 'fixture', stamp: 'before', records: [before] };
-  const store = new Map();
+  const store = new Map([['tps:replica-sync-enabled', true]]);
   const route = { id: 'ssh:fixture', name: 'fixture', aliases: [], destination: { host: 'fixture', port: 22, username: 'test' } };
   const plugin = await createPluginCollection({
     storage: { get: async key => store.get(key), set: async (key, value) => store.set(key, value) }
@@ -485,14 +487,15 @@ test('moving the primary during a scan rebuilds local data and refreshes an enab
   try {
     const primaryOwner = store.get('tps:database-primary');
     plugin.start();
+    await waitFor(() => state(local)?.requests.length === 1);
+    assert.equal(state(remote, primaryOwner), undefined);
+    await plugin.setReplicaSyncEnabled(true);
     const initial = await waitFor(() => {
       if (plugin.summary().progress?.done !== 2) return null;
       const current = state(local);
       return current?.requests.length === 2 && current;
     });
     assert.ok(initial.requests.includes(before.id));
-    assert.equal(state(remote, primaryOwner), undefined);
-    await plugin.setReplicaSyncEnabled(true);
     await waitFor(async () => (await completedReplica(remote, primaryOwner))?.revision === initial.revision);
 
     source = { key: 'fixture', stamp: 'after', records: [before, after] };
@@ -963,7 +966,7 @@ test('changing a remote host device GUID retires the old GUID instead of double 
 
   // Write a Codex log on remote.
   await writeCodexLog(remote, { sessionId: 'guid-swap', cwd: '/project', input: 350, output: 600, at: now });
-  const store = new Map();
+  const store = new Map([['tps:replica-sync-enabled', true]]);
   const route = { id: 'ssh:swap', name: 'swap', aliases: [], destination: { host: 'swap.example', port: 22, username: 'u' } };
   const makePlugin = () => createPluginCollection({
     storage: { get: async key => store.get(key), set: async (key, value) => store.set(key, value) },
@@ -1001,5 +1004,64 @@ test('changing a remote host device GUID retires the old GUID instead of double 
     assert.equal(plugin.summary().windows.past365.requests, 2);
     assert.equal(plugin.summary().windows.past365.tokens, 1950);
     assert.equal(afterSwap.windows.past365.tokens, 1950);
+  } finally { await plugin.close(); }
+});
+
+test('SSH discovery never runs while SSH data sync is off, disconnects on off, and removeRemoteData cleans unique hosts', async t => {
+  const local = await directory(t);
+  let lookupCalls = 0, closedCollectors = 0;
+  const removedHosts = [];
+  const routes = [
+    { id: 'ssh:a', name: 'box-a', aliases: [], destination: { host: '10.0.0.1', port: 22, username: 'u' } },
+    { id: 'ssh:a-dup', name: 'box-a-alias', aliases: [], destination: { host: '10.0.0.1', port: 22, username: 'u' } },
+    { id: 'ssh:b', name: 'box-b', aliases: [], destination: { host: '10.0.0.2', port: 22, username: 'u' } }
+  ];
+  const store = new Map();
+  const plugin = await createPluginCollection({
+    storage: { get: async key => store.get(key), set: async (key, value) => store.set(key, value) },
+    settings: { get: async () => '' },
+    log: () => {}
+  }, {
+    root: local, initialZone: 'UTC', endpoint: 'https://example.invalid',
+    lookup: async () => { lookupCalls += 1; return routes; },
+    scanEvery: 30, replicaEvery: 0,
+    parser: { async *readSince() {} },
+    openRemote: async dest => ({
+      closed: false,
+      async request(method) {
+        if (method === 'identify') return { guid: dest.host === '10.0.0.1' ? '11111111-1111-4111-8111-111111111111' : '22222222-2222-4222-8222-222222222222', platform: 'linux', hasHistory: false };
+        return {};
+      },
+      async close() { this.closed = true; closedCollectors += 1; }
+    }),
+    removeRemote: async dest => { removedHosts.push(dest.host); }
+  });
+  try {
+    plugin.start();
+    await delay(120);
+    assert.equal(lookupCalls, 0, 'SSH lookup must not run while SSH data sync is off');
+
+    await plugin.setReplicaSyncEnabled(true);
+    await waitFor(() => lookupCalls >= 1);
+    await delay(80);
+    await plugin.setReplicaSyncEnabled(false);
+    assert.ok(closedCollectors >= 1, 'turning SSH data sync off must close active SSH collectors');
+    const callsAfterOff = lookupCalls;
+    await delay(120);
+    assert.equal(lookupCalls, callsAfterOff, 'SSH lookup must remain stopped after turning off');
+
+    await plugin.setReplicaSyncEnabled(true);
+    await waitFor(() => lookupCalls > callsAfterOff);
+    await delay(80);
+    const closedBeforeCleanup = closedCollectors;
+    const cleaned = await plugin.removeRemoteData();
+    assert.deepEqual(cleaned, { removed: 2, failed: 0, total: 2 });
+    assert.deepEqual(removedHosts.sort(), ['10.0.0.1', '10.0.0.2']);
+    assert.equal(plugin.replicaSyncEnabled(), false, 'removeRemoteData must disable SSH data sync');
+    assert.equal(store.get('tps:replica-sync-enabled'), false, 'removeRemoteData must persist SSH data sync disabled');
+    assert.ok(closedCollectors > closedBeforeCleanup, 'removeRemoteData must close active collectors before deleting');
+    const callsAfterCleanup = lookupCalls;
+    await delay(120);
+    assert.equal(lookupCalls, callsAfterCleanup, 'SSH discovery must not reconnect after removeRemoteData');
   } finally { await plugin.close(); }
 });

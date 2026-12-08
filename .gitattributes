@@ -8,7 +8,6 @@ docs/ export-ignore
 .agents/ export-ignore
 .github/ export-ignore
 AGENTS.md export-ignore
-VALIDATION.json export-ignore
 orca-catalog.json export-ignore
 .gitignore export-ignore
 .dockerignore export-ignore

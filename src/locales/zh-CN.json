@@ -169,7 +169,7 @@
   "status.refreshing": "正在刷新",
   "status.partial-data": "部分数据不可用，详见面板",
   "status.click-refresh": "点击刷新",
-  "notice.status-unavailable": "状态栏暂不可用，请使用 Orca 1.4.251 或更新版本。",
+  "notice.status-unavailable": "状态栏暂不可用，请使用 Orca 1.4.260 或更新版本。",
   "notice.read-current-failed": "暂时无法读取当前对话，请稍后刷新。",
   "notice.empty-channel-requests": "当前频道还没有可统计的请求记录。",
   "notice.empty-conversation-requests": "当前对话还没有可统计的请求记录。",
@@ -305,8 +305,8 @@
   "pose-walk": "狂奔",
   "pose-idle": "喘息",
   "pose-flat": "躺平",
-  "remote-sync-label": "远程数据同步",
-  "remote-sync-tip": "开启后将本机数据库同步到已连接的 SSH 主机；关闭时不影响拉取远程数据到本地。",
+  "remote-sync-label": "SSH数据采集同步",
+  "remote-sync-tip": "开启后通过 SSH 采集已连接主机的 Token 数据并同步数据库副本；关闭时不发起任何 SSH 连接。",
   "login-confirm-code": "确认码：",
   "session-save-failed": "无法保存登录凭证，请稍后重试。"
 }

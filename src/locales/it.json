@@ -169,7 +169,7 @@
   "status.refreshing": "Aggiornamento",
   "status.partial-data": "Alcuni dati non sono disponibili. Consulta il pannello.",
   "status.click-refresh": "Fai clic per aggiornare",
-  "notice.status-unavailable": "La barra di stato non è disponibile. Usa Orca 1.4.251 o una versione successiva.",
+  "notice.status-unavailable": "La barra di stato non è disponibile. Usa Orca 1.4.260 o una versione successiva.",
   "notice.read-current-failed": "Impossibile leggere la conversazione corrente. Prova ad aggiornare più tardi.",
   "notice.empty-channel-requests": "Questo canale non contiene richieste da conteggiare.",
   "notice.empty-conversation-requests": "Questa conversazione non contiene richieste da conteggiare.",
@@ -305,8 +305,8 @@
   "pose-walk": "Scatto",
   "pose-idle": "Ansima",
   "pose-flat": "Piatto",
-  "remote-sync-label": "Sync DB remoto",
-  "remote-sync-tip": "Sincronizza il database locale sugli host SSH connessi se attivo. Spento non influisce sulla raccolta locale.",
+  "remote-sync-label": "Sync dati SSH",
+  "remote-sync-tip": "Se attivo, raccoglie i token dagli host SSH connessi e sincronizza le copie del database. Se spento, non effettua alcuna connessione SSH.",
   "login-confirm-code": "Codice di verifica:",
   "session-save-failed": "Impossibile salvare la sessione di accesso. Riprova più tardi."
 }

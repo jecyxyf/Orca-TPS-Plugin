@@ -169,7 +169,7 @@
   "status.refreshing": "Actualisation en cours",
   "status.partial-data": "Certaines données sont indisponibles. Consultez le panneau.",
   "status.click-refresh": "Cliquer pour actualiser",
-  "notice.status-unavailable": "La barre d’état est indisponible. Utilisez Orca 1.4.251 ou ultérieur.",
+  "notice.status-unavailable": "La barre d’état est indisponible. Utilisez Orca 1.4.260 ou ultérieur.",
   "notice.read-current-failed": "Impossible de lire la conversation actuelle. Réessayez plus tard.",
   "notice.empty-channel-requests": "Aucune requête à compter dans ce canal.",
   "notice.empty-conversation-requests": "Aucune requête à compter dans cette conversation.",
@@ -305,8 +305,8 @@
   "pose-walk": "Sprint",
   "pose-idle": "Essoufflé",
   "pose-flat": "À plat",
-  "remote-sync-label": "Sync BD distante",
-  "remote-sync-tip": "Synchronise la base locale vers les hôtes SSH connectés si activé. Désactivé n'affecte pas la collecte locale.",
+  "remote-sync-label": "Sync données SSH",
+  "remote-sync-tip": "Activé, collecte les tokens des hôtes SSH connectés et synchronise les copies de la base. Désactivé, n'établit aucune connexion SSH.",
   "login-confirm-code": "Code de vérification :",
   "session-save-failed": "Impossible d'enregistrer votre session de connexion. Réessayez plus tard."
 }

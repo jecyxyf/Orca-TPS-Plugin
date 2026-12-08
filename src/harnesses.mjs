@@ -40,9 +40,17 @@ export function defaultRoots({ home = homedir(), env = process.env, platform = p
   };
 }
 
-export function localUsageDatabasePath(options = {}) {
+export function legacyLocalUsageDatabasePath(options = {}) {
   const join = (options.platform ?? process.platform) === 'win32' ? path.win32.join : path.posix.join;
   return join(defaultRoots(options).userData, 'tps-plugin', 'usage.sqlite');
+}
+
+export function localUsageDatabasePath(options = {}) {
+  const home = options.home ?? homedir();
+  const env = options.env ?? process.env;
+  const join = (options.platform ?? process.platform) === 'win32' ? path.win32.join : path.posix.join;
+  const root = env.ORCA_TPS_TOKENS_ROOT || join(home, '.orca', 'tpsplugin');
+  return join(root, 'panel-cache.sqlite');
 }
 
 export function normalizeComparePath(rawPath, platform = process.platform) {

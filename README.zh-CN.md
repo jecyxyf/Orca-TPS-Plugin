@@ -2,7 +2,7 @@
 
 **[English](./README.md)** · **简体中文** · **[Orca 插件目录](https://api.onorca.dev/plugins/jecyxyf/orca-tps-plugin)**
 
-[![Orca 1.4.251+](https://img.shields.io/badge/Orca-%3E%3D1.4.251-blue.svg)](https://github.com/stablyai/orca)
+[![Orca 1.4.260+](https://img.shields.io/badge/Orca-%3E%3D1.4.260-blue.svg)](https://github.com/stablyai/orca)
 [![CI](https://github.com/jecyxyf/Orca-TPS-Plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/jecyxyf/Orca-TPS-Plugin/actions/workflows/ci.yml)
 [![MIT 许可](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub Star 数](https://img.shields.io/github/stars/jecyxyf/Orca-TPS-Plugin?style=social)](https://github.com/jecyxyf/Orca-TPS-Plugin)
@@ -12,9 +12,8 @@
 >
 > 娱乐插件，屎山代码，能用就行。
 >
-> - **轻量无管家采集**：不再运行独立后台管家进程。插件直接读取本机数据，通过临时 SSH 进程采集已连接主机的用量，随 Orca 关闭自动退出，不在远程残留脚本。
-> - **纯内存运行**：服务端没有数据库，全程纯内存运行，不记录任何用户信息。
-> - **目录收录**：当前版本不知什么原因，一直未能被官方插件目录收录。
+> - **轻量无管家采集**：不再运行独立后台管家进程。默认只统计本机数据，零 SSH 连接；手动开启 SSH数据采集同步 后，再通过临时 SSH 进程采集并同步已连接主机，随 Orca 关闭自动退出，不在远程残留脚本。
+> - **纯内存算榜**：天梯榜服务没有用量数据库，用量与速度排名全程纯内存运行；仅在登录天梯榜时把 GitHub 账号 ID、用户名、登录态和封禁状态保存在服务器状态文件 `leaderboard.bin` 中。
 > - **开发计划**：后续只做维护修复；在到达 **1,000 Star** 之前，不再开发新功能。
 >
 > 希望这个插件可以给您的编程旅途带来快乐。
@@ -66,8 +65,8 @@ TPS Plugin 在 Orca 右侧栏显示 AI 请求的 Token 用量和生成速度。�
 - 顶部图标胶囊一键切换**按天数**或**按小时**统计，支持查看 **1天**、**7天**、**30天** 与 **365天** 数据。
 - 汇总显示总用量（含缓存读写）、请求数和今日最大单次速度；新数据到来时触发数字滚动增长、行闪光和 `+Δ` 增量提示。
 - **模型数据**顶部配备彩色分段占比条，支持按**用量**或**均速**排序切换，对齐显示各模型图标、用量、请求数与平均速度。
-- 365 天**活跃星图**支持下落唤醒入场动画与星点闪烁效果；无需登录即可自动合并本机与 SSH 主机用量。
-- 右上角提供**远程数据同步**开关（默认关闭），开启后可将本地汇总库分批压缩同步到已连接 SSH 主机的独立副本路径。
+- 365 天**活跃星图**支持下落唤醒入场动画与星点闪烁效果；开启 **SSH数据采集同步** 后自动合并本机与 SSH 主机用量。
+- 右上角提供 **SSH数据采集同步** 开关（默认关闭），统一控制是否通过 SSH 采集已连接主机的 Token 数据并分批压缩同步到远程独立副本路径；关闭时不发起任何 SSH 连接。
 
 <p align="center">
   <img src="./assets/readme/zh-CN/personal-stats.jpg" width="270" alt="中文个人统计页，展示用量汇总、模型占比条、模型均速和活跃星图">
@@ -116,13 +115,12 @@ TPS Plugin 在 Orca 右侧栏显示 AI 请求的 Token 用量和生成速度。�
 
 ## 5. 原理描述
 
-- 本机插件每秒采集本机和已连接 SSH 主机的用量，写入 `~/.orca/tpsplugin/sync/tpslugin.db`。远程采集通过临时 SSH Node.js 进程运行，模块载入内存后立即删除临时文件，随 Orca 关闭自动退出。
+- 本机插件每秒采集本机用量写入 `~/.orca/tpsplugin/sync/tpslugin.db`，面板缓存存放在 `~/.orca/tpsplugin/panel-cache.sqlite`（不写入 Orca 私有配置目录）。
 - 写入前会检查本地主库是否还在指定路径。文件缺失时，插件会自动建库并重新采集仍可读取的用量记录，无需重启 Orca。
-- 插件在个人统计页右侧提供**远程数据同步**开关（默认关闭）。关闭时仍照常拉取远程主机 Token 数据写入本地主库，但不往远程写库；开启后每 3 秒分批压缩同步到已连接 SSH 主机的 `~/.orca/tpsplugin/sync/replicas/<主库ID>.db`（与对方自身主库隔离，远端无副本时自动创建并支持带增量的断线续传，后续仅传增量，中断时保留原有可读副本），也可在设置里限定同步主机。
-- 从旧版管家（1.6.5–1.6.8.1）升级时，首次启动会自动导入本地和远程旧库历史并清理旧版管家程序文件，不改动原有 `database` 目录。
-- 个人统计和活跃星图始终从本地主库汇总。GitHub 账号匹配只用于筛选上报天梯榜的各设备用量和速度样本。
-- 天梯榜服务器在内存里计算排名，用量和速度数据只保存在内存中。 [服务端说明](./server/README.md)
-- 天梯榜服务器无需数据库。原始会话日志留在设备上，GitHub 账号和登录状态保存在服务器文件中。
+- 个人统计页右侧的 **SSH数据采集同步** 开关默认关闭。关闭时不发起任何 SSH 连接；开启后才通过临时 SSH Node.js 进程采集已连接主机的 Token 数据写入本地主库（模块载入内存后立即删除临时文件，随 Orca 关闭自动退出），同时每 3 秒分批压缩同步到远程 `~/.orca/tpsplugin/sync/replicas/<主库ID>.db`（与对方主库隔离，支持断线续传、增量更新和中断保护，也可在设置里用 `replicaHosts` 限定同步主机）。关闭开关会立即断开全部 SSH 采集进程。
+- 从旧版管家（1.6.5–1.6.8.1）升级时，首次启动会自动导入本地旧库历史（开启 SSH数据采集同步 后导入远程旧库）并清理旧版管家程序文件，不改动原有 `database` 目录。
+- **隐私与网络说明**：默认可选天梯榜服务地址为 `https://itps8.com`。[服务端说明](./server/README.md) 在你主动登录或打开天梯榜前，插件不会向 `https://itps8.com` 发送任何请求，且远程 SSH 主机永远不会连接天梯榜或接收你的登录令牌。登录后的设备仅上报逐次请求的时间、Token 数、生成速度、模型名、工具名、统计时区与设备 ID，绝不上传提示词、代码、文件路径或原始会话内容。服务端只在内存中计算用量和速度排名，仅把 GitHub 账号 ID、用户名、登录态与封禁状态保存在服务器状态文件 `leaderboard.bin` 中。
+- **数据清理命令**：插件提供 **Remove Local TPS Data**（清除本机 `~/.orca/tpsplugin`、插件存储与本地天梯榜登录令牌）和 **Remove TPS Data from SSH Hosts**（自动关闭 SSH 同步并清理已连接 SSH 主机上的 `~/.orca/tpsplugin`）两条命令，方便彻底卸载清理。
 
 ## 6. 安装指南
 
@@ -132,9 +130,9 @@ TPS Plugin 在 Orca 右侧栏显示 AI 请求的 Token 用量和生成速度。�
 > - **从 1.6.4 及更早版本升级**：1.6.5 起调整了插件结构并迁移了天梯榜服务器，请先在 Orca 中卸载旧版，再安装 **1.6.9**。
 > - **从 1.6.5–1.6.8.1 升级**：插件 ID 已统一为 `tps-plugin`，可直接原地升级，自动导入旧版管家历史并清理旧管家程序，保留原有旧库目录。
 
-- **环境要求**　Windows 或 Linux 上使用 Orca 1.4.251 或更新版本。采集 SSH 工作区用量时，远程主机需安装支持 SQLite 和 zstd 的 Node.js 22.15 或更新版本。
+- **环境要求**　Windows 或 Linux 上使用 Orca 1.4.260 或更新版本。采集 SSH 工作区用量时，远程主机需安装支持 SQLite 和 zstd 的 Node.js 22.15 或更新版本。
 - **插件目录安装**　在 **Orca → 设置 → 插件** 中搜索 **TPS**，选择 **jecyxyf** 发布的插件，安装并确认权限。[查看插件条目](https://api.onorca.dev/plugins/jecyxyf/orca-tps-plugin)
 - **从 GitHub Release 安装 1.6.9**　下载并解压[1.6.9 源码 ZIP](https://github.com/jecyxyf/Orca-TPS-Plugin/archive/refs/tags/v1.6.9.zip)（或在本地切到 `v1.6.9` 标签）。在 Orca 的 **设置 → 插件 → 开发目录** 中添加包含 `orca-plugin.json` 的目录，然后启用插件。
-- **打开插件与远程同步**　在 Orca 右侧栏打开 **TPS Plugin**。远程数据库同步默认关闭，可在**个人统计**页右上角手动开启；如需只同步部分主机，可在插件设置 **Token database replica hosts** 中填入主机名称或 SSH ID（英文逗号分隔）。
+- **打开插件与 SSH 数据采集同步**　在 Orca 右侧栏打开 **TPS Plugin**。SSH数据采集同步 默认关闭（零 SSH 连接），需要统计和同步 SSH 主机时可在**个人统计**页右上角手动开启；如需只向部分主机同步副本，可在插件设置 **Token database replica hosts** 中填入主机名称或 SSH ID（英文逗号分隔）。
 
 [MIT 许可](./LICENSE) · [第三方许可声明](./THIRD_PARTY_NOTICES.md)

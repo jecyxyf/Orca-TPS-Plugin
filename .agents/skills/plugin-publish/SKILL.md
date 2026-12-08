@@ -26,7 +26,7 @@ description: 负责 TPS Plugin 的版本发布。核对版本，更新中英文 
 ## 发布包体积控制
 
 - 保持 GitHub Release 源码包体积最小，只保留插件运行、上架和许可必需文件：`src/`、`orca-plugin.json`、`package.json`、`orca-plugin.json` 当前引用的 `assets/` 图标和截图、`README.md`、`README.zh-CN.md`、`CHANGELOG.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 及 `native/CC-Switch-LICENSE`。
-- 不需要从仓库删除宣传素材、旧版截图、测试或服务端代码，统一通过根目录 `.gitattributes` 的 `export-ignore` 排除：`assets/promo/`、`assets/readme/`、`assets/logo.png`、已不再引用的旧版 `assets/<version>/`、`tests/`、`server/`、`docs/`、`.agents/`、`.github/`、`AGENTS.md`、`VALIDATION.json`、`orca-catalog.json`、`.gitignore`、`.dockerignore`、`.gitattributes`。每次切换新版商店截图目录后，把不再引用的旧版 `assets/<version>/` 同步加入 `.gitattributes`。
+- 不需要从仓库删除宣传素材、旧版截图、测试或服务端代码，统一通过根目录 `.gitattributes` 的 `export-ignore` 排除：`assets/promo/`、`assets/readme/`、`assets/logo.png`、已不再引用的旧版 `assets/<version>/`、`tests/`、`server/`、`docs/`、`.agents/`、`.github/`、`AGENTS.md`、`orca-catalog.json`、`.gitignore`、`.dockerignore`、`.gitattributes`。每次切换新版商店截图目录后，把不再引用的旧版 `assets/<version>/` 同步加入 `.gitattributes`。
 - 准备发布提交前，用 `git archive --worktree-attributes`（提交后用 `git archive HEAD`）导出测试包并核验：
   1. 确认导出清单不含 `assets/promo/`、`assets/readme/`、`assets/logo.png`、旧版截图、`tests/`、`server/`、`docs/` 和隐藏配置目录。
   2. 记录导出包的未压缩体积和 ZIP 压缩体积，避免无关大文件漏进 Release。

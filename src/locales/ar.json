@@ -169,7 +169,7 @@
   "status.refreshing": "جارٍ التحديث",
   "status.partial-data": "بعض البيانات غير متاحة. راجع اللوحة.",
   "status.click-refresh": "انقر للتحديث",
-  "notice.status-unavailable": "شريط الحالة غير متاح. استخدم Orca 1.4.251 أو أحدث.",
+  "notice.status-unavailable": "شريط الحالة غير متاح. استخدم Orca 1.4.260 أو أحدث.",
   "notice.read-current-failed": "تعذّرت قراءة المحادثة الحالية. حاول التحديث لاحقًا.",
   "notice.empty-channel-requests": "لا توجد طلبات لاحتسابها في هذه القناة.",
   "notice.empty-conversation-requests": "لا توجد طلبات لاحتسابها في هذه المحادثة.",
@@ -305,8 +305,8 @@
   "pose-walk": "انطلاق سريع",
   "pose-idle": "يلهث",
   "pose-flat": "خط مسطح",
-  "remote-sync-label": "مزامنة قاعدة البيانات البعيدة",
-  "remote-sync-tip": "يزامن قاعدة البيانات المحلية إلى مضيفي SSH المتصلين عند التفعيل. الإيقاف لا يؤثر على الجمع المحلي.",
+  "remote-sync-label": "مزامنة بيانات SSH",
+  "remote-sync-tip": "عند التفعيل، يجمع استخدام الرموز من مضيفي SSH المتصلين ويزامن نسخ قاعدة البيانات. عند الإيقاف، لا يُجري أي اتصالات SSH.",
   "login-confirm-code": "رمز التحقق:",
   "session-save-failed": "تعذر حفظ جلسة تسجيل الدخول. حاول مرة أخرى لاحقاً."
 }

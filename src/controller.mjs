@@ -68,7 +68,7 @@ function isTransientPage(notice) {
 export function createTpsController(orca, {
   readActive, readSession, now = Date.now, pollMs = 5000, focusPollMs = 250,
   livePollMs = focusPollMs, backgroundPollMs = pollMs, backgroundLimit = 2, watchWorkspace = false,
-  holdActivityMs = 120_000, onOpenTargets = () => {}, cache, locales
+  holdActivityMs = 120_000, onOpenTargets = () => {}, onWorkspaceChanged, cache, locales
 } = {}) {
   const t = locales?.t ?? sourceMessage;
   const translateNotice = locales?.notice ?? sourceNotice;
@@ -295,10 +295,17 @@ export function createTpsController(orca, {
     );
     const firstRefresh = refresh();
     if (watchWorkspace && orca.events?.on) {
-      registrations.push(orca.events.on('workspace.changed', () => {
+      const triggerContext = () => {
         nextContext = true;
         void poll().catch(() => orca.log(t('notice.background-refresh-failed')));
+      };
+      registrations.push(orca.events.on('workspace.changed', payload => {
+        onWorkspaceChanged?.(payload?.context);
+        triggerContext();
       }));
+      for (const event of ['workspace.created', 'workspace.removed', 'agent.status.changed']) {
+        try { registrations.push(orca.events.on(event, triggerContext)); } catch {}
+      }
     }
     if (livePollMs > 0) {
       contextDueAt = now() + focusPollMs;

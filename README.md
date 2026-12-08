@@ -2,7 +2,7 @@
 
 **English** · **[简体中文](./README.zh-CN.md)** · **[Orca plugin directory](https://api.onorca.dev/plugins/jecyxyf/orca-tps-plugin)**
 
-[![Orca 1.4.251+](https://img.shields.io/badge/Orca-%3E%3D1.4.251-blue.svg)](https://github.com/stablyai/orca)
+[![Orca 1.4.260+](https://img.shields.io/badge/Orca-%3E%3D1.4.260-blue.svg)](https://github.com/stablyai/orca)
 [![CI](https://github.com/jecyxyf/Orca-TPS-Plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/jecyxyf/Orca-TPS-Plugin/actions/workflows/ci.yml)
 [![MIT License](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/jecyxyf/Orca-TPS-Plugin?style=social)](https://github.com/jecyxyf/Orca-TPS-Plugin)
@@ -12,9 +12,8 @@
 >
 > Just a fun side-project plugin — spaghetti code, if it works, it works.
 >
-> - **Managerless collection**: No standalone background daemon. The plugin reads local usage directly, collects from connected SSH hosts via a temporary SSH process, and exits cleanly with Orca without leaving remote scripts behind.
-> - **In-memory only**: The leaderboard server has no database, runs purely in memory, and stores no user data.
-> - **Directory listing**: For reasons unknown, this version still hasn’t been picked up by the official plugin directory yet.
+> - **Managerless & opt-in SSH collection**: No standalone background daemon. By default the plugin only reads local usage with zero SSH connections; once you turn on SSH data sync, it uses a temporary SSH process for connected hosts and exits cleanly with Orca without leaving remote scripts behind.
+> - **In-memory rankings**: The leaderboard server has no usage database and keeps usage and speed rankings purely in memory; only GitHub account IDs, usernames, sign-in sessions, and ban states are stored in a server state file (`leaderboard.bin`) when you sign in.
 > - **Roadmap**: Maintenance fixes only from here on — no new features until **1,000 stars**.
 >
 > Hope this plugin brings a bit of joy to your coding journey.
@@ -66,8 +65,8 @@ Open **TPS Plugin** in Orca’s right sidebar to switch between **Current Data**
 - Switch between **By Day** and **By Hour** modes with the top icon capsule, and review usage across **1 day**, **7 days**, **30 days**, and **365 days**.
 - View total usage (including cache reads and writes), request count, and today’s max single-request speed; incoming usage animates with count-up numbers, row flashes, and `+Δ` badges.
 - Inspect **Model data** with a segmented share bar at the top and toggle between sorting by **Usage** or **Speed**, showing each model’s Harness icon, tokens, request count, and average speed.
-- Explore the 365-day **Activity star map** with a drop-in entrance animation and twinkling stars. Combines local and SSH usage automatically without signing in.
-- Toggle **Remote DB sync** in the top-right corner (off by default) to sync compressed database batches to isolated replica paths on connected SSH hosts.
+- Explore the 365-day **Activity star map** with a drop-in entrance animation and twinkling stars. Combines local and SSH usage automatically once SSH data sync is enabled.
+- Toggle **SSH data sync** in the top-right corner (off by default) to opt in to SSH token collection and compressed replica sync for connected SSH hosts; when off, zero SSH connections are made.
 
 <p align="center">
   <img src="./assets/readme/en/personal-stats.jpg" width="270" alt="English Personal Stats tab showing totals, model share bar, average speed, and activity star map">
@@ -116,13 +115,12 @@ Click the palette button in the top-right header to open the live **Theme** pane
 
 ## 5. How it works
 
-- The desktop plugin scans local and connected SSH sources every second and stores the results in one SQLite database under `~/.orca/tpsplugin/sync/tpslugin.db`. Remote collection runs in a temporary SSH Node.js process that deletes its temp modules immediately after loading and exits automatically when Orca closes.
+- The desktop plugin scans local usage every second into `~/.orca/tpsplugin/sync/tpslugin.db` and stores panel cache in `~/.orca/tpsplugin/panel-cache.sqlite` (outside Orca’s private userData directory).
 - Before writing, the plugin checks that the local database is still at that path. If the file is missing, it creates a new database and rescans the available usage records without restarting Orca.
-- Personal Stats includes a **Remote DB sync** toggle on the right (off by default). When off, remote token usage is still collected into the local database without writing to remote hosts; when turned on, the plugin syncs compressed batches every three seconds to `~/.orca/tpsplugin/sync/replicas/<primaryId>.db` on connected SSH hosts (isolated from each host’s own primary database, creating the replica if missing, resuming across disconnects with delta catch-up, sending incremental updates afterward, and keeping the previous readable copy on interrupted rebuilds), with optional host filtering in settings.
-- Upgrading from the legacy Tokens Manager (1.6.5–1.6.8.1) automatically imports local and remote database history on first run and cleans up legacy manager program files without modifying old `database` directories.
-- Personal Stats and the activity star map always use the data in the local database. GitHub account matching applies only to the per-device usage and speed samples sent to the leaderboard.
-- The leaderboard server calculates rankings in memory and keeps usage and speed data in memory only. [Server guide](./server/README.md)
-- The leaderboard server runs without a database. Raw session logs stay on your devices, and GitHub account and sign-in data are stored in a file on the server.
+- The **SSH data sync** toggle in Personal Stats is off by default. When off, the plugin makes zero SSH connections. Turning it on enables SSH collection via a temporary Node.js SSH process (which deletes its temporary modules immediately on load and exits automatically when Orca closes) and syncs compressed batches every three seconds to `~/.orca/tpsplugin/sync/replicas/<primaryId>.db` on connected SSH hosts (isolated from each host’s own primary database, supporting resumable creation, incremental deltas, interrupted-rebuild protection, and optional `replicaHosts` filtering). Turning it off immediately closes all SSH collectors.
+- Upgrading from the legacy Tokens Manager (1.6.5–1.6.8.1) automatically imports local database history on first run (and remote history when SSH data sync is turned on) and cleans up legacy manager program files without modifying old `database` directories.
+- **Privacy & network notes**: The optional default leaderboard server is `https://itps8.com` ([Server guide](./server/README.md)). The plugin makes zero requests to `https://itps8.com` until you sign in or open the Leaderboard tab, and remote SSH hosts never contact the leaderboard or receive your sign-in token. Signed-in devices upload only per-request timestamp, token counts, generation speed, model name, harness name, statistics time zone, and an installation device ID—never prompts, code, file paths, or raw transcripts. The server computes usage and speed rankings purely in memory and stores only GitHub account IDs, usernames, sign-in sessions, and ban states in `leaderboard.bin`.
+- **Cleanup commands**: Run **Remove Local TPS Data** to delete local `~/.orca/tpsplugin` data, plugin storage, and saved leaderboard tokens, or **Remove TPS Data from SSH Hosts** to disable SSH sync and remove `~/.orca/tpsplugin` from connected SSH hosts.
 
 ## 6. Installation
 
@@ -132,9 +130,9 @@ Click the palette button in the top-right header to open the live **Theme** pane
 > - **From 1.6.4 or earlier**: Version 1.6.5 and later changed the plugin structure and moved the leaderboard to a new server. Uninstall the old TPS Plugin in Orca before installing **1.6.9**.
 > - **From 1.6.5–1.6.8.1**: The plugin ID remains unified as `tps-plugin`, so you can upgrade in place; legacy manager history is imported automatically and legacy manager files are cleaned up while keeping old database directories intact.
 
-- **Requirements.** Use Orca 1.4.251 or later on Windows or Linux. For SSH workspace usage, the remote host needs Node.js 22.15 or later with SQLite and zstd support.
+- **Requirements.** Use Orca 1.4.260 or later on Windows or Linux. For SSH workspace usage, the remote host needs Node.js 22.15 or later with SQLite and zstd support.
 - **Install from the plugin directory.** In Orca, open **Settings → Plugins**, search for **TPS** by **jecyxyf**, then install it and review the permissions. [View the plugin listing](https://api.onorca.dev/plugins/jecyxyf/orca-tps-plugin)
 - **Install 1.6.9 from GitHub Release.** Download and extract the [1.6.9 source ZIP](https://github.com/jecyxyf/Orca-TPS-Plugin/archive/refs/tags/v1.6.9.zip) (or check out the `v1.6.9` tag). In Orca, open **Settings → Plugins → Development folders…**, add the folder containing `orca-plugin.json`, and enable the plugin.
-- **Open the plugin & remote sync.** Select **TPS Plugin** in Orca’s right sidebar. Remote database sync is off by default and can be enabled from the **Remote DB sync** toggle in **Personal Stats**; to sync only selected hosts, list their names or SSH IDs (comma-separated) in **Token database replica hosts**.
+- **Open the plugin & SSH data sync.** Select **TPS Plugin** in Orca’s right sidebar. SSH data sync is off by default (zero SSH connections) and can be turned on from **Personal Stats** to collect and sync SSH hosts; to limit replica sync to selected hosts, list their names or SSH IDs (comma-separated) in **Token database replica hosts**.
 
 [MIT License](./LICENSE) · [Third-party notices](./THIRD_PARTY_NOTICES.md)

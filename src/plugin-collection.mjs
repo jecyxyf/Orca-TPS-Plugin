@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { openRemoteCollector, transferFile, transferId } from './collection-transport.mjs';
+import { openRemoteCollector, removeRemoteTpsDirectory, transferFile, transferId } from './collection-transport.mjs';
 import {
   adoptLocalPrimaryId, cleanupLegacyManager, legacyDatabasePath, openPluginDatabase,
   PluginDatabaseReinitialized, readRemoteDeviceCache, TOKENS_ROOT
@@ -40,6 +40,7 @@ function collectRoots(targets, platform) {
 export async function createPluginCollection(orca, {
   endpoint, root = TOKENS_ROOT, deviceGuid, initialZone, releaseVersion, clock = Date.now,
   fetcher = fetch, lookup = createConnectedSshLookup(orca), openRemote = openRemoteCollector,
+  removeRemote = removeRemoteTpsDirectory,
   copy = transferFile, parser = new HarnessParser(), scanEvery = 1000, replicaEvery = 3000,
   replicaBatchSize, replicaSend, onChange = () => {}, onServerVersion = () => {}
 }) {
@@ -227,9 +228,25 @@ export async function createPluginCollection(orca, {
     }
   }
 
+  function disconnectPeers() {
+    const closing = [];
+    if (discovery) closing.push(discovery);
+    for (const peer of peers.values()) {
+      if (peer.collector) closing.push(track(peer.collector.close()));
+      if (peer.job) closing.push(peer.job);
+    }
+    peers.clear();
+    byDevice.clear();
+    labels.clear();
+    nextDiscovery = 0;
+    return Promise.allSettled(closing);
+  }
+
   async function discover() {
+    if (!replicaSyncEnabled) return;
     const online = await lookup(signal);
     signal.throwIfAborted();
+    if (!replicaSyncEnabled) return;
     const byAddress = new Map();
     for (const route of online) {
       const address = sourceAddress(route.destination);
@@ -266,6 +283,7 @@ export async function createPluginCollection(orca, {
   function tick() {
     if (signal.aborted) return;
     startScan(local, scanLocal);
+    if (!replicaSyncEnabled) return;
     for (const peer of peers.values()) startScan(peer, () => scanRemote(peer));
     if (!discovery && clock() >= nextDiscovery) {
       nextDiscovery = clock() + REMOTE_DISCOVERY_MS;
@@ -384,8 +402,39 @@ export async function createPluginCollection(orca, {
     const writing = replicaSyncWrite.then(() => orca.storage.set(REPLICA_SYNC_KEY, enabled));
     replicaSyncWrite = writing.catch(() => {});
     const saved = await writing.then(() => true, () => false);
-    if (replicaSyncEnabled && running) replicas.tick();
+    if (replicaSyncEnabled) {
+      nextDiscovery = 0;
+      if (running) {
+        tick();
+        replicas.tick();
+      }
+    } else {
+      await disconnectPeers();
+    }
     return { enabled: replicaSyncEnabled, saved };
+  }
+
+  async function removeRemoteData() {
+    if (replicaSyncEnabled) await setReplicaSyncEnabled(false);
+    else await disconnectPeers();
+    const online = await lookup(signal);
+    signal.throwIfAborted();
+    const destinations = new Map();
+    for (const route of online) {
+      const address = sourceAddress(route.destination);
+      if (!destinations.has(address)) destinations.set(address, route.destination);
+    }
+    let removed = 0, failed = 0;
+    for (const destination of destinations.values()) {
+      try {
+        await removeRemote(destination, { signal });
+        removed += 1;
+      } catch (error) {
+        failed += 1;
+        log('remote cleanup', error);
+      }
+    }
+    return { removed, failed, total: destinations.size };
   }
 
   const configuration = setInterval(() => { if (reporter.accountId) reporter.configure(db); }, 1000);
@@ -400,7 +449,7 @@ export async function createPluginCollection(orca, {
       scanning?.unref?.();
       publishRound();
     },
-    read, tick, setReplicaHosts,
+    read, tick, setReplicaHosts, removeRemoteData,
     replicaSyncEnabled: () => replicaSyncEnabled,
     setReplicaSyncEnabled,
     setTargets(value) { selected = value ?? []; },

@@ -199,3 +199,15 @@ export async function transferFile(destination, direction, local, remote, signal
   const [status] = await result;
   if (status !== 0) throw new Error('SFTP transfer failed');
 }
+
+export async function removeRemoteTpsDirectory(destination, { signal, timeout = 15_000 } = {}) {
+  const child = launchSshCommand(destination, 'rm -rf "$HOME/.orca/tpsplugin"', { signal });
+  const timer = setTimeout(() => { if (child.exitCode === null) child.kill(); }, timeout);
+  try {
+    child.stdin.end();
+    const [status] = await once(child, 'close');
+    if (status !== 0) throw new Error('Remote cleanup failed');
+  } finally {
+    clearTimeout(timer);
+  }
+}

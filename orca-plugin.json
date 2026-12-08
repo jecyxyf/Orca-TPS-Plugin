@@ -4,7 +4,7 @@
   "id": "tps-plugin",
   "name": "TPS Plugin",
   "version": "1.6.9",
-  "description": "Track request speed in Orca, collect local and SSH usage into SQLite, and join a live cross-device leaderboard with GitHub.",
+  "description": "Track request speed in Orca, store usage in local SQLite, optionally collect and sync SSH hosts, and optionally join the live leaderboard at itps8.com.",
   "author": {
     "name": "jecyxyf",
     "url": "https://github.com/jecyxyf"
@@ -38,13 +38,18 @@
     }
   ],
   "engines": {
-    "orca": ">=1.4.251"
+    "orca": ">=1.4.260"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "src/worker.mjs",
   "contributes": {
-    "events": [{ "on": "workspace.changed" }],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "agent.status.changed" }
+    ],
     "panels": [
       {
         "id": "history",
@@ -58,6 +63,14 @@
       {
         "id": "tps.refresh",
         "title": "Refresh TPS Data"
+      },
+      {
+        "id": "tps.removeRemoteData",
+        "title": "Remove TPS Data from SSH Hosts"
+      },
+      {
+        "id": "tps.removeLocalData",
+        "title": "Remove Local TPS Data"
       }
     ],
     "settings": [
@@ -72,7 +85,7 @@
       {
         "key": "replicaHosts",
         "title": "Token database replica hosts",
-        "description": "Comma-separated names or SSH IDs of connected Orca hosts to limit replica sync when Remote DB sync is turned on in Personal Stats. Leave blank to sync to all connected SSH hosts.",
+        "description": "Comma-separated names or SSH IDs of connected Orca hosts to limit replica sync when SSH data sync is turned on in Personal Stats. Leave blank to sync to all connected SSH hosts.",
         "type": "string",
         "default": "",
         "maxLength": 1024
@@ -94,6 +107,9 @@
     },
     {
       "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
     },
     {
       "kind": "secrets:own"
