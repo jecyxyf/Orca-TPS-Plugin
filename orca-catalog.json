@@ -11,11 +11,104 @@
         "url": "https://github.com/jecyxyf/Orca-TPS-Plugin.git",
         "ref": "main"
       },
-      "description": "Track live request speed and token usage in Orca. Compare models, spot daily trends, and join a cross-device leaderboard with GitHub sign-in.",
+      "description": "Track request speed in Orca, store usage in local SQLite, optionally collect and sync SSH hosts, and optionally join the live leaderboard at itps8.com.",
       "categories": [
         "productivity"
       ],
       "releases": [
+        {
+          "version": "1.6.9",
+          "commit": "bbdb45ae58993c07c75978150fb27c15468d0868",
+          "contentHash": "18f52a07019a42f4ac7e081174b8d2dcd546db575cf4cc48855b569080eb0cb5",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.260",
+          "name": "TPS Plugin",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "TPS Plugin"
+            },
+            {
+              "kind": "commands",
+              "name": "Refresh TPS Data"
+            },
+            {
+              "kind": "commands",
+              "name": "Remove TPS Data from SSH Hosts"
+            },
+            {
+              "kind": "commands",
+              "name": "Remove Local TPS Data"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "🚀 — tokens/s · 🍪 Cache hit —"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "workspace:read",
+            "agent:read",
+            "secrets:own",
+            "settings:own"
+          ],
+          "images": {
+            "icon": {
+              "path": "assets/1.6.3/icon.png",
+              "alt": "TPS Plugin",
+              "sha256": "1472b8516e267e29fa651aa50c600eb1f7739610463137237cbd9f147abac353",
+              "width": 128,
+              "height": 128
+            },
+            "cover": {
+              "path": "assets/1.6.7/cover.jpg",
+              "alt": "TPS Plugin overview with Current Data, Personal Stats, and Leaderboard in the Orca sidebar",
+              "sha256": "17d37fe25bb81609745d21c3cdf07d9b6bd19a8c82aa9b4983a84fc38e9ac52a",
+              "width": 800,
+              "height": 500
+            },
+            "screenshots": [
+              {
+                "path": "assets/1.6.7/current-data.jpg",
+                "alt": "Orca sidebar request cards showing generation speed, first-token latency, output, and cache hit rate across 16 harnesses",
+                "sha256": "2a3c10238950c3135450f1ccd8658ad2a7e9ffed3a9d735e024d0bf6b1284685",
+                "width": 1280,
+                "height": 800
+              },
+              {
+                "path": "assets/1.6.7/personal-stats.jpg",
+                "alt": "Personal Stats shows usage totals, segmented model share bar, average generation speeds, and a 365-day activity star map",
+                "sha256": "da1fe80e3eda4f85c18b9011862dc958920badd3775681ae9f62e116950b48b6",
+                "width": 1280,
+                "height": 800
+              },
+              {
+                "path": "assets/1.6.7/leaderboard.jpg",
+                "alt": "Orca sidebar showing 1-day royal tier badges and live ECG heartbeat waves alongside the Speed tab",
+                "sha256": "69f061d3f4101c0272e89dcd193c8010ed587f9afa3581ef2e135adcff74c1e7",
+                "width": 1280,
+                "height": 800
+              }
+            ]
+          },
+          "changelog": "Replaces the standalone Tokens Manager daemon with direct plugin collection and opt-in temporary SSH collection, switches workspace and agent tracking to Orca Host APIs (requiring Orca 1.4.260+), keeps leaderboard credentials local with opt-in requests to itps8.com, adds local and remote cleanup commands, moves panel cache outside Orca userData, fixes Antigravity model parsing, and slims GitHub Release archives."
+        },
         {
           "version": "1.6.8",
           "commit": "98303ff6ead02d3f1355ad576c2e0f3c1691ad5f",
