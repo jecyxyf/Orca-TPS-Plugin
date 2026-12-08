@@ -9,13 +9,110 @@
       "source": {
         "kind": "git",
         "url": "https://github.com/jecyxyf/Orca-TPS-Plugin.git",
-        "ref": "main"
+        "ref": "release"
       },
       "description": "Track request speed in Orca, store usage in local SQLite, optionally collect and sync SSH hosts, and optionally join the live leaderboard at itps8.com.",
       "categories": [
         "productivity"
       ],
       "releases": [
+        {
+          "version": "1.6.10",
+          "commit": "05b99071cd99306da63fdd1f0f41ee8cfb461624",
+          "contentHash": "db7663793d0a9fb3d80e0994d86bbedf763df87a50ee9945241cb1843d361526",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.260",
+          "name": "TPS Plugin",
+          "license": "MIT",
+          "repository": "https://github.com/jecyxyf/Orca-TPS-Plugin",
+          "homepage": "https://github.com/jecyxyf/Orca-TPS-Plugin#readme",
+          "updatedAt": "2026-12-08",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "TPS Plugin"
+            },
+            {
+              "kind": "commands",
+              "name": "Refresh TPS Data"
+            },
+            {
+              "kind": "commands",
+              "name": "Remove TPS Data from SSH Hosts"
+            },
+            {
+              "kind": "commands",
+              "name": "Remove Local TPS Data"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "🚀 — tokens/s · 🍪 Cache hit —"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "workspace:read",
+            "agent:read",
+            "secrets:own",
+            "settings:own"
+          ],
+          "images": {
+            "icon": {
+              "path": "assets/1.6.3/icon.png",
+              "alt": "TPS Plugin",
+              "sha256": "1472b8516e267e29fa651aa50c600eb1f7739610463137237cbd9f147abac353",
+              "width": 128,
+              "height": 128
+            },
+            "cover": {
+              "path": "assets/1.6.7/cover.jpg",
+              "alt": "TPS Plugin overview with Current Data, Personal Stats, and Leaderboard in the Orca sidebar",
+              "sha256": "17d37fe25bb81609745d21c3cdf07d9b6bd19a8c82aa9b4983a84fc38e9ac52a",
+              "width": 800,
+              "height": 500
+            },
+            "screenshots": [
+              {
+                "path": "assets/1.6.7/current-data.jpg",
+                "alt": "Orca sidebar request cards showing generation speed, first-token latency, output, and cache hit rate across 16 harnesses",
+                "sha256": "2a3c10238950c3135450f1ccd8658ad2a7e9ffed3a9d735e024d0bf6b1284685",
+                "width": 1280,
+                "height": 800
+              },
+              {
+                "path": "assets/1.6.7/personal-stats.jpg",
+                "alt": "Personal Stats shows usage totals, segmented model share bar, average generation speeds, and a 365-day activity star map",
+                "sha256": "da1fe80e3eda4f85c18b9011862dc958920badd3775681ae9f62e116950b48b6",
+                "width": 1280,
+                "height": 800
+              },
+              {
+                "path": "assets/1.6.7/leaderboard.jpg",
+                "alt": "Orca sidebar showing 1-day royal tier badges and live ECG heartbeat waves alongside the Speed tab",
+                "sha256": "69f061d3f4101c0272e89dcd193c8010ed587f9afa3581ef2e135adcff74c1e7",
+                "width": 1280,
+                "height": 800
+              }
+            ]
+          },
+          "changelog": "Publishes release tags from a dedicated slim release branch containing only runtime, listing, and license files (71 files, ~1.41 MiB), keeping promo assets, README animations, tests, server code, docs, and repository metadata out of Orca installs and GitHub Releases; stabilizes Windows CI staged replica rebuild tests."
+        },
         {
           "version": "1.6.9",
           "commit": "2218ee7fc1e467dc8273d96de5d3d76cd3832d1e",
