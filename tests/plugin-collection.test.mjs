@@ -538,11 +538,14 @@ test('staged full rebuild preserves the existing readable replica across an inte
     view.commitSource('s1', 'v1', Array.from({ length: 5 }, (_, i) => ({ ...request(100 + i), id: 'req-' + i })), now);
 
     collector = await openRemoteCollector({}, { launch: launchFixture(remote, { USERPROFILE: remote, HOME: remote }) });
-    let failStage = false, failedOnce = false, errorCount = 0, modes = [];
+    let failStage = false, failedOnce = false, errorCount = 0, modes = [], stageErrors = [];
     sync = createReplicaSync({
       db, every: 0, batchSize: 2,
       targets: () => [{ id: 'r1', collector }],
-      onError: () => { errorCount += 1; },
+      onError: (_, error) => {
+        errorCount += 1;
+        if (!failStage) stageErrors.push(error?.message ?? String(error));
+      },
       send: async (c, method, data) => {
         if (method === 'replicaBegin') modes.push(data.mode);
         if (failStage && method === 'replicaBatch' && !failedOnce) {
@@ -578,6 +581,7 @@ test('staged full rebuild preserves the existing readable replica across an inte
     failStage = false;
     await waitFor(async () => {
       sync.tick();
+      assert.deepEqual(stageErrors, []);
       return (await replicaRevision(remoteFile, true))?.revision === targetRev;
     });
     assert.ok(modes.includes('stage'));
@@ -626,16 +630,18 @@ test('recreating the primary database across restarts triggers a staged rebuild 
     assert.ok(newRev < oldRev);
     assert.notEqual(newGen, oldGen);
 
-    const modes = [];
+    const modes = [], rebuildErrors = [];
     sync = createReplicaSync({
       db, every: 0, targets: () => [{ id: 'r1', collector }],
+      onError: (_, error) => rebuildErrors.push(error?.message ?? String(error)),
       send: async (c, method, data) => {
         if (method === 'replicaBegin') modes.push(data.mode);
         return c.request(method, data);
       }
     });
-    sync.tick();
     await waitFor(async () => {
+      sync.tick();
+      assert.deepEqual(rebuildErrors, []);
       const state = await completedReplica(remote, owner);
       return state?.generation === newGen && state?.revision === newRev;
     });

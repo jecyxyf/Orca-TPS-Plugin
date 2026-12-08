@@ -81,8 +81,30 @@ function prepareReplicaStatements(db) {
   };
 }
 
+const TRANSIENT_FS_ERRORS = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+async function retryFs(operation, attempts = 15) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (attempt >= attempts || !TRANSIENT_FS_ERRORS.has(error?.code)) throw error;
+      await new Promise(resolve => setTimeout(resolve, Math.min(100, 20 * (attempt + 1))));
+    }
+  }
+}
+
+async function unlinkIfPresent(filename, { bestEffort = false } = {}) {
+  try {
+    await retryFs(() => unlink(filename));
+  } catch (error) {
+    if (error?.code === 'ENOENT' || (bestEffort && TRANSIENT_FS_ERRORS.has(error?.code))) return;
+    throw error;
+  }
+}
+
 async function removeDatabaseFiles(filename) {
-  for (const suffix of ['', '-wal', '-shm']) await unlink(filename + suffix).catch(missing);
+  for (const suffix of ['', '-wal', '-shm']) await unlinkIfPresent(filename + suffix);
 }
 
 export function createRemoteOperations(directory = root(), { staleStageMs = STALE_STAGE_MS } = {}) {
@@ -439,16 +461,12 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
           const current = await inspectReplica(owner);
           if (replace || !current.exists || current.syncCursor !== null || (dbGeneration && current.generation !== dbGeneration) || current.revision < revision) {
             if (current.exists) {
-              try { sealSnapshot(destination); }
-              catch {
-                for (const suffix of ['-wal', '-shm']) await unlink(destination + suffix).catch(missing);
-              }
-            } else {
-              for (const suffix of ['-wal', '-shm']) await unlink(destination + suffix).catch(missing);
+              try { sealSnapshot(destination); } catch {}
             }
+            for (const suffix of ['-wal', '-shm']) await unlinkIfPresent(destination + suffix);
             await chmod(target, 0o600);
-            await rename(target, destination);
-            for (const suffix of ['-wal', '-shm']) await unlink(destination + suffix).catch(missing);
+            await retryFs(() => rename(target, destination));
+            for (const suffix of ['-wal', '-shm']) await unlinkIfPresent(destination + suffix, { bestEffort: true });
           }
           await rm(workDir, { recursive: true, force: true }).catch(() => {});
         }
