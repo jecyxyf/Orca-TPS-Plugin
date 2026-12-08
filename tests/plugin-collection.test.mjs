@@ -1109,7 +1109,7 @@ function createInProcessCollector(remoteRoot, onCall) {
   };
 }
 
-function makeTestCollection(root, { routes = [], hosts = {}, syncEnabled = true, scanEvery = 40, replicaEvery = 60, onRemoteCall, store } = {}) {
+function makeTestCollection(root, { routes = [], hosts = {}, syncEnabled = true, scanEvery = 40, replicaEvery = 60, onRemoteCall, store, parser } = {}) {
   const mem = store ?? new Map([['tps:replica-sync-enabled', syncEnabled]]);
   const collectors = [];
   return createPluginCollection({
@@ -1120,7 +1120,7 @@ function makeTestCollection(root, { routes = [], hosts = {}, syncEnabled = true,
     root, initialZone: 'UTC', endpoint: 'https://example.invalid',
     lookup: async () => routes,
     scanEvery, replicaEvery, replicaBatchSize: 100,
-    parser: { async *readSince() {} },
+    parser: parser ?? { async *readSince() {} },
     openRemote: async dest => {
       const targetRoot = hosts[dest.host];
       if (!targetRoot) throw new Error('Unknown test host: ' + dest.host);
@@ -1496,4 +1496,150 @@ test('sync skips stale duplicate replaced device GUIDs and empty devices while k
     dbLocal.close();
     dbRemote.close();
   }
+});
+
+const syncDay = at => new Date(at).toISOString().slice(0, 10);
+const syncRecord = (id, at, tokens = 100) => ({ ...request(tokens, at), id });
+const miniOnlyRoute = [{ id: 'ssh:mini', name: 'mini', aliases: [], destination: { host: 'mini.local', port: 22, username: 'u' } }];
+
+function deviceSeenIds(root, guid) {
+  const raw = new DatabaseSync(pluginDatabasePath(root), { readOnly: true });
+  try {
+    return raw.prepare('SELECT id FROM seen WHERE id >= ? AND id < ?').all(guid + '\x1f', guid + '\x20')
+      .map(row => JSON.parse(row.id.slice(guid.length + 1)).at(-1)).sort();
+  } finally { raw.close(); }
+}
+
+function dropDetailsForDay(root, day) {
+  const raw = new DatabaseSync(pluginDatabasePath(root));
+  try { raw.prepare('DELETE FROM details WHERE day = ?').run(day); } finally { raw.close(); }
+}
+
+function openSyncPair(base) {
+  const srcRoot = path.join(base, 'src'), dstRoot = path.join(base, 'dst');
+  const src = openPluginDatabase(srcRoot, { owner: randomUUID(), deviceGuid: randomUUID(), timeZone: 'UTC', now: () => now });
+  const dst = openPluginDatabase(dstRoot, { owner: randomUUID(), deviceGuid: randomUUID(), timeZone: 'UTC', now: () => now });
+  return { srcRoot, dstRoot, src, dst, close() { src.close(); dst.close(); } };
+}
+
+test('replacing an old day keeps the local day when it holds requests the remote copy lacks', async t => {
+  const pair = openSyncPair(await directory(t));
+  const guid = randomUUID();
+  const oldAt = now - 45 * 86_400_000;
+  try {
+    pair.src.register(guid, 'linux', 'UTC');
+    pair.src.view(guid).commitSource('s', 'v1', [syncRecord('r1', oldAt), syncRecord('r2', oldAt + 1), syncRecord('r3', oldAt + 2)], now);
+    pair.dst.register(guid, 'linux', 'UTC');
+    pair.dst.view(guid).commitSource('s', 'v1', [syncRecord('r1', oldAt), syncRecord('r4-local-only', oldAt + 3)], now);
+    dropDetailsForDay(pair.srcRoot, syncDay(oldAt));
+    dropDetailsForDay(pair.dstRoot, syncDay(oldAt));
+    await mergeFromDatabaseFile(pair.dst, pluginDatabasePath(pair.srcRoot), { localGuid: pair.dst.deviceGuid });
+    assert.deepEqual(deviceSeenIds(pair.dstRoot, guid), ['r1', 'r4-local-only']);
+  } finally { pair.close(); }
+});
+
+test('details already pruned beyond 32 days are never pulled back from a remote copy', async t => {
+  const pair = openSyncPair(await directory(t));
+  const guid = randomUUID();
+  const oldAt = now - 40 * 86_400_000;
+  try {
+    for (const db of [pair.src, pair.dst]) {
+      db.register(guid, 'linux', 'UTC');
+      db.view(guid).commitSource('s', 'v1', [syncRecord('o1', oldAt), syncRecord('o2', oldAt + 1)], now);
+    }
+    dropDetailsForDay(pair.dstRoot, syncDay(oldAt));
+    const plans = planDeviceSync(pair.dst.syncManifest().devices, readDatabaseSyncManifest(pluginDatabasePath(pair.srcRoot)).devices, { now });
+    assert.deepEqual(plans, []);
+    await mergeFromDatabaseFile(pair.dst, pluginDatabasePath(pair.srcRoot), { localGuid: pair.dst.deviceGuid });
+    assert.equal(pair.dst.dayDetailCount(guid, syncDay(oldAt)), 0);
+  } finally { pair.close(); }
+});
+
+test('a failed pull followed by a successful push still pulls the peer on the next cycle', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini');
+  const owner1 = randomUUID();
+  seedLocalDeviceData(pc1, owner1, [syncRecord('pc1-a', now - 3000)]);
+  seedLocalDeviceData(mini, randomUUID(), [syncRecord('mini-a', now - 2000)]);
+  let failures = 0;
+  const p1 = await makeTestCollection(pc1, {
+    routes: miniOnlyRoute, hosts: { 'mini.local': mini },
+    store: new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]]),
+    onRemoteCall: (_, method) => {
+      if (method === 'syncManifest' && failures < 2) { failures += 1; throw new Error('transient ssh hiccup'); }
+    }
+  });
+  try {
+    p1.start();
+    await waitFor(() => p1.summary()?.windows?.past365?.requests === 2);
+    assert.equal(failures, 2);
+    assert.equal(p1.summary().windows.past365.tokens, 1400);
+  } finally { await p1.close(); }
+});
+
+test('equal request counts with different request IDs on the same day are detected and merged', async t => {
+  const pair = openSyncPair(await directory(t));
+  const guid = randomUUID();
+  const at = now - 2 * 86_400_000;
+  try {
+    pair.src.register(guid, 'linux', 'UTC');
+    pair.src.view(guid).commitSource('projA', 'v1', [syncRecord('shared', at + 100), syncRecord('only-remote', at)], now);
+    pair.dst.register(guid, 'linux', 'UTC');
+    pair.dst.view(guid).commitSource('projB', 'v1', [syncRecord('shared', at + 100), syncRecord('only-local', at + 50)], now);
+    const plans = planDeviceSync(pair.dst.syncManifest().devices, readDatabaseSyncManifest(pluginDatabasePath(pair.srcRoot)).devices, { now });
+    assert.equal(plans.length, 1);
+    await mergeFromDatabaseFile(pair.dst, pluginDatabasePath(pair.srcRoot), { localGuid: pair.dst.deviceGuid });
+    assert.deepEqual(deviceSeenIds(pair.dstRoot, guid), ['only-local', 'only-remote', 'shared']);
+  } finally { pair.close(); }
+});
+
+test('a peer re-merging our pushes costs only a device digest, with no day or row fetches', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini');
+  const owner1 = randomUUID(), ownerMini = randomUUID();
+  seedLocalDeviceData(pc1, owner1, [syncRecord('pc1-a', now - 5000)]);
+  seedLocalDeviceData(mini, ownerMini, [syncRecord('mini-a', now - 4000)]);
+  let scans = 0;
+  const liveParser = {
+    async *readSince() {
+      scans += 1;
+      yield { key: 'live', stamp: 'v' + scans, records: Array.from({ length: scans }, (_, i) => syncRecord('live-' + i, now - 60_000 + i)) };
+    }
+  };
+  const calls = new Map();
+  const p1 = await makeTestCollection(pc1, {
+    routes: miniOnlyRoute, hosts: { 'mini.local': mini }, parser: liveParser,
+    store: new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]]),
+    onRemoteCall: (_, method) => calls.set(method, (calls.get(method) ?? 0) + 1)
+  });
+  const pMini = await makeTestCollection(mini, { store: new Map([['tps:database-primary', ownerMini], ['tps:replica-sync-enabled', false]]) });
+  try {
+    p1.start();
+    pMini.start();
+    await waitFor(() => (calls.get('replicaEnd') ?? 0) >= 2 && p1.summary()?.windows?.past365?.requests >= 2);
+    const before = { days: calls.get('syncDeviceDays') ?? 0, rows: calls.get('syncExport') ?? 0, pushes: calls.get('replicaEnd') ?? 0, digests: calls.get('syncManifest') ?? 0 };
+    await delay(1200);
+    assert.ok((calls.get('replicaEnd') ?? 0) - before.pushes >= 3, 'pushes continue while local data grows');
+    assert.ok((calls.get('syncManifest') ?? 0) - before.digests >= 1, 'Mini re-merged our pushes, so digests were requested');
+    assert.equal((calls.get('syncDeviceDays') ?? 0) - before.days, 0, 'no per-day fetch for our own echoed device');
+    assert.equal((calls.get('syncExport') ?? 0) - before.rows, 0, 'no row fetch for our own echoed device');
+  } finally { await Promise.all([p1.close(), pMini.close()]); }
+});
+
+test('a device with unique history is imported even when half of its samples overlap another device', async t => {
+  const pair = openSyncPair(await directory(t));
+  const active = randomUUID(), old = randomUUID();
+  const at = now - 3 * 86_400_000;
+  const overlap = Array.from({ length: 20 }, (_, i) => syncRecord('a' + String(i).padStart(2, '0'), at + i));
+  const unique = Array.from({ length: 20 }, (_, i) => syncRecord('z' + String(i).padStart(2, '0'), at + 100 + i));
+  try {
+    pair.src.register(old, 'linux', 'UTC');
+    pair.src.view(old).commitSource('s', 'v1', [...overlap, ...unique], now);
+    pair.dst.register(active, 'linux', 'UTC');
+    pair.dst.view(active).commitSource('s', 'v1', overlap, now);
+    const result = await mergeFromDatabaseFile(pair.dst, pluginDatabasePath(pair.srcRoot), { localGuid: pair.dst.deviceGuid });
+    assert.equal(result.devicesMerged, 1);
+    assert.equal(deviceSeenIds(pair.dstRoot, old).length, 40);
+    assert.deepEqual(pair.dst.pruneDuplicateDevices(new Set([active])), []);
+  } finally { pair.close(); }
 });

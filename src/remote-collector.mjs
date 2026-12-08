@@ -227,6 +227,17 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
     return { fingerprint, files, updatedAt: state.updatedAt };
   }
 
+  // Device digests per source file, reused until that file's size or modification time changes.
+  const digestCache = new Map();
+  function sourceDigest(sourceId, fileInfo) {
+    const signature = JSON.stringify(fileInfo);
+    const cached = digestCache.get(sourceId);
+    if (cached?.signature === signature) return cached.manifest;
+    const manifest = readDatabaseSyncManifest(resolveSyncSourcePath(sourceId), { includeDays: false });
+    digestCache.set(sourceId, { signature, manifest });
+    return manifest;
+  }
+
   const handlers = {
     async identify({ owner = null } = {}) {
       await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -303,8 +314,8 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
       const state = await refreshSyncStateConfig(directory);
       const { fingerprint, files } = syncStateFingerprint(state, { excludeOwner, includePrimary: true });
       const sources = [];
-      for (const sourceId of Object.keys(files)) {
-        const manifest = readDatabaseSyncManifest(resolveSyncSourcePath(sourceId));
+      for (const [sourceId, fileInfo] of Object.entries(files)) {
+        const manifest = sourceDigest(sourceId, fileInfo);
         if (!manifest) continue;
         sources.push({
           sourceId,
@@ -314,7 +325,12 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
           devices: manifest.devices
         });
       }
+      for (const sourceId of digestCache.keys()) if (!Object.hasOwn(files, sourceId)) digestCache.delete(sourceId);
       return { fingerprint, files, updatedAt: state.updatedAt, sources };
+    },
+    async syncDeviceDays({ sourceId, guid }) {
+      const manifest = readDatabaseSyncManifest(resolveSyncSourcePath(sourceId), { guids: [guid] });
+      return { device: manifest?.devices?.[guid] ?? null };
     },
     async syncExport({ sourceId, guid, kind, day = null, afterAt = 0, cursor = null, limit = 500 }) {
       const filename = resolveSyncSourcePath(sourceId);

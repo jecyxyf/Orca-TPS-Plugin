@@ -5,10 +5,10 @@ import path from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { openRemoteCollector, removeRemoteTpsDirectory, transferFile, transferId } from './collection-transport.mjs';
 import {
-  adoptLocalPrimaryId, applyDeviceSyncPlans, cleanupLegacyManager, legacyDatabasePath,
-  mergeFromDatabaseFile, openPluginDatabase, planDeviceSync, PluginDatabaseReinitialized,
+  adoptLocalPrimaryId, cleanupLegacyManager, legacyDatabasePath,
+  mergeFromDatabaseFile, openPluginDatabase, PluginDatabaseReinitialized,
   readRemoteDeviceCache, readSyncPeersConfig, refreshSyncStateConfig, replicaDatabasePath,
-  saveSyncPeersConfig, syncStateFingerprint, TOKENS_ROOT
+  saveSyncPeersConfig, syncFromSource, syncStateFingerprint, TOKENS_ROOT
 } from './database.mjs';
 import { HarnessParser, enrichChannelRecords } from './harness_parser.mjs';
 import { harnessFamily } from './harnesses.mjs';
@@ -144,13 +144,14 @@ export async function createPluginCollection(orca, {
     const { fingerprint, files } = syncStateFingerprint(state, { excludeOwner: owner, includePrimary: false });
     const saved = peersConfig.peers['local-replicas'];
     if (saved && saved.localGeneration === localGen && saved.fingerprint === fingerprint) return false;
+    const allowLocal = !(saved?.localGeneration === localGen && saved.fingerprint);
     let mergedAny = false;
     for (const sourceId of Object.keys(files)) {
       if (signal.aborted) break;
       const rOwner = sourceId.slice('replica:'.length);
       const filename = replicaDatabasePath(root, rOwner);
       const result = await mergeFromDatabaseFile(db, filename, {
-        localGuid: local.guid, generation, batchSize: replicaBatchSize || 500
+        localGuid: local.guid, allowLocal, generation, batchSize: replicaBatchSize || 500
       });
       if (result.changed) mergedAny = true;
     }
@@ -195,21 +196,25 @@ export async function createPluginCollection(orca, {
       if (saved && saved.localGeneration === localGen && saved.fingerprint === manifest.fingerprint) {
         return { changed: false, skipped: true };
       }
+      // This machine's own requests come back only until one pull succeeds for this local database generation.
+      const allowLocal = !(saved?.localGeneration === localGen && saved.fingerprint);
       let mergedAny = false;
       for (const source of manifest.sources ?? []) {
         signal.throwIfAborted();
         db.ensureCurrent(generation);
-        const localManifest = db.syncManifest();
-        const plans = planDeviceSync(localManifest?.devices ?? {}, source.devices ?? {}, {
-          findDuplicateDevice: remote => db.findDuplicateDevice(remote)
+        const result = await syncFromSource(db, source, {
+          fetchDeviceDays: async guid => {
+            signal.throwIfAborted();
+            return (await collector.request('syncDeviceDays', { sourceId: source.sourceId, guid }))?.device ?? null;
+          },
+          fetchBatch: async request => {
+            signal.throwIfAborted();
+            const reply = await collector.request('syncExport', { sourceId: source.sourceId, ...request });
+            const rows = JSON.parse(zstdDecompressSync(Buffer.from(reply.data, 'base64')).toString('utf8'));
+            return { rows, nextCursor: reply.nextCursor, done: reply.done };
+          },
+          localGuid: local.guid, allowLocal, generation, batchSize: replicaBatchSize || 500, now: clock()
         });
-        if (!plans.length) continue;
-        const result = await applyDeviceSyncPlans(db, plans, async request => {
-          signal.throwIfAborted();
-          const reply = await collector.request('syncExport', { sourceId: source.sourceId, ...request });
-          const rows = JSON.parse(zstdDecompressSync(Buffer.from(reply.data, 'base64')).toString('utf8'));
-          return { rows, nextCursor: reply.nextCursor, done: reply.done };
-        }, { localGuid: local.guid, generation, batchSize: replicaBatchSize || 500 });
         if (result.changed) mergedAny = true;
       }
       await savePeerSyncRecord(peerGuid, {
@@ -508,14 +513,16 @@ export async function createPluginCollection(orca, {
         if (!/Unknown collection request/i.test(error?.message ?? '')) log('remote sync pull', error);
       }
     },
-    onSynced: async ({ id }, { syncState, writtenFile, revision }) => {
+    // A push only records what was written; it never marks the peer's data as pulled.
+    onSynced: async ({ id }, { writtenFile, revision }) => {
       const localGen = db.setting('generation');
       const saved = peersConfig.peers[id];
+      const sameGeneration = saved?.localGeneration === localGen;
       const nextRecord = {
         localGeneration: localGen,
-        fingerprint: saved?.localGeneration === localGen ? saved.fingerprint : (syncState?.fingerprint ?? ''),
-        syncedAt: saved?.syncedAt ?? clock(),
-        files: saved?.localGeneration === localGen ? (saved.files ?? {}) : (syncState?.files ?? {}),
+        fingerprint: sameGeneration ? (saved.fingerprint ?? '') : '',
+        syncedAt: sameGeneration ? (saved.syncedAt ?? 0) : 0,
+        files: sameGeneration ? (saved.files ?? {}) : {},
         ...(writtenFile ? { writtenFile } : (saved?.writtenFile ? { writtenFile: saved.writtenFile } : {})),
         pushedRevision: revision,
         pushedAt: clock()
