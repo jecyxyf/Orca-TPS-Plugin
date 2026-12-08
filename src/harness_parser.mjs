@@ -1249,7 +1249,7 @@ async function readAntigravityTimings(transcriptPath) {
   let db;
   try {
     db = openReadonlyDatabase(dbPath, 500);
-    const steps = db.prepare('SELECT idx, metadata FROM steps WHERE step_type = 15').all();
+    const steps = db.prepare('SELECT idx, step_type, metadata FROM steps WHERE step_type IN (15, 23)').all();
     const generationQuery = db.prepare('SELECT data FROM gen_metadata WHERE idx = ?');
     const generations = new Map();
     for (const step of steps) {
@@ -1638,7 +1638,7 @@ async function antigravityUsageUnits(brainRoot, cutoffMs, onUnavailable) {
     if (!metadata?.isFile() || metadata.mtimeMs < cutoffMs) continue;
     units.push({
       key: identity(`antigravity|${transcript}`),
-      stamp: `${metadata.size}:${metadata.mtimeMs}:${await antigravityNativeStamp(transcript)}`,
+      stamp: `${metadata.size}:${metadata.mtimeMs}:${await antigravityNativeStamp(transcript)}:v2`,
       bytes: metadata.size,
       mtimeMs: metadata.mtimeMs,
       read: () => readAntigravityUsage(transcript, entry.name)
@@ -2476,9 +2476,12 @@ function protoSecondsMs(bytes) {
 export function antigravityStepStart(metadata) {
   const fields = protoFields(metadata);
   if (!fields) return null;
+  const source = protoFields(protoBytes(fields, 20));
+  // proto3 omits field 20.3 when generationIndex is 0; field 20.2 marks a model step.
+  const generationIndex = protoVarint(source, 3) ?? (source && protoVarint(source, 2) !== null ? 0 : null);
   return {
     createdMs: protoSecondsMs(protoBytes(fields, 1)),
-    generationIndex: protoVarint(protoFields(protoBytes(fields, 20)), 3)
+    generationIndex
   };
 }
 
@@ -2510,25 +2513,21 @@ export function antigravityModelId(label) {
  * Only the new model label is kept; the rest of the message is never stored.
  */
 function modelSelectionFrom(content) {
-  const start = content.indexOf('Model Selection');
-  if (start < 0) return null;
-  const rest = content.slice(start);
-  const to = rest.indexOf(' to ');
-  if (to < 0) return null;
-  const tail = rest.slice(to + 4);
-  let end = tail.length;
-  for (const marker of ['. ', '\n', '`']) {
-    const at = tail.indexOf(marker);
-    if (at >= 0 && at < end) end = at;
-  }
-  const id = antigravityModelId(tail.slice(0, end).replace(/\.$/, ''));
+  const settingsStart = content.lastIndexOf('<USER_SETTINGS_CHANGE>');
+  const scope = settingsStart >= 0 ? content.slice(settingsStart) : content;
+  const match = /(?:^|\n)(?:The user )?changed setting `Model Selection` from [^\n`]{1,128}? to ([^\n`]+)/.exec(scope);
+  if (!match) return null;
+  let raw = match[1];
+  const sentenceEnd = raw.indexOf('. ');
+  if (sentenceEnd >= 0) raw = raw.slice(0, sentenceEnd);
+  const id = antigravityModelId(raw.replace(/\.$/, ''));
   return id && id.toLowerCase() !== 'none' ? id : null;
 }
 
 /**
  * Per model-response step, from Antigravity's native store: the request's own start, its model ID, and exact
  * timing. Latency is the first-token wait plus the stream time, both written by agy itself to the millisecond.
- * `steps` are { idx, metadata } rows; `generations` maps a generation index to its metadata bytes.
+ * `steps` are { idx, metadata, step_type? } rows; `generations` maps a generation index to its metadata bytes.
  */
 export function antigravityNativeTimings(steps, generations) {
   const timings = new Map();
@@ -2536,7 +2535,10 @@ export function antigravityNativeTimings(steps, generations) {
     const start = antigravityStepStart(step.metadata);
     if (!start || start.createdMs === null) continue;
     const generation = start.generationIndex === null ? null : antigravityGeneration(generations.get(start.generationIndex));
-    const firstTokenMs = generation?.firstTokenMs ?? null, streamMs = generation?.streamMs ?? null;
+    // Checkpoints (step_type 23) point at the adjacent generation; borrow only its model, not its latency.
+    const isCheckpoint = step.step_type === 23;
+    const firstTokenMs = isCheckpoint ? null : (generation?.firstTokenMs ?? null);
+    const streamMs = isCheckpoint ? null : (generation?.streamMs ?? null);
     const latencyMs = firstTokenMs !== null && streamMs !== null && firstTokenMs + streamMs > 0 ? firstTokenMs + streamMs : null;
     const model = generation?.model ?? null, baseModel = generation?.baseModel ?? null;
     if (latencyMs === null && !model && !baseModel) continue;
@@ -2555,7 +2557,7 @@ function createAntigravityParser({ limit = 100 } = {}) {
   let selectedModel = null;
 
   function addRow(row) {
-    if (typeof row.content === 'string' && row.content.includes('Model Selection')) {
+    if (row.type === 'USER_INPUT' && typeof row.content === 'string' && row.content.includes('Model Selection')) {
       selectedModel = modelSelectionFrom(row.content) ?? selectedModel;
     }
     const stepIndex = count(row.step_index);

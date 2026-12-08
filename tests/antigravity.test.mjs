@@ -236,3 +236,69 @@ test('project TPS discovers unregistered Antigravity sessions by their saved wor
   assert.ok(project.length > 0);
   assert.ok(project.every(record => record.provider === 'antigravity' && record.sessionId === 'selected'));
 });
+
+test('ignores Model Selection mentions outside USER_INPUT setting changes', () => {
+  const rows = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER', created_at: '2026-10-23T03:32:00Z',
+      content: '<USER_REQUEST>\nWhy did Model Selection jump to nonsense?\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (XHigh). No need to comment on this change.\n</USER_SETTINGS_CHANGE>' },
+    { step_index: 1, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', created_at: '2026-10-23T03:32:10Z',
+      content: '✔ model priority is the generation display name, then the latest Model Selection, then the bare family\n(Use `node --trace-warnings ...` to show where the warning was created)' },
+    { step_index: 2, type: 'GENERIC', source: 'SYSTEM', created_at: '2026-10-23T03:32:15Z',
+      content: 'changed setting `Model Selection` from X to Fake Model (Low).' },
+    { step_index: 3, type: 'CHECKPOINT', source: 'SYSTEM', created_at: '2026-10-23T03:32:20Z', input_tokens: 2000, cache_read_tokens: 50000, output_tokens: 4000 }
+  ];
+  const parsed = parseJsonl(jsonl(rows), 'antigravity', '', { sessionId: 'conv-strict-selection' });
+  assert.equal(parsed.records.length, 1);
+  assert.equal(parsed.records[0].model, 'gemini-4-neon-xhigh');
+});
+
+test('decodes proto3-omitted generationIndex 0 and reads checkpoint models without borrowing latency', sqliteTestOptions, async t => {
+  const root = await fixture(t), conversation = 'c1b2c3d4-0000-4000-8000-00000000abcd';
+  const logs = path.join(root, 'brain', conversation, '.system_generated', 'logs');
+  await mkdir(logs, { recursive: true });
+  await mkdir(path.join(root, 'conversations'));
+  await writeFile(path.join(logs, 'transcript.jsonl'), jsonl([
+    { step_index: 0, type: 'USER_INPUT', source: 'USER', created_at: '2026-10-23T03:32:00Z', content: 'subagent task without settings header' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: '2026-10-23T03:32:01Z', input_tokens: 7888, cache_read_tokens: 0, output_tokens: 250 },
+    { step_index: 2, type: 'CHECKPOINT', source: 'SYSTEM', created_at: '2026-10-23T03:33:00Z', input_tokens: 2746, cache_read_tokens: 510691, output_tokens: 4905 },
+    { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: '2026-10-23T03:33:50Z', input_tokens: 5180, cache_read_tokens: 10575, output_tokens: 263 }
+  ]));
+
+  const stepMetaWithStepIndex = ({ createdSec, stepIndex, generation }) => Buffer.concat([
+    bytesField(1, varintField(1, createdSec)),
+    bytesField(20, Buffer.concat([
+      ...(stepIndex > 0 ? [varintField(2, stepIndex)] : []),
+      ...(generation > 0 ? [varintField(3, generation)] : [])
+    ]))
+  ]);
+  // USER_INPUT step 0 has field 20 without field 2 or field 3 and must not resolve to generation 0.
+  const userStepMeta = Buffer.concat([
+    bytesField(1, varintField(1, CREATED_SEC)),
+    bytesField(20, stringField(1, 'user-step-id'))
+  ]);
+  assert.deepEqual(antigravityStepStart(userStepMeta), { createdMs: CREATED_SEC * 1000, generationIndex: null });
+  assert.deepEqual(antigravityStepStart(stepMetaWithStepIndex({ createdSec: CREATED_SEC, stepIndex: 1, generation: 0 })),
+    { createdMs: CREATED_SEC * 1000, generationIndex: 0 });
+
+  const db = new DatabaseSync(path.join(root, 'conversations', `${conversation}.db`));
+  db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);' +
+    'CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+  db.prepare('INSERT INTO steps VALUES (?, 14, ?)').run(0, userStepMeta);
+  db.prepare('INSERT INTO steps VALUES (?, 15, ?)').run(1, stepMetaWithStepIndex({ createdSec: CREATED_SEC, stepIndex: 1, generation: 0 }));
+  db.prepare('INSERT INTO steps VALUES (?, 23, ?)').run(2, stepMetaWithStepIndex({ createdSec: CREATED_SEC + 60, stepIndex: 2, generation: 1 }));
+  db.prepare('INSERT INTO steps VALUES (?, 15, ?)').run(3, stepMetaWithStepIndex({ createdSec: CREATED_SEC + 110, stepIndex: 3, generation: 1 }));
+  db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(0, generationData({ display: 'Claude Opus 5.5 (High)', firstTokenMs: 1333, streamMs: 1720 }));
+  db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(1, generationData({ display: 'Gemini 4 Neon (XHigh)', firstTokenMs: 8974, streamMs: 1259 }));
+  db.close();
+
+  const { records } = await antigravityRecords(path.join(root, 'brain'));
+  const byId = Object.fromEntries(records.map(record => [record.rawId, record]));
+  assert.equal(byId['1'].model, 'claude-opus-5.5-high');
+  assert.equal(byId['1'].durationMs, 3053);
+  assert.equal(byId['1'].firstTokenMs, 1333);
+  assert.equal(byId['2'].model, 'gemini-4-neon-xhigh');
+  assert.equal(byId['2'].durationMs, null, 'checkpoint must not borrow adjacent generation latency');
+  assert.equal(byId['2'].firstTokenMs, null);
+  assert.equal(byId['3'].model, 'gemini-4-neon-xhigh');
+  assert.equal(byId['3'].durationMs, 10233);
+});

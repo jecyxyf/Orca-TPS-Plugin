@@ -12,7 +12,7 @@
 >
 > Just a fun side-project plugin — spaghetti code, if it works, it works.
 >
-> - **Collection in this development branch.** The desktop plugin reads local usage and uses a temporary SSH process to read usage on connected hosts.
+> - **Managerless collection**: No standalone background daemon. The plugin reads local usage directly, collects from connected SSH hosts via a temporary SSH process, and exits cleanly with Orca without leaving remote scripts behind.
 > - **In-memory only**: The leaderboard server has no database, runs purely in memory, and stores no user data.
 > - **Directory listing**: For reasons unknown, this version still hasn’t been picked up by the official plugin directory yet.
 > - **Roadmap**: Maintenance fixes only from here on — no new features until **1,000 stars**.
@@ -67,6 +67,7 @@ Open **TPS Plugin** in Orca’s right sidebar to switch between **Current Data**
 - View total usage (including cache reads and writes), request count, and today’s max single-request speed; incoming usage animates with count-up numbers, row flashes, and `+Δ` badges.
 - Inspect **Model data** with a segmented share bar at the top and toggle between sorting by **Usage** or **Speed**, showing each model’s Harness icon, tokens, request count, and average speed.
 - Explore the 365-day **Activity star map** with a drop-in entrance animation and twinkling stars. Combines local and SSH usage automatically without signing in.
+- Toggle **Remote DB sync** in the top-right corner (off by default) to sync compressed database batches to isolated replica paths on connected SSH hosts.
 
 <p align="center">
   <img src="./assets/readme/en/personal-stats.jpg" width="270" alt="English Personal Stats tab showing totals, model share bar, average speed, and activity star map">
@@ -78,7 +79,7 @@ Open **TPS Plugin** in Orca’s right sidebar to switch between **Current Data**
 - **1 day** calculates live activity BPM from uploads in the last 5 minutes, pairing animated royal characters (rocket, sports car, sprinting, panting, flatline) with tier-colored live ECG heartbeat waves.
 - **7 days** draws tier-colored glowing curves with a light sweep and pulsing tip; **30 days** displays a tier-colored animated dot-matrix equalizer.
 - **Speed** compares each account’s best average generation speed, marks the top three with `S` tier badges, and shows the model, Harness icon, and token count.
-- The sidebar shows an update notice when the leaderboard server is running a newer release than the plugin.
+- Sign in securely via GitHub with a browser confirmation code and combine up to 8 active devices per account; the sidebar shows an update notice when the leaderboard server is running a newer release than the plugin.
 
 <p align="center">
   <img src="./assets/readme/en/leaderboard.jpg" width="270" alt="English Leaderboard tab showing royal tier badges, character poses, and live ECG heartbeat waves">
@@ -115,9 +116,10 @@ Click the palette button in the top-right header to open the live **Theme** pane
 
 ## 5. How it works
 
-- The desktop plugin scans local and connected SSH sources every second and stores the results in one SQLite database under `~/.orca/tpsplugin/sync/tpslugin.db`.
+- The desktop plugin scans local and connected SSH sources every second and stores the results in one SQLite database under `~/.orca/tpsplugin/sync/tpslugin.db`. Remote collection runs in a temporary SSH Node.js process that deletes its temp modules immediately after loading and exits automatically when Orca closes.
 - Before writing, the plugin checks that the local database is still at that path. If the file is missing, it creates a new database and rescans the available usage records without restarting Orca.
 - Personal Stats includes a **Remote DB sync** toggle on the right (off by default). When off, remote token usage is still collected into the local database without writing to remote hosts; when turned on, the plugin syncs compressed batches every three seconds to `~/.orca/tpsplugin/sync/replicas/<primaryId>.db` on connected SSH hosts (isolated from each host’s own primary database, creating the replica if missing, resuming across disconnects with delta catch-up, sending incremental updates afterward, and keeping the previous readable copy on interrupted rebuilds), with optional host filtering in settings.
+- Upgrading from the legacy Tokens Manager (1.6.5–1.6.8.1) automatically imports local and remote database history on first run and cleans up legacy manager program files without modifying old `database` directories.
 - Personal Stats and the activity star map always use the data in the local database. GitHub account matching applies only to the per-device usage and speed samples sent to the leaderboard.
 - The leaderboard server calculates rankings in memory and keeps usage and speed data in memory only. [Server guide](./server/README.md)
 - The leaderboard server runs without a database. Raw session logs stay on your devices, and GitHub account and sign-in data are stored in a file on the server.
@@ -125,14 +127,14 @@ Click the palette button in the top-right header to open the live **Theme** pane
 ## 6. Installation
 
 > [!IMPORTANT]
-> **Upgrading from 1.6.4**
+> **Upgrading**
 >
-> Version 1.6.5 and later change the plugin structure and move the leaderboard to a new server. Uninstall the old TPS Plugin in Orca before installing **1.6.8** or the **1.6.8.1** patch below.
+> - **From 1.6.4 or earlier**: Version 1.6.5 and later changed the plugin structure and moved the leaderboard to a new server. Uninstall the old TPS Plugin in Orca before installing **1.6.9**.
+> - **From 1.6.5–1.6.8.1**: The plugin ID remains unified as `tps-plugin`, so you can upgrade in place; legacy manager history is imported automatically and legacy manager files are cleaned up while keeping old database directories intact.
 
-- **Requirements.** Use Orca 1.4.251 or later on Windows or Linux. For SSH workspace usage, the remote host needs Node.js 22.15 or later with SQLite support.
+- **Requirements.** Use Orca 1.4.251 or later on Windows or Linux. For SSH workspace usage, the remote host needs Node.js 22.15 or later with SQLite and zstd support.
 - **Install from the plugin directory.** In Orca, open **Settings → Plugins**, search for **TPS** by **jecyxyf**, then install it and review the permissions. [View the plugin listing](https://api.onorca.dev/plugins/jecyxyf/orca-tps-plugin)
-- **Install the 1.6.8.1 patch from GitHub.** Download and extract the [source ZIP](https://github.com/jecyxyf/Orca-TPS-Plugin/archive/refs/tags/v1.6.8.1.zip), or check out `v1.6.8.1`. In Orca, open **Settings → Plugins → Development folders…**, add the folder containing `orca-plugin.json`, and enable the plugin. Orca’s plugin settings show `1.6.8+1`. The TPS sidebar shows `1.6.8.1`.
-- **Open the plugin.** Select **TPS Plugin** in Orca’s right sidebar.
-- **Test this development branch.** Open the current checkout as a development folder to use plugin-owned collection. Remote database sync is off by default and can be enabled from the **Remote DB sync** switch in **Personal Stats** (syncing to an isolated replica path on all connected SSH hosts unless restricted via **Token database replica hosts**). Migration imports legacy Tokens manager database history and cleans up legacy manager program files automatically without touching old database directories.
+- **Install 1.6.9 from GitHub Release.** Download and extract the [1.6.9 source ZIP](https://github.com/jecyxyf/Orca-TPS-Plugin/archive/refs/tags/v1.6.9.zip) (or check out the `v1.6.9` tag). In Orca, open **Settings → Plugins → Development folders…**, add the folder containing `orca-plugin.json`, and enable the plugin.
+- **Open the plugin & remote sync.** Select **TPS Plugin** in Orca’s right sidebar. Remote database sync is off by default and can be enabled from the **Remote DB sync** toggle in **Personal Stats**; to sync only selected hosts, list their names or SSH IDs (comma-separated) in **Token database replica hosts**.
 
 [MIT License](./LICENSE) · [Third-party notices](./THIRD_PARTY_NOTICES.md)

@@ -23,11 +23,20 @@ description: 负责 TPS Plugin 的版本发布。核对版本，更新中英文 
 - 检查 `orca-plugin.json` 的英文简介、主页、封面和截图。沿用现有结构，按需要更新文字和配图。简介突出用户能实际使用的功能。配图和标题应与发布版本一致。
 - 核对 Git 差异和修改后的链接。清单或上架配图有变化时，运行 `orca plugin validate . --json`。
 
+## 发布包体积控制
+
+- 保持 GitHub Release 源码包体积最小，只保留插件运行、上架和许可必需文件：`src/`、`orca-plugin.json`、`package.json`、`orca-plugin.json` 当前引用的 `assets/` 图标和截图、`README.md`、`README.zh-CN.md`、`CHANGELOG.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 及 `native/CC-Switch-LICENSE`。
+- 不需要从仓库删除宣传素材、旧版截图、测试或服务端代码，统一通过根目录 `.gitattributes` 的 `export-ignore` 排除：`assets/promo/`、`assets/readme/`、`assets/logo.png`、已不再引用的旧版 `assets/<version>/`、`tests/`、`server/`、`docs/`、`.agents/`、`.github/`、`AGENTS.md`、`VALIDATION.json`、`orca-catalog.json`、`.gitignore`、`.dockerignore`、`.gitattributes`。每次切换新版商店截图目录后，把不再引用的旧版 `assets/<version>/` 同步加入 `.gitattributes`。
+- 准备发布提交前，用 `git archive --worktree-attributes`（提交后用 `git archive HEAD`）导出测试包并核验：
+  1. 确认导出清单不含 `assets/promo/`、`assets/readme/`、`assets/logo.png`、旧版截图、`tests/`、`server/`、`docs/` 和隐藏配置目录。
+  2. 记录导出包的未压缩体积和 ZIP 压缩体积，避免无关大文件漏进 Release。
+  3. 将导出包解压到临时目录并运行 `orca plugin validate <临时目录> --json`，确认精简后的 Release 包可以直接通过 Orca 校验且无缺失资源，校验后清理临时目录。
+
 ## 发布时核对
 
 只有用户明确要求发布时才操作。发布统一通过 **GitHub Release** 完成，不再单独推送标签。
 
-1. **准备版本**：确认要发布的提交已经合并到 `main`，并按上面的规则核对两处版本号。在 `CHANGELOG.md` 添加 `X.Y.Z` 的版本小节，把 `[Unreleased]` 的内容移到该小节。
+1. **准备版本**：确认要发布的提交已经合并到 `main`，并按上面的规则核对两处版本号与 `.gitattributes` 发布包体积校验。在 `CHANGELOG.md` 添加 `X.Y.Z` 的版本小节，把 `[Unreleased]` 的内容移到该小节。
 2. **写入目录记录**：用发布提交运行 `orca plugin release-entry . --json`，把 CLI 生成的提交号、内容哈希和配图写入 `orca-catalog.json` 的新版本记录，保留已有版本。运行 `orca plugin validate orca-catalog.json`。
 3. **部署天梯榜正式服**：发布涉及天梯榜服务端代码或客户端与服务端接口改动时，先用待发布版本在测试服 `https://test.itps8.com` 验证 GitHub 登录、用量上报和榜单读取。
    - 测试通过后，按 [服务端部署说明](../../../server/README.md) 的「正式版（Docker Compose）」部署正式服 `https://itps8.com`，沿用现有 Compose 项目名和 `leaderboard-data` 数据卷。正式服已运行目标版本时，直接核验。
