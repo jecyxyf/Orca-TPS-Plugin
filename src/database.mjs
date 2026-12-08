@@ -480,7 +480,8 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
     calendar = calendarFor(setting('timeZone', timeZone));
     const generation = setting('generation');
     const version = setting('version');
-    if (version === undefined && !generation && setting('primaryId') === undefined) {
+    const existed = version !== undefined || Boolean(generation) || setting('primaryId') !== undefined;
+    if (!existed) {
       saveSetting('timeZone', calendar.timeZone);
       saveSetting('generation', randomUUID());
       saveSetting('version', DATABASE_VERSION);
@@ -488,7 +489,12 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
     } else if (setting('primaryId') !== owner || version !== DATABASE_VERSION) {
       throw new Error('This database belongs to another plugin instance');
     }
-    if (setting('revision', -1) < revisionFloor) saveSetting('revision', revisionFloor);
+    if (setting('revision', -1) < revisionFloor) {
+      // Reopening an existing database whose revision is behind the prior in-process revisionFloor means
+      // the file was replaced with an older backup; rotate generation so peers merge back their newer replica first.
+      if (existed) saveSetting('generation', randomUUID());
+      saveSetting('revision', revisionFloor);
+    }
     const previousGuid = setting('deviceGuid');
     if (validInstallationId(previousGuid) && previousGuid !== guid) priorLocalGuid = previousGuid;
     saveSetting('deviceGuid', guid);
@@ -2421,7 +2427,17 @@ async function syncFromSourceNow(db, source, {
   const snapshotDevices = snap && typeof snap === 'object' ? (snap.devices ?? null) : null;
   try {
     const plans = [];
+    const daysToCheck = [...days];
+    const daySet = new Set(daysToCheck);
     for (const plan of full) {
+      if (db.view(plan.guid)) {
+        // Device became registered while awaiting beginSnapshot; merge incrementally instead of dropping it.
+        if (!daySet.has(plan.guid)) {
+          daysToCheck.push(plan.guid);
+          daySet.add(plan.guid);
+        }
+        continue;
+      }
       if (snapshotDevices) {
         const fresh = snapshotDevices[plan.guid];
         if (!fresh || !(fresh.seen > 0 || fresh.buckets > 0)) continue;
@@ -2438,13 +2454,15 @@ async function syncFromSourceNow(db, source, {
         plans.push(plan);
       }
     }
-    for (const guid of days) {
+    for (const guid of daysToCheck) {
       const remoteDevice = await fetchDeviceDays(guid, snapshotId);
       if (!remoteDevice?.days) continue;
       const localDevice = db.syncManifest({ guids: [guid] })?.devices?.[guid];
-      plans.push(...planDeviceSync(localDevice ? { [guid]: localDevice } : {}, { [guid]: remoteDevice }, { findDuplicateDevice, now }));
+      // If the device was retired while awaiting the snapshot/days fetch, skip instead of resurrecting it.
+      if (!localDevice) continue;
+      plans.push(...planDeviceSync({ [guid]: localDevice }, { [guid]: remoteDevice }, { findDuplicateDevice, now }));
     }
-    if (!plans.length) return { changed: metadataChanged, devicesMerged: 0, rowsApplied: 0, devicesChecked: days.length };
+    if (!plans.length) return { changed: metadataChanged, devicesMerged: 0, rowsApplied: 0, devicesChecked: daysToCheck.length };
     if (directGuids?.size) {
       for (const plan of plans) {
         if (directGuids.has(plan.guid) && plan.metadata) plan.metadata = { ...plan.metadata, direct: true };
@@ -2452,7 +2470,7 @@ async function syncFromSourceNow(db, source, {
     }
     const batchFn = snapshotId !== null ? request => fetchBatch({ ...request, snapshotId }) : fetchBatch;
     const result = await applyDeviceSyncPlans(db, plans, batchFn, { localGuid, generation, batchSize });
-    return { ...result, changed: result.changed || metadataChanged, devicesChecked: days.length };
+    return { ...result, changed: result.changed || metadataChanged, devicesChecked: daysToCheck.length };
   } finally {
     if (snapshotId !== null && endSnapshot) await endSnapshot(snapshotId).catch(() => {});
   }

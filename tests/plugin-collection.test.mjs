@@ -2450,3 +2450,138 @@ test('a concurrently retired device is never resurrected during incremental sync
     assert.equal(after, before, 'idle ticks must not rewrite sync-peers.json');
   } finally { await p1.close(); }
 });
+
+test('pullRemoteSync never carries a prior generation pushedRevision onto a new generation across restarts', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini');
+  const owner1 = randomUUID();
+  seedLocalDeviceData(pc1, owner1, [syncRecord('p1', now - 5000)]);
+  seedLocalDeviceData(mini, randomUUID(), [syncRecord('m1', now - 4000)]);
+  const store = new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]]);
+  // Pre-seed sync-peers.json with an older generation G1 that had a high pushedRevision=999.
+  const miniGuid = readDeviceGuid(mini);
+  await mkdir(path.join(pc1, 'sync'), { recursive: true });
+  await writeFile(syncPeersPath(pc1), JSON.stringify({
+    version: 1, updatedAt: now,
+    peers: { [miniGuid]: { localGeneration: '00000000-0000-4000-8000-000000000001', fingerprint: 'old', files: {}, pushedRevision: 999 } }
+  }));
+
+  // Start pc1 with replica push blocked so pullRemoteSync saves the new generation before onSynced runs.
+  let p1 = await makeTestCollection(pc1, {
+    routes: miniOnlyRoute, hosts: { 'mini.local': mini }, store,
+    onRemoteCall: (_, method) => { if (method === 'replicaBegin') throw new Error('push paused'); }
+  });
+  let genBeforeRestart;
+  try {
+    p1.start();
+    await waitFor(() => p1.summary()?.windows?.past365?.requests === 2, 10000);
+    const peers = (await readSyncPeersConfig(pc1)).peers[miniGuid];
+    assert.equal(peers.pushedRevision, undefined, 'old generation pushedRevision must not leak onto new generation');
+    const raw = new DatabaseSync(pluginDatabasePath(pc1), { readOnly: true });
+    try { genBeforeRestart = JSON.parse(raw.prepare("SELECT value FROM settings WHERE key='generation'").get().value); }
+    finally { raw.close(); }
+  } finally { await p1.close(); }
+
+  // Restart pc1: generation must NOT rotate falsely!
+  p1 = await makeTestCollection(pc1, { store: new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', false]]) });
+  try {
+    const raw = new DatabaseSync(pluginDatabasePath(pc1), { readOnly: true });
+    try {
+      const genAfterRestart = JSON.parse(raw.prepare("SELECT value FROM settings WHERE key='generation'").get().value);
+      assert.equal(genAfterRestart, genBeforeRestart, 'restart must not trigger false rollback rotation');
+    } finally { raw.close(); }
+  } finally { await p1.close(); }
+});
+
+test('an interrupted delta push resumes cleanly via attemptedRevision without falsely rotating generation', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini');
+  const owner1 = randomUUID();
+  seedLocalDeviceData(pc1, owner1, [syncRecord('p1', now - 8000)]);
+  seedLocalDeviceData(mini, randomUUID(), [syncRecord('m1', now - 7000)]);
+  const store = new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]]);
+  let dropNextDeltaEnd = false;
+  let extraBatch = null;
+  const modes = [];
+  const liveParser = {
+    async *readSince() {
+      if (extraBatch) yield extraBatch;
+    }
+  };
+  const p1 = await makeTestCollection(pc1, {
+    routes: miniOnlyRoute, hosts: { 'mini.local': mini }, store, parser: liveParser,
+    onRemoteCall: (_, method, data) => {
+      if (method === 'replicaBegin') modes.push(data.mode);
+      if (method === 'replicaEnd' && !data?.abort && dropNextDeltaEnd) {
+        dropNextDeltaEnd = false;
+        throw new Error('SSH dropped after remote committed delta');
+      }
+    }
+  });
+  try {
+    p1.start();
+    await waitFor(async () => (await replicaRevision(replicaDatabasePath(mini, owner1)))?.revision > 0);
+    await delay(250);
+    let genBefore;
+    const raw1 = new DatabaseSync(pluginDatabasePath(pc1), { readOnly: true });
+    try { genBefore = JSON.parse(raw1.prepare("SELECT value FROM settings WHERE key='generation'").get().value); }
+    finally { raw1.close(); }
+
+    // Now emit a new local record while running (in-memory changeLog has the delta) and drop replicaEnd after remote commits it.
+    modes.length = 0;
+    dropNextDeltaEnd = true;
+    extraBatch = { key: 'live-delta', stamp: 'v2', records: [syncRecord('p2', now - 3000), syncRecord('p3', now - 2000)] };
+    await waitFor(() => !dropNextDeltaEnd, 10000);
+    await delay(400);
+    const raw2 = new DatabaseSync(pluginDatabasePath(pc1), { readOnly: true });
+    try {
+      const genAfter = JSON.parse(raw2.prepare("SELECT value FROM settings WHERE key='generation'").get().value);
+      assert.equal(genAfter, genBefore, 'interrupted delta push must NOT falsely rotate generation');
+    } finally { raw2.close(); }
+    assert.ok(modes.includes('delta'), 'delta push ran');
+    assert.equal(modes.includes('stage'), false, 'no unnecessary staged rebuild after interrupted delta');
+  } finally { await p1.close(); }
+});
+
+test('live restore of an older same-generation snapshot rotates generation, and a device retired before fetchDeviceDays is never resurrected', async t => {
+  const base = await directory(t);
+  const root = path.join(base, 'live');
+  const owner = randomUUID();
+  const db = openPluginDatabase(root, { owner, timeZone: 'UTC', now: () => now });
+  const olderSnap = path.join(base, 'older.db');
+  try {
+    db.register(db.deviceGuid, 'linux', 'UTC');
+    db.view(db.deviceGuid).commitSource('s1', 'v1', [syncRecord('r1', now - 6000)], now);
+    const gen1 = db.setting('generation');
+    // Save older snapshot of G1.
+    const snap = new DatabaseSync(pluginDatabasePath(root), { readOnly: true });
+    try { snap.prepare('VACUUM INTO ?').run(olderSnap); } finally { snap.close(); }
+    // Advance live DB by 3 revisions.
+    for (let i = 0; i < 3; i++) db.view(db.deviceGuid).commitSource('s' + (i + 2), 'v1', [syncRecord('r' + (i + 2), now - 5000 + i)], now);
+    // Replace live DB file with older snapshot (new inode, same generation G1, lower revision).
+    for (const suf of ['', '-wal', '-shm']) await rm(pluginDatabasePath(root) + suf, { force: true });
+    await copyFile(olderSnap, pluginDatabasePath(root));
+    db.ensureCurrent();
+    assert.notEqual(db.setting('generation'), gen1, 'live rollback rotated generation instead of masking it behind revisionFloor');
+  } finally { db.close(); }
+
+  // Device retired while syncFromSourceNow is awaiting fetchDeviceDays must NOT be resurrected via mode: full.
+  const pair = openSyncPair(await directory(t));
+  const retiring = randomUUID();
+  try {
+    pair.src.register(retiring, 'linux', 'UTC');
+    pair.src.view(retiring).commitSource('s', '1', [syncRecord('x1', now - 4000), syncRecord('x2', now - 3000)], now);
+    pair.dst.register(retiring, 'linux', 'UTC');
+    pair.dst.view(retiring).commitSource('s', '1', [syncRecord('x1', now - 4000)], now);
+    const fileSrc = pluginDatabasePath(pair.srcRoot);
+    await syncFromSource(pair.dst, readDatabaseSyncManifest(fileSrc, { includeDays: false }), {
+      fetchDeviceDays: guid => {
+        pair.dst.retireDevice(retiring);
+        return readDatabaseSyncManifest(fileSrc, { guids: [guid] })?.devices?.[guid] ?? null;
+      },
+      fetchBatch: req => exportDatabaseDeviceBatch(fileSrc, req),
+      localGuid: pair.dst.deviceGuid, allowLocal: true, now
+    });
+    assert.equal(pair.dst.view(retiring), undefined, 'retired device was skipped instead of resurrected as full import');
+  } finally { pair.close(); }
+});
