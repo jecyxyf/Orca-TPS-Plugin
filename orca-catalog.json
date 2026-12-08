@@ -18,11 +18,15 @@
       "releases": [
         {
           "version": "1.6.9",
-          "commit": "bbdb45ae58993c07c75978150fb27c15468d0868",
-          "contentHash": "18f52a07019a42f4ac7e081174b8d2dcd546db575cf4cc48855b569080eb0cb5",
+          "commit": "5caa7bd0c10cf2536ce8b41c49f8ad63f5d60778",
+          "contentHash": "c06439ee489f13c3f0660a1c07057e948e5c8e6807396b2c078b313374d9b5cc",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.260",
           "name": "TPS Plugin",
+          "license": "MIT",
+          "repository": "https://github.com/jecyxyf/Orca-TPS-Plugin",
+          "homepage": "https://github.com/jecyxyf/Orca-TPS-Plugin#readme",
+          "updatedAt": "2026-12-08",
           "contributes": [
             {
               "kind": "panels",
@@ -107,7 +111,7 @@
               }
             ]
           },
-          "changelog": "Replaces the standalone Tokens Manager daemon with direct plugin collection and opt-in temporary SSH collection, switches workspace and agent tracking to Orca Host APIs (requiring Orca 1.4.260+), keeps leaderboard credentials local with opt-in requests to itps8.com, adds local and remote cleanup commands, moves panel cache outside Orca userData, fixes Antigravity model parsing, and slims GitHub Release archives."
+          "changelog": "Replaces the standalone Tokens Manager daemon with direct local SQLite collection and opt-in temporary SSH collection, switches workspace and agent tracking to Orca Host APIs (Orca 1.4.260+) with non-blocking paired remote environment lookup, keeps leaderboard credentials local with opt-in requests to itps8.com, adds local and SSH cleanup commands, moves panel cache outside Orca userData, fixes Antigravity model parsing, and slims GitHub Release archives."
         },
         {
           "version": "1.6.8",
