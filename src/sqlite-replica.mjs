@@ -164,11 +164,12 @@ export function createReplicaSync({
       // database may have lost. Merge it back first and never overwrite it before that succeeded.
       const replacesBackup = remote.exists && remote.syncCursor === null &&
         (!generationMatches || remote.revision > db.setting('revision', 0));
+      const backupKey = replacesBackup ? `${remote.generation ?? 'none'}:${remote.revision}` : null;
       if (remote?.syncState && onRemoteSyncState) {
-        await onRemoteSyncState({ id, collector }, remote.syncState, generation, { includeOwn: replacesBackup });
+        await onRemoteSyncState({ id, collector }, remote.syncState, generation, { includeOwn: replacesBackup, backupKey });
         checkSync(generation);
       }
-      if (replacesBackup && canReplace && !(await canReplace({ id }))) return;
+      if (replacesBackup && canReplace && !(await canReplace({ id, backupKey }))) return;
       let syncedRevision = remote.exists && remote.syncCursor === null && generationMatches ? remote.revision : -1;
       let lastResult = null;
 

@@ -10,9 +10,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { openRemoteCollector } from '../src/collection-transport.mjs';
 import {
-  cleanupLegacyManager, createSchema, mergeFromDatabaseFile, openPluginDatabase, planDeviceSync,
+  cleanupLegacyManager, createSchema, exportDatabaseDeviceBatch, mergeFromDatabaseFile, openPluginDatabase, planDeviceSync,
   PluginDatabaseReinitialized, pluginDatabasePath, readDatabaseSyncManifest, readDeviceGuid,
-  readSyncPeersConfig, refreshSyncStateConfig, replicaDatabasePath, syncPeersPath, syncStatePath
+  readSyncPeersConfig, refreshSyncStateConfig, replicaDatabasePath, syncFromSource, syncPeersPath, syncStatePath
 } from '../src/database.mjs';
 import { makeLeaderboardPacket } from '../src/leaderboard_stats.mjs';
 import { calendarFor, inStatisticsTimeZone, makePersonalPacket } from '../src/personal_stats.mjs';
@@ -1824,5 +1824,198 @@ test('startup does not wait for a large first merge of replicas pushed to this m
     p1.start();
     assert.ok(startupMs < 500, `startup took ${startupMs} ms`);
     assert.ok(await waitFor(() => p1.summary()?.windows?.past365?.requests === 20001, 15000), 'the merge finishes in the background');
+  } finally { await p1.close(); }
+});
+
+test('disjoint history days and same-day earlier gaps merge accurately while subsets transfer zero details', async t => {
+  const pair = openSyncPair(await directory(t));
+  const day1 = now - 2 * 86_400_000;
+  const day2 = now - 86_400_000;
+  const devDisjoint = randomUUID(), devSmaller = randomUUID(), devGap = randomUUID(), devSubset = randomUUID();
+  try {
+    // Disjoint days: dst has Day 2 (10 reqs), src has Day 1 (5 reqs).
+    pair.dst.register(devDisjoint, 'linux', 'UTC');
+    pair.dst.view(devDisjoint).commitSource('s2', 'v1', Array.from({ length: 10 }, (_, i) => syncRecord('d2-' + i, day2 + i * 1000)), now);
+    pair.src.register(devDisjoint, 'linux', 'UTC');
+    pair.src.view(devDisjoint).commitSource('s1', 'v1', Array.from({ length: 5 }, (_, i) => syncRecord('d1-' + i, day1 + i * 1000)), now);
+
+    // Same day where src has fewer and older requests than dst, but holds R1 missing from dst.
+    pair.dst.register(devSmaller, 'linux', 'UTC');
+    pair.dst.view(devSmaller).commitSource('s', 'v1', [syncRecord('R2', day2 + 2000), syncRecord('R3', day2 + 3000), syncRecord('R4', day2 + 4000)], now);
+    pair.src.register(devSmaller, 'linux', 'UTC');
+    pair.src.view(devSmaller).commitSource('s', 'v1', [syncRecord('R1', day2 + 1000), syncRecord('R2', day2 + 2000)], now);
+
+    // Same day where src has both an earlier missing request R3 and a newer request R5.
+    pair.dst.register(devGap, 'linux', 'UTC');
+    pair.dst.view(devGap).commitSource('s', 'v1', [syncRecord('R1', day2 + 1000), syncRecord('R2', day2 + 2000), syncRecord('R4', day2 + 4000)], now);
+    pair.src.register(devGap, 'linux', 'UTC');
+    pair.src.view(devGap).commitSource('s', 'v1', [syncRecord('R1', day2 + 1000), syncRecord('R3', day2 + 3000), syncRecord('R4', day2 + 4000), syncRecord('R5', day2 + 5000)], now);
+
+    // Strict subset: dst has 5 reqs, src has only 3 of the same reqs.
+    pair.dst.register(devSubset, 'linux', 'UTC');
+    pair.dst.view(devSubset).commitSource('s', 'v1', Array.from({ length: 5 }, (_, i) => syncRecord('sub-' + i, day2 + i * 1000)), now);
+    pair.src.register(devSubset, 'linux', 'UTC');
+    pair.src.view(devSubset).commitSource('s', 'v1', Array.from({ length: 3 }, (_, i) => syncRecord('sub-' + i, day2 + i * 1000)), now);
+
+    const fileSrc = pluginDatabasePath(pair.srcRoot);
+    const subsetExports = [];
+    await syncFromSource(pair.dst, readDatabaseSyncManifest(fileSrc, { includeDays: false }), {
+      fetchDeviceDays: guid => readDatabaseSyncManifest(fileSrc, { guids: [guid] })?.devices?.[guid] ?? null,
+      fetchBatch: req => {
+        if (req.guid === devSubset) subsetExports.push(req.kind);
+        return exportDatabaseDeviceBatch(fileSrc, req);
+      },
+      localGuid: pair.dst.deviceGuid, allowLocal: true, now
+    });
+
+    assert.equal(deviceSeenIds(pair.dstRoot, devDisjoint).length, 15);
+    assert.deepEqual(deviceSeenIds(pair.dstRoot, devSmaller), ['R1', 'R2', 'R3', 'R4']);
+    assert.deepEqual(deviceSeenIds(pair.dstRoot, devGap), ['R1', 'R2', 'R3', 'R4', 'R5']);
+    assert.deepEqual(subsetExports, ['day_seen'], 'strict subset checks IDs only and transfers zero details');
+  } finally { pair.close(); }
+});
+
+test('an interrupted full import never double-counts when the device registers directly later', async t => {
+  const pair = openSyncPair(await directory(t));
+  const remoteGuid = randomUUID();
+  const at = now - 5000;
+  try {
+    pair.src.register(remoteGuid, 'darwin', 'UTC');
+    pair.src.view(remoteGuid).commitSource('s1', 'v1', [syncRecord('M1', at), syncRecord('M2', at + 1000)], now);
+    const fileSrc = pluginDatabasePath(pair.srcRoot);
+    await assert.rejects(() => syncFromSource(pair.dst, readDatabaseSyncManifest(fileSrc, { includeDays: false }), {
+      fetchDeviceDays: guid => readDatabaseSyncManifest(fileSrc, { guids: [guid] })?.devices?.[guid] ?? null,
+      fetchBatch: req => {
+        if (req.kind === 'full_seen') throw new Error('network dropped');
+        return exportDatabaseDeviceBatch(fileSrc, req);
+      },
+      localGuid: pair.dst.deviceGuid, allowLocal: true, now
+    }));
+    pair.dst.register(remoteGuid, 'darwin', 'UTC');
+    pair.dst.view(remoteGuid).commitSource('s1', 'v1', [syncRecord('M1', at), syncRecord('M2', at + 1000)], now);
+    const total = pair.dst.view(remoteGuid).buckets(0).reduce((sum, b) => sum + b.counters[0], 0);
+    assert.equal(total, 2, 'orphan buckets from the interrupted import were cleared before direct registration');
+  } finally { pair.close(); }
+});
+
+test('incomplete sync-state headers and transient remote read errors are retried instead of cached', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini');
+  const owner1 = randomUUID(), ownerMini = randomUUID();
+  seedLocalDeviceData(pc1, owner1, [syncRecord('p1', now - 5000)]);
+  seedLocalDeviceData(mini, ownerMini, [syncRecord('m1', now - 4000)]);
+
+  // Simulate a transient lock that recorded complete:false in sync-state.json without changing file stats.
+  const state1 = await refreshSyncStateConfig(mini);
+  state1.files.primary.complete = false;
+  state1.files.primary.owner = null;
+  await writeFile(syncStatePath(mini), JSON.stringify(state1, null, 2));
+  const state2 = await refreshSyncStateConfig(mini);
+  assert.equal(state2.files.primary.complete, true, 'incomplete header cache is re-checked on next refresh');
+
+  // A transient syncManifest failure must fail the pull so sync-peers.json is not poisoned.
+  let failManifest = true;
+  const p1 = await makeTestCollection(pc1, {
+    routes: miniOnlyRoute, hosts: { 'mini.local': mini },
+    store: new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]]),
+    onRemoteCall: (_, method) => {
+      if (method === 'syncManifest' && failManifest) {
+        failManifest = false;
+        throw new Error('Source database temporarily unavailable');
+      }
+    }
+  });
+  try {
+    p1.start();
+    await waitFor(() => p1.summary()?.windows?.past365?.requests === 2, 10000);
+    assert.equal(p1.summary().windows.past365.requests, 2);
+  } finally { await p1.close(); }
+});
+
+test('replaceDeviceDay keeps local details and mergeDeviceDetails never downgrades a richer record', async t => {
+  const pair = openSyncPair(await directory(t));
+  const guid = randomUUID();
+  const at = now - 5000;
+  const day = calendarFor('UTC').day(at);
+  try {
+    pair.dst.register(guid, 'linux', 'UTC');
+    pair.dst.view(guid).commitSource('s1', 'v1', [
+      { ...syncRecord('R1', at, 300), durationMs: 800, firstTokenMs: 120 },
+      { ...syncRecord('R3', at + 1000, 500), model: 'claude-opus-4-6', durationMs: 900, firstTokenMs: 150 }
+    ], now);
+    const prefix = guid + '\x1f';
+    const keyOf = id => prefix + JSON.stringify(['codex', id]);
+    pair.dst.replaceDeviceDay(guid, day, {
+      seen: [[keyOf('R1'), day], [keyOf('R2'), day], [keyOf('R3'), day]],
+      details: [],
+      buckets: []
+    }, { platform: 'linux', timeZone: 'UTC', publishedAt: now });
+    assert.equal(pair.dst.view(guid).details().length, 2, 'existing local details survive a day replace with fewer details');
+
+    // Poorer remote record must not downgrade R3, while a richer record still upgrades it.
+    const poorer = { ...syncRecord('R3', at + 1000, 100), model: 'claude-opus' };
+    pair.dst.mergeDeviceDetails(guid, [[keyOf('R3'), day, at + 1000, JSON.stringify(poorer)]], { platform: 'linux', timeZone: 'UTC' });
+    assert.equal(pair.dst.view(guid).details().find(r => r.id === 'R3').freshInputTokens, 500);
+
+    const richer = { ...syncRecord('R3', at + 1000, 800), model: 'claude-opus-4-6', durationMs: 1100, firstTokenMs: 150 };
+    pair.dst.mergeDeviceDetails(guid, [[keyOf('R3'), day, at + 1000, JSON.stringify(richer)]], { platform: 'linux', timeZone: 'UTC' });
+    assert.equal(pair.dst.view(guid).details().find(r => r.id === 'R3').freshInputTokens, 800);
+  } finally { pair.close(); }
+});
+
+test('a same-generation rollback never overwrites a newer peer backup if merging that backup fails', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini');
+  const owner1 = randomUUID();
+  seedLocalDeviceData(pc1, owner1, [syncRecord('old-1', now - 8000)]);
+  seedLocalDeviceData(mini, randomUUID(), [syncRecord('mini-1', now - 7000)]);
+  const store = new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]]);
+
+  // Snapshot an older revision of PC-1's primary DB, then grow PC-1 and sync to Mini.
+  const olderSnapshot = path.join(base, 'older.db');
+  const backupReqs = () => {
+    try {
+      const raw = new DatabaseSync(replicaDatabasePath(mini, owner1), { readOnly: true });
+      try { return raw.prepare("SELECT COUNT(*) AS n FROM seen WHERE substr(day,-1)<>'~'").get().n; } finally { raw.close(); }
+    } catch { return null; }
+  };
+  let p1 = await makeTestCollection(pc1, { routes: miniOnlyRoute, hosts: { 'mini.local': mini }, store });
+  try {
+    p1.start();
+    await waitFor(() => backupReqs() === 2);
+  } finally { await p1.close(); }
+  // Save the revision-after-first-sync copy (same generation, 2 requests).
+  const snapConn = new DatabaseSync(pluginDatabasePath(pc1), { readOnly: true });
+  try { snapConn.prepare('VACUUM INTO ?').run(olderSnapshot); } finally { snapConn.close(); }
+  // Add a 3rd request on PC-1 and sync to Mini so Mini's backup is ahead (3 requests, same generation).
+  const growDb = openPluginDatabase(pc1, { owner: owner1, timeZone: 'UTC', now: () => now });
+  try { growDb.view(growDb.deviceGuid).commitSource('grow', 'v2', [syncRecord('newer-2', now - 2000)], now); }
+  finally { growDb.close(); }
+  p1 = await makeTestCollection(pc1, { routes: miniOnlyRoute, hosts: { 'mini.local': mini }, store });
+  try {
+    p1.start();
+    await waitFor(() => backupReqs() === 3);
+  } finally { await p1.close(); }
+
+  // Roll PC-1 back to the older snapshot of the SAME generation while blocking syncManifest at first.
+  for (const suffix of ['', '-wal', '-shm']) await rm(pluginDatabasePath(pc1) + suffix, { force: true });
+  await copyFile(olderSnapshot, pluginDatabasePath(pc1));
+  let blockPull = true;
+  let stageWhileBlocked = false;
+  p1 = await makeTestCollection(pc1, {
+    routes: miniOnlyRoute, hosts: { 'mini.local': mini }, store,
+    onRemoteCall: (_, method, data) => {
+      if (method === 'syncManifest' && blockPull) throw new Error('temporary pull failure');
+      if (method === 'replicaBegin' && data?.mode === 'stage' && blockPull) stageWhileBlocked = true;
+    }
+  });
+  try {
+    p1.start();
+    await delay(500);
+    assert.equal(stageWhileBlocked, false, 'refuses to replace newer same-generation backup while pull fails');
+    assert.equal(backupReqs(), 3, 'peer backup stays intact');
+    blockPull = false;
+    await waitFor(() => p1.summary()?.windows?.past365?.requests === 3, 10000);
+    assert.equal(backupReqs(), 3, 'newer request recovered from same-generation backup');
   } finally { await p1.close(); }
 });

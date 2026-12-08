@@ -80,8 +80,7 @@ function prepareReplicaStatements(db) {
     retireDetails: db.prepare('DELETE FROM details WHERE id>=? AND id<?'),
     retireCursors: db.prepare('DELETE FROM scan_progress WHERE source>=? AND source<?'),
     deleteDayBuckets: db.prepare('DELETE FROM buckets WHERE kind IN (0, 1) AND day=? AND project>=? AND project<?'),
-    deleteDaySeen: db.prepare('DELETE FROM seen WHERE (day=? OR day=?) AND id>=? AND id<?'),
-    deleteDayDetails: db.prepare('DELETE FROM details WHERE day=? AND id>=? AND id<?')
+    deleteDaySeen: db.prepare('DELETE FROM seen WHERE (day=? OR day=?) AND id>=? AND id<?')
   };
 }
 
@@ -237,6 +236,7 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
     const cached = digestCache.get(sourceId);
     if (cached?.signature === signature) return cached.manifest;
     const manifest = readDatabaseSyncManifest(resolveSyncSourcePath(sourceId), { includeDays: false });
+    if (!manifest) throw new Error('Source database temporarily unavailable');
     digestCache.set(sourceId, { signature, manifest });
     return manifest;
   }
@@ -319,10 +319,10 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
       const sources = [];
       for (const [sourceId, fileInfo] of Object.entries(files)) {
         const manifest = sourceDigest(sourceId, fileInfo);
-        if (!manifest) continue;
         sources.push({
           sourceId,
           owner: manifest.owner,
+          generation: manifest.generation,
           revision: manifest.revision,
           latestAt: manifest.latestAt,
           devices: manifest.devices
@@ -333,11 +333,12 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
     },
     async syncDeviceDays({ sourceId, guid }) {
       const manifest = readDatabaseSyncManifest(resolveSyncSourcePath(sourceId), { guids: [guid] });
-      return { device: manifest?.devices?.[guid] ?? null };
+      if (!manifest) throw new Error('Source database temporarily unavailable');
+      return { device: manifest.devices?.[guid] ?? null };
     },
-    async syncExport({ sourceId, guid, kind, day = null, afterAt = 0, cursor = null, limit = 500 }) {
+    async syncExport({ sourceId, guid, kind, day = null, afterAt = 0, ids = null, cursor = null, limit = 500 }) {
       const filename = resolveSyncSourcePath(sourceId);
-      const { rows, nextCursor, done } = exportDatabaseDeviceBatch(filename, { guid, kind, day, afterAt, cursor, limit });
+      const { rows, nextCursor, done } = exportDatabaseDeviceBatch(filename, { guid, kind, day, afterAt, ids, cursor, limit });
       const data = zstdCompressSync(Buffer.from(JSON.stringify(rows))).toString('base64');
       return { data, nextCursor, done };
     },
@@ -442,13 +443,12 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
         withTransaction(db, () => {
           let lastRevision = null;
           for (const change of payload) {
-            // A replaced day is cleared before its rows are written again.
+            // A replaced day clears its buckets and seen rows before re-inserting; existing details are kept.
             for (const { guid, day } of change.dayDeletes ?? []) {
               if (typeof guid !== 'string' || typeof day !== 'string') continue;
               const limits = [guid + '\x1f', guid + '\x20'];
               stmt.deleteDayBuckets.run(day, ...limits);
               stmt.deleteDaySeen.run(day, day + '~', ...limits);
-              stmt.deleteDayDetails.run(day, ...limits);
             }
             for (const [k, v] of change.settings ?? []) {
               if (!RESERVED_SETTINGS.has(k)) stmt.settings.run(k, v);
