@@ -36,7 +36,8 @@ function splitDeltaBatches(changes, maxRows = MAX_DELTA_BATCH_ROWS, maxBytes = M
 
 export function createReplicaSync({
   db, targets, enabled = () => true, onError = () => {}, every = 3000, batchSize = DEFAULT_BATCH_ROWS,
-  send = (collector, method, data) => collector.request(method, data)
+  send = (collector, method, data) => collector.request(method, data),
+  onRemoteSyncState, onSynced
 }) {
   const states = new Map();
   const abort = new AbortController();
@@ -110,7 +111,11 @@ export function createReplicaSync({
         }
         checkSync(generation);
         const finished = await send(collector, 'replicaEnd', { key, revision: baseRevision });
-        return finished?.revision ?? baseRevision;
+        return {
+          revision: finished?.revision ?? baseRevision,
+          syncState: finished?.syncState ?? null,
+          writtenFile: finished?.writtenFile ?? null
+        };
       } catch (error) {
         await send(collector, 'replicaEnd', { key, abort: true }).catch(() => {});
         throw error;
@@ -121,7 +126,7 @@ export function createReplicaSync({
   }
 
   async function syncDelta(collector, owner, dbGeneration, baseRevision, changes, generation) {
-    if (!changes.length) return;
+    if (!changes.length) return null;
     checkSync(generation);
     const key = transferId();
     await send(collector, 'replicaBegin', { key, owner, dbGeneration, mode: 'delta', baseRevision });
@@ -132,8 +137,12 @@ export function createReplicaSync({
       }
       checkSync(generation);
       const targetRevision = changes.at(-1).revision;
-      await send(collector, 'replicaEnd', { key, revision: targetRevision });
-      return targetRevision;
+      const finished = await send(collector, 'replicaEnd', { key, revision: targetRevision });
+      return {
+        revision: finished?.revision ?? targetRevision,
+        syncState: finished?.syncState ?? null,
+        writtenFile: finished?.writtenFile ?? null
+      };
     } catch (error) {
       await send(collector, 'replicaEnd', { key, abort: true }).catch(() => {});
       throw error;
@@ -150,27 +159,38 @@ export function createReplicaSync({
       if (typeof owner !== 'string' || !owner || typeof dbGeneration !== 'string' || !dbGeneration) return;
       const remote = await send(collector, 'replicaStatus', { owner });
       checkSync(generation);
+      if (remote?.syncState && onRemoteSyncState) {
+        await onRemoteSyncState({ id, collector }, remote.syncState, generation);
+        checkSync(generation);
+      }
       const generationMatches = remote.generation === dbGeneration;
       let syncedRevision = remote.exists && remote.syncCursor === null && generationMatches ? remote.revision : -1;
+      let lastResult = null;
 
       if (!remote.exists || remote.syncCursor !== null) {
         const localRevision = db.setting('revision', 0);
         const canResume = remote.exists && remote.syncCursor !== null && generationMatches &&
           Number.isSafeInteger(remote.syncBase) && remote.syncBase <= localRevision &&
           db.changesSince(remote.syncBase) !== null;
-        syncedRevision = await syncFull(collector, owner, 'create', {
+        const result = await syncFull(collector, owner, 'create', {
           generation,
           startCursor: canResume ? remote.syncCursor : null,
           reset: !canResume,
           overrideBaseRevision: canResume ? remote.syncBase : null
         });
+        if (typeof result === 'number') syncedRevision = result;
+        else { syncedRevision = result.revision; lastResult = result; }
       } else if (!generationMatches) {
         // Remote holds a completed replica from a previous primary generation; rebuild into a stage file
         // so the existing readable replica remains intact if the transfer is interrupted.
-        syncedRevision = await syncFull(collector, owner, 'stage', { generation });
+        const result = await syncFull(collector, owner, 'stage', { generation });
+        if (typeof result === 'number') syncedRevision = result;
+        else { syncedRevision = result.revision; lastResult = result; }
       } else if (syncedRevision > db.setting('revision', 0)) {
         // Remote revision is ahead of the primary in the same generation; replace it via a staged rebuild.
-        syncedRevision = await syncFull(collector, owner, 'stage', { generation, replace: true });
+        const result = await syncFull(collector, owner, 'stage', { generation, replace: true });
+        if (typeof result === 'number') syncedRevision = result;
+        else { syncedRevision = result.revision; lastResult = result; }
       }
 
       // Catch up any new revisions committed while seeding or since the last check.
@@ -179,13 +199,27 @@ export function createReplicaSync({
       if (syncedRevision < latestRevision) {
         const changes = db.changesSince(syncedRevision);
         if (changes !== null) {
-          await syncDelta(collector, owner, dbGeneration, syncedRevision, changes, generation);
+          const result = await syncDelta(collector, owner, dbGeneration, syncedRevision, changes, generation);
+          if (result) { syncedRevision = result.revision; lastResult = result; }
         } else {
-          const stagedRevision = await syncFull(collector, owner, 'stage', { generation });
+          const staged = await syncFull(collector, owner, 'stage', { generation });
+          const stagedRevision = typeof staged === 'number' ? staged : staged.revision;
+          if (typeof staged !== 'number') lastResult = staged;
+          syncedRevision = stagedRevision;
           checkSync(generation);
           const tail = db.changesSince(stagedRevision);
-          if (tail?.length) await syncDelta(collector, owner, dbGeneration, stagedRevision, tail, generation);
+          if (tail?.length) {
+            const deltaRes = await syncDelta(collector, owner, dbGeneration, stagedRevision, tail, generation);
+            if (deltaRes) { syncedRevision = deltaRes.revision; lastResult = deltaRes; }
+          }
         }
+      }
+      if (onSynced) {
+        await onSynced({ id, collector }, {
+          syncState: lastResult?.syncState ?? remote?.syncState ?? null,
+          writtenFile: lastResult?.writtenFile ?? null,
+          revision: syncedRevision
+        });
       }
     } catch (error) {
       if (!abort.signal.aborted && enabled() && !(error instanceof PluginDatabaseReinitialized)) onError(id, error);

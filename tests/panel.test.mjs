@@ -521,19 +521,25 @@ test('today usage renders a heartbeat ECG stage with royal characters driven by 
   assert.equal(recentHeartbeatBpm([], now), 0);
   assert.equal(poseFromBpm(0).key, 'flat');
   assert.equal(poseFromBpm(1).key, 'idle');
-  assert.equal(poseFromBpm(45).key, 'idle');
   assert.equal(poseFromBpm(50).key, 'idle');
-  assert.equal(poseFromBpm(51).key, 'walk');
-  assert.equal(poseFromBpm(78).key, 'walk');
-  assert.equal(poseFromBpm(100).key, 'walk');
-  assert.equal(poseFromBpm(101).key, 'run');
-  assert.equal(poseFromBpm(108).key, 'run');
-  assert.equal(poseFromBpm(150).key, 'run');
-  assert.equal(poseFromBpm(151).key, 'sprint');
-  const sprintBpm = recentHeartbeatBpm([
+  assert.equal(poseFromBpm(100).key, 'idle');
+  assert.equal(poseFromBpm(101).key, 'walk');
+  assert.equal(poseFromBpm(125).key, 'walk');
+  assert.equal(poseFromBpm(150).key, 'walk');
+  assert.equal(poseFromBpm(151).key, 'run');
+  assert.equal(poseFromBpm(170).key, 'run');
+  assert.equal(poseFromBpm(190).key, 'run');
+  assert.equal(poseFromBpm(191).key, 'sprint');
+  assert.equal(poseFromBpm(200).key, 'sprint');
+  const carBpm = recentHeartbeatBpm([
     { submittedAt: now - 40_000 }, { submittedAt: now - 20_000 }, { submittedAt: now - 5_000 }
   ], now);
-  assert.ok(sprintBpm >= 151 && sprintBpm <= 200, 'dense recent uploads trigger sprinting BPM within cap');
+  assert.ok(carBpm >= 151 && carBpm <= 190, 'three dense uploads trigger sports-car BPM range');
+  assert.equal(poseFromBpm(carBpm).key, 'run');
+  const sprintBpm = recentHeartbeatBpm([
+    { submittedAt: now - 40_000 }, { submittedAt: now - 25_000 }, { submittedAt: now - 15_000 }, { submittedAt: now - 5_000 }
+  ], now);
+  assert.ok(sprintBpm >= 191 && sprintBpm <= 200, 'four dense uploads trigger rocket BPM within cap');
   assert.equal(poseFromBpm(sprintBpm).key, 'sprint');
   const cappedBpm = recentHeartbeatBpm(Array.from({ length: 6 }, (_, i) => ({ submittedAt: now - (i + 1) * 5_000 })), now);
   assert.equal(cappedBpm, 200, 'rocket heartbeat BPM is capped at 200');
@@ -549,25 +555,36 @@ test('today usage renders a heartbeat ECG stage with royal characters driven by 
     rank: 1,
     recent: { topModel: 'claude-opus', topCli: 'claude', points: [{ submittedAt: now - 10_000, deltaTokens: 100, avgTps: 88 }] }
   }, now, Infinity);
-  assert.match(active.children[1].children[0].children[0].innerHTML, /pose-walk|ch-body/);
-  assert.equal(active.children[1].children[2].title, 'pose-walk');
+  assert.match(active.children[1].children[0].children[0].innerHTML, /pose-idle|ch-body/);
+  assert.equal(active.children[1].children[2].title, 'pose-idle');
   assert.equal(active.children[1].children[2].children.length, 1);
 
   const rocket = usageCard({
     rank: 1,
     recent: { topModel: 'claude-opus', topCli: 'claude', points: [
       { submittedAt: now - 40_000, deltaTokens: 100, avgTps: 120 },
-      { submittedAt: now - 20_000, deltaTokens: 100, avgTps: 120 },
+      { submittedAt: now - 25_000, deltaTokens: 100, avgTps: 120 },
+      { submittedAt: now - 15_000, deltaTokens: 100, avgTps: 120 },
       { submittedAt: now - 5_000, deltaTokens: 100, avgTps: 120 }
     ] }
   }, now, Infinity);
   assert.match(rocket.children[1].children[0].children[0].innerHTML, /ch-flame/);
 
-  const car = usageCard({
+  const walk = usageCard({
     rank: 2,
     recent: { topModel: 'claude-opus', topCli: 'claude', points: [
       { submittedAt: now - 90_000, deltaTokens: 100, avgTps: 90 },
       { submittedAt: now - 15_000, deltaTokens: 100, avgTps: 90 }
+    ] }
+  }, now, Infinity);
+  assert.match(walk.children[1].children[0].children[0].innerHTML, /ch-leg-a/);
+
+  const car = usageCard({
+    rank: 2,
+    recent: { topModel: 'claude-opus', topCli: 'claude', points: [
+      { submittedAt: now - 40_000, deltaTokens: 100, avgTps: 90 },
+      { submittedAt: now - 20_000, deltaTokens: 100, avgTps: 90 },
+      { submittedAt: now - 5_000, deltaTokens: 100, avgTps: 90 }
     ] }
   }, now, Infinity);
   assert.match(car.children[1].children[0].children[0].innerHTML, /ch-wheel/);

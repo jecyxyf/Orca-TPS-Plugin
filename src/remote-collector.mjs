@@ -3,10 +3,11 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, unlink } from 'node:
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { zstdDecompressSync } from 'node:zlib';
+import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import {
-  cleanupLegacyManager, createSchema, legacyDatabasePath, PRUNE_DETAILS_SQL, readDeviceGuid,
-  replicaDatabasePath, SYNC_TABLES
+  cleanupLegacyManager, createSchema, exportDatabaseDeviceBatch, legacyDatabasePath, pluginDatabasePath,
+  PRUNE_DETAILS_SQL, readDatabaseSyncManifest, readDeviceGuid, refreshSyncStateConfig,
+  replicaDatabasePath, SYNC_TABLES, syncStateFingerprint
 } from './database.mjs';
 import { HarnessParser, enrichChannelRecords } from './harness_parser.mjs';
 import { openReadonlyDatabase, sealSnapshot, snapshotDatabase, withTransaction } from './sqlite.mjs';
@@ -107,8 +108,7 @@ async function removeDatabaseFiles(filename) {
   for (const suffix of ['', '-wal', '-shm']) await unlinkIfPresent(filename + suffix);
 }
 
-export function createRemoteOperations(directory = root(), { staleStageMs = STALE_STAGE_MS } = {}) {
-  const parser = new HarnessParser();
+export function createRemoteOperations(directory = root(), { staleStageMs = STALE_STAGE_MS, parser = new HarnessParser() } = {}) {
   const temporary = new Map();
   const syncSessions = new Map();
   const statusCaches = new Map();
@@ -213,8 +213,22 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
     return { exists: true, ...state };
   }
 
+  function resolveSyncSourcePath(sourceId) {
+    if (sourceId === 'primary') return pluginDatabasePath(directory);
+    if (typeof sourceId === 'string' && sourceId.startsWith('replica:')) {
+      return replicaPath(sourceId.slice('replica:'.length));
+    }
+    throw new Error('Invalid sync source');
+  }
+
+  async function remoteSyncSummary(excludeOwner = null) {
+    const state = await refreshSyncStateConfig(directory);
+    const { fingerprint, files } = syncStateFingerprint(state, { excludeOwner, includePrimary: true });
+    return { fingerprint, files, updatedAt: state.updatedAt };
+  }
+
   const handlers = {
-    async identify() {
+    async identify({ owner = null } = {}) {
       await mkdir(directory, { recursive: true, mode: 0o700 });
       await cleanupLegacyManager(directory);
       await cleanupStaleStages(path.join(directory, 'sync'));
@@ -235,7 +249,8 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
         } catch {}
         finally { db?.close(); }
       }
-      return { guid: readDeviceGuid(directory, legacyGuid), platform: process.platform, hasHistory };
+      const syncState = await remoteSyncSummary(owner);
+      return { guid: readDeviceGuid(directory, legacyGuid), platform: process.platform, hasHistory, syncState };
     },
     async history({ key }) {
       const destination = await allocate(key, tmpdir());
@@ -278,7 +293,34 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
     },
     async replicaStatus({ owner }) {
       replicaPath(owner);
-      return inspectReplica(owner);
+      const [status, syncState] = await Promise.all([
+        inspectReplica(owner),
+        remoteSyncSummary(owner)
+      ]);
+      return { ...status, syncState };
+    },
+    async syncManifest({ excludeOwner = null } = {}) {
+      const state = await refreshSyncStateConfig(directory);
+      const { fingerprint, files } = syncStateFingerprint(state, { excludeOwner, includePrimary: true });
+      const sources = [];
+      for (const sourceId of Object.keys(files)) {
+        const manifest = readDatabaseSyncManifest(resolveSyncSourcePath(sourceId));
+        if (!manifest) continue;
+        sources.push({
+          sourceId,
+          owner: manifest.owner,
+          revision: manifest.revision,
+          latestAt: manifest.latestAt,
+          devices: manifest.devices
+        });
+      }
+      return { fingerprint, files, updatedAt: state.updatedAt, sources };
+    },
+    async syncExport({ sourceId, guid, kind, day = null, afterAt = 0, cursor = null, limit = 500 }) {
+      const filename = resolveSyncSourcePath(sourceId);
+      const { rows, nextCursor, done } = exportDatabaseDeviceBatch(filename, { guid, kind, day, afterAt, cursor, limit });
+      const data = zstdCompressSync(Buffer.from(JSON.stringify(rows))).toString('base64');
+      return { data, nextCursor, done };
     },
     async replicaBegin({ key, owner, dbGeneration = null, mode, baseRevision, reset = false, replace = false }) {
       if (typeof key !== 'string' || !/^[a-f0-9]{24}$/.test(key) || syncSessions.has(key)) throw new Error('Invalid sync session');
@@ -471,7 +513,14 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
           await rm(workDir, { recursive: true, force: true }).catch(() => {});
         }
         const final = await inspectReplica(owner);
-        return { revision: final.revision ?? revision, generation: final.generation ?? dbGeneration ?? null };
+        const state = await refreshSyncStateConfig(directory);
+        const syncState = syncStateFingerprint(state, { excludeOwner: owner, includePrimary: true });
+        return {
+          revision: final.revision ?? revision,
+          generation: final.generation ?? dbGeneration ?? null,
+          syncState: { ...syncState, updatedAt: state.updatedAt },
+          writtenFile: state.files['replica:' + owner] ?? null
+        };
       } catch (error) {
         await closeSyncSession(key, mode === 'stage');
         throw error;

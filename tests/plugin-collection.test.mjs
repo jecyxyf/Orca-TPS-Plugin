@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { appendFile, copyFile, mkdir, mkdtemp, rename, rm, unlink, utimes, writeFile } from 'node:fs/promises';
+import { appendFile, copyFile, mkdir, mkdtemp, readFile, rename, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,8 +10,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { openRemoteCollector } from '../src/collection-transport.mjs';
 import {
-  cleanupLegacyManager, createSchema, openPluginDatabase, PluginDatabaseReinitialized,
-  pluginDatabasePath, readDeviceGuid, replicaDatabasePath
+  cleanupLegacyManager, createSchema, mergeFromDatabaseFile, openPluginDatabase, planDeviceSync,
+  PluginDatabaseReinitialized, pluginDatabasePath, readDatabaseSyncManifest, readDeviceGuid,
+  readSyncPeersConfig, refreshSyncStateConfig, replicaDatabasePath, syncPeersPath, syncStatePath
 } from '../src/database.mjs';
 import { makeLeaderboardPacket } from '../src/leaderboard_stats.mjs';
 import { calendarFor, inStatisticsTimeZone, makePersonalPacket } from '../src/personal_stats.mjs';
@@ -1091,4 +1092,408 @@ test('SSH discovery never runs while SSH data sync is off, disconnects on off, a
     await delay(120);
     assert.equal(lookupCalls, callsAfterCleanup, 'SSH discovery must not reconnect after removeRemoteData');
   } finally { await plugin.close(); }
+});
+
+function createInProcessCollector(remoteRoot, onCall) {
+  const ops = createRemoteOperations(remoteRoot, { parser: { async *readSince() {} } });
+  return {
+    closed: false,
+    async request(method, data, onEvent) {
+      onCall?.(method, data);
+      return ops.execute({ method, data }, onEvent);
+    },
+    async close() {
+      this.closed = true;
+      await ops.close();
+    }
+  };
+}
+
+function makeTestCollection(root, { routes = [], hosts = {}, syncEnabled = true, scanEvery = 40, replicaEvery = 60, onRemoteCall, store } = {}) {
+  const mem = store ?? new Map([['tps:replica-sync-enabled', syncEnabled]]);
+  const collectors = [];
+  return createPluginCollection({
+    storage: { get: async key => mem.get(key), set: async (key, value) => mem.set(key, value) },
+    settings: { get: async () => '' },
+    log: () => {}
+  }, {
+    root, initialZone: 'UTC', endpoint: 'https://example.invalid',
+    lookup: async () => routes,
+    scanEvery, replicaEvery, replicaBatchSize: 100,
+    parser: { async *readSince() {} },
+    openRemote: async dest => {
+      const targetRoot = hosts[dest.host];
+      if (!targetRoot) throw new Error('Unknown test host: ' + dest.host);
+      const col = createInProcessCollector(targetRoot, (method, data) => onRemoteCall?.(dest.host, method, data));
+      collectors.push(col);
+      return col;
+    }
+  });
+}
+
+function seedLocalDeviceData(root, owner, records, { at = now, timeZone = 'UTC', platform = 'linux' } = {}) {
+  const db = openPluginDatabase(root, { owner, timeZone, now: () => at });
+  try {
+    db.register(db.deviceGuid, platform, timeZone);
+    db.view(db.deviceGuid).commitSource('seed-source', 'v-' + records.length, records, at);
+    db.saveSetting('published:' + db.deviceGuid, at, undefined, { sync: true });
+    return { guid: db.deviceGuid, owner };
+  } finally { db.close(); }
+}
+
+test('three-machine bidirectional sync converges PC-1, Mini, and MAC with persisted sync-state.json and sync-peers.json', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini'), mac = path.join(base, 'mac');
+  const owner1 = randomUUID(), ownerMini = randomUUID(), ownerMac = randomUUID();
+  const s1 = new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]]);
+  const sMini = new Map([['tps:database-primary', ownerMini], ['tps:replica-sync-enabled', false]]);
+  const sMac = new Map([['tps:database-primary', ownerMac], ['tps:replica-sync-enabled', false]]);
+
+  seedLocalDeviceData(pc1, owner1, [{ ...request(100, now - 3000), id: 'pc1-req-1' }]);
+  seedLocalDeviceData(mini, ownerMini, [{ ...request(200, now - 2000), id: 'mini-req-1' }]);
+  seedLocalDeviceData(mac, ownerMac, [{ ...request(300, now - 1000), id: 'mac-req-1' }]);
+
+  const routes = [
+    { id: 'ssh:mini', name: 'mini', aliases: [], destination: { host: 'mini.local', port: 22, username: 'u' } },
+    { id: 'ssh:mac', name: 'mac', aliases: [], destination: { host: 'mac.local', port: 22, username: 'u' } }
+  ];
+  const p1 = await makeTestCollection(pc1, { routes, hosts: { 'mini.local': mini, 'mac.local': mac }, store: s1 });
+  const pMini = await makeTestCollection(mini, { store: sMini, replicaEvery: 50 });
+  const pMac = await makeTestCollection(mac, { store: sMac, replicaEvery: 50 });
+  try {
+    p1.start();
+    pMini.start();
+    pMac.start();
+    // 100+600=700, 200+600=800, 300+600=900 => 3 requests, 2400 tokens on ALL THREE hosts!
+    await waitFor(() =>
+      p1.summary()?.windows?.past365?.requests === 3 &&
+      pMini.summary()?.windows?.past365?.requests === 3 &&
+      pMac.summary()?.windows?.past365?.requests === 3
+    );
+    for (const p of [p1, pMini, pMac]) {
+      assert.equal(p.summary().windows.past365.requests, 3);
+      assert.equal(p.summary().windows.past365.tokens, 2400);
+    }
+    // Verify both sync-state.json and sync-peers.json are written and record size + mtime + latestAt.
+    for (const dir of [pc1, mini, mac]) {
+      assert.equal(existsSync(syncStatePath(dir)), true, `sync-state.json must exist in ${dir}`);
+      assert.equal(existsSync(syncPeersPath(dir)), true, `sync-peers.json must exist in ${dir}`);
+      const st = JSON.parse(await readFile(syncStatePath(dir), 'utf8'));
+      assert.ok(st.files.primary.totalSize > 0 && st.files.primary.mtimeMs > 0 && st.files.primary.latestAt > 0);
+    }
+    const pc1Peers = await readSyncPeersConfig(pc1);
+    const peerEntries = Object.entries(pc1Peers.peers).filter(([k]) => k !== 'local-replicas');
+    assert.equal(peerEntries.length, 2, 'PC-1 must persist sync state for both Mini and MAC');
+    for (const [, entry] of peerEntries) {
+      assert.ok(entry.writtenFile?.totalSize > 0 && entry.writtenFile?.mtimeMs > 0, 'must save remote replica size and mtime after write');
+    }
+  } finally {
+    await Promise.all([p1.close(), pMini.close(), pMac.close()]);
+  }
+});
+
+test('fourth computer connects only to Mini while PC-1 and MAC are offline and inherits all three machines without double counting', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini'), mac = path.join(base, 'mac'), pc2 = path.join(base, 'pc2');
+  const owner1 = randomUUID(), ownerMini = randomUUID(), ownerMac = randomUUID(), owner2 = randomUUID();
+  const s1 = new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]]);
+  const s2 = new Map([['tps:database-primary', owner2], ['tps:replica-sync-enabled', true]]);
+
+  seedLocalDeviceData(pc1, owner1, [{ ...request(150, now - 4000), id: 'pc1-day1' }]);
+  seedLocalDeviceData(mini, ownerMini, [{ ...request(250, now - 3000), id: 'mini-day1' }]);
+  seedLocalDeviceData(mac, ownerMac, [{ ...request(350, now - 2000), id: 'mac-day1' }]);
+  seedLocalDeviceData(pc2, owner2, [{ ...request(450, now - 1000), id: 'pc2-day2' }]);
+
+  // Day 1: PC-1 syncs with Mini and MAC, then PC-1 and MAC go completely offline.
+  const routes1 = [
+    { id: 'ssh:mini', name: 'mini', aliases: [], destination: { host: 'mini.local', port: 22, username: 'u' } },
+    { id: 'ssh:mac', name: 'mac', aliases: [], destination: { host: 'mac.local', port: 22, username: 'u' } }
+  ];
+  const p1 = await makeTestCollection(pc1, { routes: routes1, hosts: { 'mini.local': mini, 'mac.local': mac }, store: s1 });
+  try {
+    p1.start();
+    await waitFor(async () => {
+      if (p1.summary()?.windows?.past365?.requests !== 3) return false;
+      const rep = await replicaRevision(replicaDatabasePath(mini, owner1));
+      return rep && rep.revision >= 1;
+    });
+  } finally { await p1.close(); }
+
+  // Day 2: PC-2 connects ONLY to Mini (PC-1 and MAC are offline and unreachable!).
+  const routes2 = [{ id: 'ssh:mini', name: 'mini', aliases: [], destination: { host: 'mini.local', port: 22, username: 'u' } }];
+  const p2 = await makeTestCollection(pc2, { routes: routes2, hosts: { 'mini.local': mini }, store: s2 });
+  const pMini = await makeTestCollection(mini, { store: new Map([['tps:database-primary', ownerMini], ['tps:replica-sync-enabled', false]]), replicaEvery: 50 });
+  try {
+    p2.start();
+    pMini.start();
+    // 4 machines: (150+600)+(250+600)+(350+600)+(450+600) = 750+850+950+1050 = 3600 tokens, 4 requests!
+    await waitFor(() =>
+      p2.summary()?.windows?.past365?.requests === 4 &&
+      pMini.summary()?.windows?.past365?.requests === 4
+    );
+    assert.equal(p2.summary().windows.past365.tokens, 3600);
+    assert.equal(pMini.summary().windows.past365.tokens, 3600);
+    await delay(150);
+    assert.equal(p2.summary().windows.past365.requests, 4, 'repeated sync ticks must never double-count');
+    assert.equal(p2.summary().windows.past365.tokens, 3600);
+  } finally {
+    await Promise.all([p2.close(), pMini.close()]);
+  }
+});
+
+test('always-on PC-1 stays connected to Mini without restarting and pulls PC-2 new data within the periodic sync cycle', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini'), pc2 = path.join(base, 'pc2');
+  const owner1 = randomUUID(), ownerMini = randomUUID(), owner2 = randomUUID();
+  const s1 = new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]]);
+  const s2 = new Map([['tps:database-primary', owner2], ['tps:replica-sync-enabled', true]]);
+
+  seedLocalDeviceData(pc1, owner1, [{ ...request(100, now - 5000), id: 'pc1-live' }]);
+  seedLocalDeviceData(mini, ownerMini, [{ ...request(200, now - 4000), id: 'mini-live' }]);
+
+  let pc1ConnectCount = 0;
+  const routes = [{ id: 'ssh:mini', name: 'mini', aliases: [], destination: { host: 'mini.local', port: 22, username: 'u' } }];
+  const p1 = await makeTestCollection(pc1, {
+    routes, hosts: { 'mini.local': mini }, store: s1, replicaEvery: 60,
+    onRemoteCall: (_, method) => { if (method === 'identify') pc1ConnectCount += 1; }
+  });
+  let p2;
+  try {
+    p1.start();
+    await waitFor(() => p1.summary()?.windows?.past365?.requests === 2);
+    assert.equal(pc1ConnectCount, 1);
+
+    // While PC-1 stays continuously connected to Mini, PC-2 comes online and pushes a new device to Mini.
+    seedLocalDeviceData(pc2, owner2, [{ ...request(500, now - 1000), id: 'pc2-arrived-later' }]);
+    p2 = await makeTestCollection(pc2, { routes, hosts: { 'mini.local': mini }, store: s2, replicaEvery: 60 });
+    p2.start();
+    await waitFor(() => p1.summary()?.windows?.past365?.requests === 3);
+    // 700 + 800 + 1100 = 2600 tokens, with ZERO reconnects on PC-1!
+    assert.equal(p1.summary().windows.past365.tokens, 2600);
+    assert.equal(pc1ConnectCount, 1, 'PC-1 must pull new data on its live connection without reconnecting');
+  } finally {
+    await Promise.all([p1.close(), p2?.close()]);
+  }
+});
+
+test('timestamp-based sync backfills middle missing day gaps and >32-day historical buckets without double counting', async t => {
+  const base = await directory(t);
+  const srcRoot = path.join(base, 'source'), dstRoot = path.join(base, 'target');
+  const cal = calendarFor('UTC');
+  const day45At = now - 45 * 86_400_000;
+  const day45 = cal.day(day45At);
+  const day5At = now - 5 * 86_400_000;
+  const day5Early = day5At - 3_600_000;
+  const day5Mid = day5At - 1_800_000;
+  const day5Late = day5At;
+  const todayEarly = now - 2_000;
+  const todayLate = now - 1_000;
+
+  const sharedDevice = randomUUID();
+  const dbSrc = openPluginDatabase(srcRoot, { owner: randomUUID(), deviceGuid: sharedDevice, timeZone: 'UTC', now: () => now });
+  const dbDst = openPluginDatabase(dstRoot, { owner: randomUUID(), deviceGuid: randomUUID(), timeZone: 'UTC', now: () => now });
+  try {
+    // Source has: Day-45 (older than 32d, details pruned leaving buckets+seen), Day-5 (3 requests), Today (2 requests).
+    dbSrc.register(sharedDevice, 'linux', 'UTC');
+    dbSrc.view(sharedDevice).commitSource('old', 'v1', [{ ...request(100, day45At), id: 'old-45' }], day45At);
+    dbSrc.view(sharedDevice).commitSource('mid', 'v1', [
+      { ...request(100, day5Early), id: 'd5-early' },
+      { ...request(200, day5Mid), id: 'd5-mid' },
+      { ...request(300, day5Late), id: 'd5-late' }
+    ], now);
+    dbSrc.view(sharedDevice).commitSource('now', 'v1', [
+      { ...request(100, todayEarly), id: 'today-1' },
+      { ...request(400, todayLate), id: 'today-2' }
+    ], now);
+    // Prune Day-45 details on source to simulate >32-day history without detail rows.
+    dbSrc.finishScan(now);
+    const srcRaw = new DatabaseSync(pluginDatabasePath(srcRoot));
+    try { srcRaw.prepare('DELETE FROM details WHERE day = ?').run(day45); }
+    finally { srcRaw.close(); }
+
+    // Destination already has sharedDevice, but is missing:
+    // - entire Day-45 (>32d buckets+seen)
+    // - middle request 'd5-mid' BEFORE maxAt on Day-5 (it already has d5-early and d5-late!)
+    // - tail request 'today-2' AFTER maxAt on Today (it only has today-1!)
+    dbDst.register(sharedDevice, 'linux', 'UTC');
+    dbDst.view(sharedDevice).commitSource('mid', 'v1', [
+      { ...request(100, day5Early), id: 'd5-early' },
+      { ...request(300, day5Late), id: 'd5-late' }
+    ], now);
+    dbDst.view(sharedDevice).commitSource('now', 'v1', [
+      { ...request(100, todayEarly), id: 'today-1' }
+    ], now);
+
+    const plans = planDeviceSync(dbDst.syncManifest().devices, readDatabaseSyncManifest(pluginDatabasePath(srcRoot)).devices);
+    assert.equal(plans.length, 1);
+    assert.equal(plans[0].mode, 'incremental');
+    assert.deepEqual(plans[0].replaceDays, [day45]);
+    assert.equal(plans[0].detailSlices.length, 2);
+
+    const merged = await mergeFromDatabaseFile(dbDst, pluginDatabasePath(srcRoot), { localGuid: dbDst.deviceGuid });
+    assert.equal(merged.changed, true);
+
+    // All 6 requests must now exist in destination with exact token totals!
+    // Tokens: old-45(700) + d5-early(700) + d5-mid(800) + d5-late(900) + today-1(700) + today-2(1000) = 4800
+    const dstPacket = makePersonalPacket(inStatisticsTimeZone(dbDst.view(sharedDevice), dbDst.calendar), now);
+    const totalReqs = dstPacket.days.reduce((sum, d) => sum + d.counters[0], 0);
+    const totalTokens = dstPacket.days.reduce((sum, d) => sum + d.counters[1] + d.counters[2], 0);
+    assert.equal(totalReqs, 6);
+    assert.equal(totalTokens, 4800);
+    const dstIds = new Set(dbDst.view(sharedDevice).details().map(r => r.id));
+    assert.equal(dstIds.has('d5-mid'), true, 'middle gap before local maxAt must be backfilled');
+    assert.equal(dstIds.has('today-2'), true, 'tail request after local maxAt must be pulled');
+
+    // Second diff must be completely empty (idempotent, zero transfer!).
+    const secondPlans = planDeviceSync(dbDst.syncManifest().devices, readDatabaseSyncManifest(pluginDatabasePath(srcRoot)).devices);
+    assert.deepEqual(secondPlans, []);
+  } finally {
+    dbSrc.close();
+    dbDst.close();
+  }
+});
+
+test('idle sync cycles and plugin restart skip manifest and export RPCs using persisted sync-peers.json', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini');
+  const owner1 = randomUUID(), ownerMini = randomUUID();
+  const s1 = new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]]);
+  seedLocalDeviceData(pc1, owner1, [{ ...request(100, now - 2000), id: 'p1-idle' }]);
+  seedLocalDeviceData(mini, ownerMini, [{ ...request(200, now - 1000), id: 'm1-idle' }]);
+
+  let manifestCalls = 0, exportCalls = 0, statusCalls = 0;
+  const routes = [{ id: 'ssh:mini', name: 'mini', aliases: [], destination: { host: 'mini.local', port: 22, username: 'u' } }];
+  const startPc1 = () => makeTestCollection(pc1, {
+    routes, hosts: { 'mini.local': mini }, store: s1, replicaEvery: 40,
+    onRemoteCall: (_, method) => {
+      if (method === 'syncManifest') manifestCalls += 1;
+      if (method === 'syncExport') exportCalls += 1;
+      if (method === 'replicaStatus') statusCalls += 1;
+    }
+  });
+
+  let p1 = await startPc1();
+  try {
+    p1.start();
+    await waitFor(() => p1.summary()?.windows?.past365?.requests === 2 && statusCalls >= 2);
+    const mAfterSync = manifestCalls, eAfterSync = exportCalls, sAfterSync = statusCalls;
+    await waitFor(() => statusCalls >= sAfterSync + 4);
+    assert.equal(manifestCalls, mAfterSync, 'idle 3s ticks must not call syncManifest when remote config is unchanged');
+    assert.equal(exportCalls, eAfterSync, 'idle 3s ticks must not call syncExport when remote config is unchanged');
+  } finally { await p1.close(); }
+
+  // Restart PC-1: sync-peers.json is persisted on disk, so reconnect must still make ZERO manifest/export calls!
+  const mBeforeRestart = manifestCalls, eBeforeRestart = exportCalls, sBeforeRestart = statusCalls;
+  p1 = await startPc1();
+  try {
+    p1.start();
+    await waitFor(() => statusCalls >= sBeforeRestart + 3);
+    assert.equal(manifestCalls, mBeforeRestart, 'restarted plugin must reuse sync-peers.json and skip syncManifest');
+    assert.equal(exportCalls, eBeforeRestart, 'restarted plugin must reuse sync-peers.json and skip syncExport');
+  } finally { await p1.close(); }
+});
+
+test('corrupted sync configs rebuild automatically, incomplete replicas are ignored, and deleted local DB recovers from Mini', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini');
+  const owner1 = randomUUID(), ownerMini = randomUUID(), halfOwner = randomUUID();
+  const s1 = new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]]);
+
+  seedLocalDeviceData(pc1, owner1, [{ ...request(120, now - 3000), id: 'pc1-recover' }]);
+  seedLocalDeviceData(mini, ownerMini, [{ ...request(220, now - 2000), id: 'mini-recover' }]);
+
+  // Put an incomplete replica (syncCursor != null) AND corrupt sync-state.json on Mini.
+  const halfFile = replicaDatabasePath(mini, halfOwner);
+  await mkdir(path.dirname(halfFile), { recursive: true });
+  const halfDb = new DatabaseSync(halfFile);
+  try {
+    createSchema(halfDb);
+    halfDb.prepare('INSERT INTO settings VALUES (?, ?)').run('version', '5');
+    halfDb.prepare('INSERT INTO settings VALUES (?, ?)').run('primaryId', JSON.stringify(halfOwner));
+    halfDb.prepare('INSERT INTO settings VALUES (?, ?)').run('syncCursor', JSON.stringify({ table: 'buckets', cursor: null }));
+  } finally { halfDb.close(); }
+  await writeFile(syncStatePath(mini), '{broken-json', 'utf8');
+
+  const rebuilt = await refreshSyncStateConfig(mini);
+  assert.equal(rebuilt.files['replica:' + halfOwner].complete, false, 'incomplete replica must be marked complete=false');
+  assert.equal(rebuilt.files.primary.complete, true, 'valid primary must be marked complete=true');
+
+  // Step 1: PC-1 syncs with Mini so Mini holds PC-1's completed replica.
+  const routes = [{ id: 'ssh:mini', name: 'mini', aliases: [], destination: { host: 'mini.local', port: 22, username: 'u' } }];
+  let p1 = await makeTestCollection(pc1, { routes, hosts: { 'mini.local': mini }, store: s1, replicaEvery: 40 });
+  const pMini = await makeTestCollection(mini, { store: new Map([['tps:database-primary', ownerMini], ['tps:replica-sync-enabled', false]]), replicaEvery: 40 });
+  try {
+    p1.start();
+    pMini.start();
+    await waitFor(() =>
+      p1.summary()?.windows?.past365?.requests === 2 &&
+      pMini.summary()?.windows?.past365?.requests === 2
+    );
+  } finally { await p1.close(); }
+
+  // Step 2: Wipe PC-1's local primary DB (while keeping sync-peers.json stale AND corrupting it!).
+  for (const suffix of ['', '-wal', '-shm']) await rm(pluginDatabasePath(pc1) + suffix, { force: true });
+  await writeFile(syncPeersPath(pc1), '{corrupt-peers', 'utf8');
+
+  // Step 3: Restart PC-1 -> detects new localGeneration / missing config and recovers BOTH PC-1 and Mini history from Mini!
+  p1 = await makeTestCollection(pc1, { routes, hosts: { 'mini.local': mini }, store: s1, replicaEvery: 40 });
+  try {
+    p1.start();
+    await waitFor(() => p1.summary()?.windows?.past365?.requests === 2);
+    // (120+600) + (220+600) = 1540 tokens fully recovered from Mini!
+    assert.equal(p1.summary().windows.past365.tokens, 1540);
+  } finally {
+    await Promise.all([p1.close(), pMini.close()]);
+  }
+});
+
+test('sync skips stale duplicate replaced device GUIDs and empty devices while keeping distinct offline machines', async t => {
+  const base = await directory(t);
+  const localRoot = path.join(base, 'local'), remoteRoot = path.join(base, 'remote');
+  const activeMiniGuid = randomUUID(), staleMiniGuid = randomUUID(), winGuid = randomUUID(), emptyGuid = randomUUID();
+  const dbLocal = openPluginDatabase(localRoot, { owner: randomUUID(), timeZone: 'UTC', now: () => now });
+  const dbRemote = openPluginDatabase(remoteRoot, { owner: randomUUID(), timeZone: 'UTC', now: () => now });
+  try {
+    // Local already has activeMiniGuid with 3 requests.
+    dbLocal.register(activeMiniGuid, 'linux', 'UTC');
+    dbLocal.view(activeMiniGuid).commitSource('m', 'v1', [
+      { ...request(100, now - 3000), id: 'mini-1' },
+      { ...request(100, now - 2000), id: 'mini-2' },
+      { ...request(100, now - 1000), id: 'mini-3' }
+    ], now);
+
+    // Remote has:
+    // 1. staleMiniGuid (same linux machine before device-guid reset, overlapping mini-1 and mini-2)
+    // 2. winGuid (genuinely different Windows PC with unique request win-1)
+    // 3. emptyGuid (registered with 0 requests)
+    dbRemote.register(staleMiniGuid, 'linux', 'UTC');
+    dbRemote.view(staleMiniGuid).commitSource('m-old', 'v1', [
+      { ...request(100, now - 3000), id: 'mini-1' },
+      { ...request(100, now - 2000), id: 'mini-2' }
+    ], now);
+    dbRemote.register(winGuid, 'win32', 'UTC');
+    dbRemote.view(winGuid).commitSource('w', 'v1', [
+      { ...request(400, now - 1500), id: 'win-1' }
+    ], now);
+    dbRemote.register(emptyGuid, 'linux', 'UTC');
+
+    const res = await mergeFromDatabaseFile(dbLocal, pluginDatabasePath(remoteRoot), { localGuid: dbLocal.deviceGuid });
+    assert.equal(res.changed, true);
+    assert.equal(res.devicesMerged, 1, 'must import only winGuid and skip staleMiniGuid and emptyGuid');
+    assert.deepEqual(dbLocal.devices().sort(), [activeMiniGuid, winGuid].sort());
+
+    // Even if staleMiniGuid and emptyGuid were somehow already present locally, pruneDuplicateDevices cleans them up!
+    dbLocal.register(staleMiniGuid, 'linux', 'UTC');
+    dbLocal.view(staleMiniGuid).commitSource('m-old', 'v1', [
+      { ...request(100, now - 3000), id: 'mini-1' },
+      { ...request(100, now - 2000), id: 'mini-2' }
+    ], now);
+    dbLocal.register(emptyGuid, 'linux', 'UTC');
+    const retired = dbLocal.pruneDuplicateDevices(new Set([activeMiniGuid]));
+    assert.deepEqual(retired.sort(), [emptyGuid, staleMiniGuid].sort());
+    assert.deepEqual(dbLocal.devices().sort(), [activeMiniGuid, winGuid].sort());
+  } finally {
+    dbLocal.close();
+    dbRemote.close();
+  }
 });
