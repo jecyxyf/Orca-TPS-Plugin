@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
-  "id": "tps-stats",
+  "id": "tps-plugin",
   "name": "TPS Plugin",
   "version": "1.6.9",
   "description": "Track request speed in Orca, collect local and SSH usage into SQLite, and join a live cross-device leaderboard with GitHub.",

@@ -399,7 +399,7 @@ test('adopts local primaryId after plugin ID migration while refusing a remote r
   const savedPrimary = firstStore.get('tps:database-primary');
   assert.ok(savedPrimary);
 
-  // Fresh storage (as when switching plugin ID back to tps-stats) adopts this machine's own primaryId.
+  // Fresh storage (such as after reinstalling the plugin or clearing storage) adopts this machine's own primaryId.
   const migratedStore = new Map();
   const second = await createPluginCollection(makeOrca(migratedStore), {
     root: local, initialZone: 'UTC', endpoint: 'https://example.invalid', lookup: async () => [], scanEvery: 0, replicaEvery: 0
