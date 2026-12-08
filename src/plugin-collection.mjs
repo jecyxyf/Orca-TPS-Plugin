@@ -168,19 +168,25 @@ export async function createPluginCollection(orca, {
     return mergedAny;
   }
 
-  function pullRemoteSync(peerGuid, collector, generation, knownSyncState = null) {
+  function pullRemoteSync(peerGuid, collector, generation, knownSyncState = null, { includeOwn: requestOwn = false } = {}) {
     if (!peerGuid || !collector || signal.aborted) return Promise.resolve({ changed: false, skipped: true });
     if (peerPullJobs.has(peerGuid)) return peerPullJobs.get(peerGuid);
     const job = (async () => {
       db.ensureCurrent(generation);
       const localGen = db.setting('generation');
       const saved = peersConfig.peers[peerGuid];
-      if (knownSyncState?.fingerprint && saved && saved.localGeneration === localGen &&
+      // This machine's own requests come back only until one pull succeeds for this local database generation.
+      const allowLocal = !(saved?.localGeneration === localGen && saved.fingerprint);
+      // Our own replica on the peer is normally skipped (it only echoes our pushes), but after the local
+      // database was rebuilt, or when the replica is ahead of us, it is the backup to recover from.
+      const includeOwn = allowLocal || requestOwn;
+      if (!includeOwn && knownSyncState?.fingerprint && saved && saved.localGeneration === localGen &&
           saved.fingerprint === knownSyncState.fingerprint) {
         return { changed: false, skipped: true };
       }
-      if (knownSyncState?.files && Object.keys(knownSyncState.files).length === 0) {
+      if (!includeOwn && knownSyncState?.files && Object.keys(knownSyncState.files).length === 0) {
         await savePeerSyncRecord(peerGuid, {
+          ...(saved?.localGeneration === localGen ? saved : {}),
           localGeneration: localGen,
           fingerprint: knownSyncState.fingerprint,
           syncedAt: clock(),
@@ -190,14 +196,17 @@ export async function createPluginCollection(orca, {
         });
         return { changed: false, skipped: false };
       }
-      const manifest = await collector.request('syncManifest', { excludeOwner: owner });
+      const manifest = await collector.request('syncManifest', { excludeOwner: includeOwn ? null : owner });
       signal.throwIfAborted();
       db.ensureCurrent(generation);
-      if (saved && saved.localGeneration === localGen && saved.fingerprint === manifest.fingerprint) {
+      // Saved fingerprints always describe the peer without our own replica, as status replies do.
+      const ownKey = 'replica:' + owner;
+      const peerFiles = { ...(manifest.files ?? {}) };
+      delete peerFiles[ownKey];
+      const peerFingerprint = includeOwn ? JSON.stringify(peerFiles) : manifest.fingerprint;
+      if (!includeOwn && saved && saved.localGeneration === localGen && saved.fingerprint === peerFingerprint) {
         return { changed: false, skipped: true };
       }
-      // This machine's own requests come back only until one pull succeeds for this local database generation.
-      const allowLocal = !(saved?.localGeneration === localGen && saved.fingerprint);
       let mergedAny = false;
       for (const source of manifest.sources ?? []) {
         signal.throwIfAborted();
@@ -213,15 +222,19 @@ export async function createPluginCollection(orca, {
             const rows = JSON.parse(zstdDecompressSync(Buffer.from(reply.data, 'base64')).toString('utf8'));
             return { rows, nextCursor: reply.nextCursor, done: reply.done };
           },
-          localGuid: local.guid, allowLocal, generation, batchSize: replicaBatchSize || 500, now: clock()
+          localGuid: local.guid, allowLocal: allowLocal || source.sourceId === ownKey, generation,
+          batchSize: replicaBatchSize || 500, now: clock()
         });
         if (result.changed) mergedAny = true;
       }
+      const ownMergedGeneration = includeOwn ? localGen
+        : (saved?.ownMergedGeneration === localGen ? localGen : undefined);
       await savePeerSyncRecord(peerGuid, {
         localGeneration: localGen,
-        fingerprint: manifest.fingerprint,
+        fingerprint: peerFingerprint,
         syncedAt: clock(),
-        files: manifest.files ?? {},
+        files: peerFiles,
+        ...(ownMergedGeneration ? { ownMergedGeneration } : {}),
         ...(saved?.writtenFile ? { writtenFile: saved.writtenFile } : {}),
         ...(saved?.pushedRevision !== undefined ? { pushedRevision: saved.pushedRevision } : {})
       });
@@ -513,14 +526,16 @@ export async function createPluginCollection(orca, {
       }
       return [...matched.values()];
     },
-    onRemoteSyncState: async ({ id, collector }, syncState, generation) => {
+    onRemoteSyncState: async ({ id, collector }, syncState, generation, options) => {
       try {
-        await pullRemoteSync(id, collector, generation, syncState);
+        await pullRemoteSync(id, collector, generation, syncState, options);
       } catch (error) {
         if (error instanceof PluginDatabaseReinitialized || signal.aborted) throw error;
         if (!/Unknown collection request/i.test(error?.message ?? '')) log('remote sync pull', error);
       }
     },
+    // Replacing an existing replica is allowed only after our own backup there was merged back.
+    canReplace: async ({ id }) => peersConfig.peers[id]?.ownMergedGeneration === db.setting('generation'),
     // A push only records what was written; it never marks the peer's data as pulled.
     onSynced: async ({ id }, { writtenFile, revision }) => {
       const localGen = db.setting('generation');
@@ -531,6 +546,7 @@ export async function createPluginCollection(orca, {
         fingerprint: sameGeneration ? (saved.fingerprint ?? '') : '',
         syncedAt: sameGeneration ? (saved.syncedAt ?? 0) : 0,
         files: sameGeneration ? (saved.files ?? {}) : {},
+        ...(sameGeneration && saved.ownMergedGeneration ? { ownMergedGeneration: saved.ownMergedGeneration } : {}),
         ...(writtenFile ? { writtenFile } : (saved?.writtenFile ? { writtenFile: saved.writtenFile } : {})),
         pushedRevision: revision,
         pushedAt: clock()
@@ -569,7 +585,8 @@ export async function createPluginCollection(orca, {
     for (const packet of cached.personal.values()) db.retainArchive(packet, cached.relays.get(packet.deviceGuid));
     peersConfig = await readSyncPeersConfig(root);
     db.pruneDuplicateDevices(new Set([local.guid]), db.generation);
-    await ingestLocalReplicas(db.generation).catch(error => log('replica merge', error));
+    // Replicas pushed to this machine are merged by the first tick in the background, so startup never
+    // waits for a large first merge.
     await refreshLocalSyncState().catch(() => {});
     await setReplicaHosts();
     reporter.initialize(db, endpoint);

@@ -37,7 +37,7 @@ function splitDeltaBatches(changes, maxRows = MAX_DELTA_BATCH_ROWS, maxBytes = M
 export function createReplicaSync({
   db, targets, enabled = () => true, onError = () => {}, every = 3000, batchSize = DEFAULT_BATCH_ROWS,
   send = (collector, method, data) => collector.request(method, data),
-  onRemoteSyncState, onSynced
+  onRemoteSyncState, onSynced, canReplace
 }) {
   const states = new Map();
   const abort = new AbortController();
@@ -159,11 +159,16 @@ export function createReplicaSync({
       if (typeof owner !== 'string' || !owner || typeof dbGeneration !== 'string' || !dbGeneration) return;
       const remote = await send(collector, 'replicaStatus', { owner });
       checkSync(generation);
+      const generationMatches = remote.generation === dbGeneration;
+      // A completed replica from another generation, or one ahead of us, is our only backup of data this
+      // database may have lost. Merge it back first and never overwrite it before that succeeded.
+      const replacesBackup = remote.exists && remote.syncCursor === null &&
+        (!generationMatches || remote.revision > db.setting('revision', 0));
       if (remote?.syncState && onRemoteSyncState) {
-        await onRemoteSyncState({ id, collector }, remote.syncState, generation);
+        await onRemoteSyncState({ id, collector }, remote.syncState, generation, { includeOwn: replacesBackup });
         checkSync(generation);
       }
-      const generationMatches = remote.generation === dbGeneration;
+      if (replacesBackup && canReplace && !(await canReplace({ id }))) return;
       let syncedRevision = remote.exists && remote.syncCursor === null && generationMatches ? remote.revision : -1;
       let lastResult = null;
 

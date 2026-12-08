@@ -1774,3 +1774,55 @@ test('a stale device GUID is still recognised when a newer parser rewrote fields
     assert.deepEqual(pair.dst.pruneDuplicateDevices(new Set()), [stale]);
   } finally { pair.close(); }
 });
+
+test('a lost local database is recovered from our own backup on the peer, and the backup is never overwritten first', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), mini = path.join(base, 'mini');
+  const owner1 = randomUUID();
+  seedLocalDeviceData(pc1, owner1, [syncRecord('pc1-old-1', now - 5000), syncRecord('pc1-old-2', now - 4000)]);
+  seedLocalDeviceData(mini, randomUUID(), [syncRecord('mini-a', now - 3000)]);
+  const backupRequests = () => {
+    try {
+      const raw = new DatabaseSync(replicaDatabasePath(mini, owner1), { readOnly: true });
+      try { return raw.prepare("SELECT COUNT(*) AS n FROM seen WHERE substr(day,-1)<>'~'").get().n; } finally { raw.close(); }
+    } catch { return null; }
+  };
+  const store = new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', true]]);
+  let p1 = await makeTestCollection(pc1, { routes: miniOnlyRoute, hosts: { 'mini.local': mini }, store });
+  try {
+    p1.start();
+    await waitFor(() => backupRequests() === 3);
+  } finally { await p1.close(); }
+  for (const suffix of ['', '-wal', '-shm']) await rm(pluginDatabasePath(pc1) + suffix, { force: true });
+  let lowest = Infinity;
+  p1 = await makeTestCollection(pc1, {
+    routes: miniOnlyRoute, hosts: { 'mini.local': mini }, store,
+    onRemoteCall: () => { const n = backupRequests(); if (n !== null) lowest = Math.min(lowest, n); }
+  });
+  try {
+    p1.start();
+    await waitFor(() => p1.summary()?.windows?.past365?.requests === 3);
+    assert.equal(p1.summary().windows.past365.tokens, 2100, 'PC-1 history and the Mini device are both recovered');
+    await waitFor(() => backupRequests() === 3 && lowest !== Infinity);
+    await delay(300);
+    assert.equal(lowest, 3, 'the backup on Mini never shrank while recovering');
+    assert.equal(backupRequests(), 3);
+  } finally { await p1.close(); }
+});
+
+test('startup does not wait for a large first merge of replicas pushed to this machine', async t => {
+  const base = await directory(t);
+  const pc1 = path.join(base, 'pc1'), other = path.join(base, 'other');
+  const owner1 = randomUUID(), owner2 = randomUUID();
+  seedLocalDeviceData(pc1, owner1, [syncRecord('pc1-a', now - 5000)]);
+  seedLocalDeviceData(other, owner2, Array.from({ length: 20000 }, (_, i) => syncRecord('big-' + i, now - 20 * 86_400_000 + i * 1000)));
+  await copyDatabaseAsReplica(other, pc1, owner2);
+  const startedAt = Date.now();
+  const p1 = await makeTestCollection(pc1, { store: new Map([['tps:database-primary', owner1], ['tps:replica-sync-enabled', false]]) });
+  const startupMs = Date.now() - startedAt;
+  try {
+    p1.start();
+    assert.ok(startupMs < 500, `startup took ${startupMs} ms`);
+    assert.ok(await waitFor(() => p1.summary()?.windows?.past365?.requests === 20001, 15000), 'the merge finishes in the background');
+  } finally { await p1.close(); }
+});
