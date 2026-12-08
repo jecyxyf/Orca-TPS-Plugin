@@ -251,6 +251,11 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
     archiveRelays: guid => current().archiveRelays(guid),
     devices: () => current().devices(),
     syncManifest: options => current().syncManifest(options),
+    isSyncedDevice: guid => current().isSyncedDevice(guid),
+    markDirectDevice(guid, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.markDirectDevice(guid);
+    },
     dayDetailCount: (guid, day) => current().dayDetailCount(guid, day),
     findDuplicateDevice: remote => current().findDuplicateDevice(remote),
     pruneDuplicateDevices(activeGuids, expectedGeneration) {
@@ -470,7 +475,7 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
 
   function runChangeTransaction(body, { fullSync = false } = {}) {
     const change = {
-      settings: [], scan_progress: [], seen: [], details: [], detail_channels: [],
+      settings: [], scan_progress: [], seen: [], details: [], detail_channels: [], dayDeletes: [],
       buckets: [], deleteBuckets: [], prunes: [], retires: []
     };
     const txSettings = new Map();
@@ -931,6 +936,26 @@ function pluginDatabaseViews(main, m, db, ops) {
   const deleteDaySeen = main.prepare('DELETE FROM seen WHERE (day=? OR day=?) AND id>=? AND id<?');
   const deleteDayDetails = main.prepare('DELETE FROM details WHERE day=? AND id>=? AND id<?');
 
+  function markSynced(guid) {
+    const synced = db.setting('syncedDevices', []);
+    if (!synced.includes(guid)) db.saveSetting('syncedDevices', [...synced, guid]);
+  }
+
+  // Devices first learned from another machine's database rather than scanned here.
+  function isSyncedDevice(guid) {
+    return db.setting('syncedDevices', []).includes(guid);
+  }
+
+  function markDirectDevice(guid) {
+    const synced = db.setting('syncedDevices', []);
+    if (!synced.includes(guid)) return false;
+    ops.runChangeTransaction(() => {
+      db.saveSetting('syncedDevices', synced.filter(id => id !== guid));
+      return true;
+    });
+    return true;
+  }
+
   function ensureSourceRegistered(guid, metadata) {
     if (!validInstallationId(guid)) throw new Error('Invalid source device GUID');
     if (sources.has(guid)) return sources.get(guid);
@@ -941,6 +966,7 @@ function pluginDatabaseViews(main, m, db, ops) {
     const next = { platform, timeZone };
     ops.runChangeTransaction(() => {
       db.saveSetting('sources', { ...Object.fromEntries(sources), [guid]: next });
+      markSynced(guid);
       return true;
     });
     sources.set(guid, next);
@@ -957,15 +983,18 @@ function pluginDatabaseViews(main, m, db, ops) {
     return dayDetailCountQuery.get(...limits, day)?.n ?? 0;
   }
 
+  // Imported rows go through the change log like scanned rows, so peers receive a delta instead of a
+  // full rebuild. Leftovers of an interrupted import are retired first, on peers too.
   function beginDeviceFullImport(guid) {
     if (!validInstallationId(guid)) throw new Error('Invalid source device GUID');
     if (sources.has(guid)) return false;
     const limits = range(guid);
-    withTransaction(main, () => {
-      retireBuckets.run(...limits);
-      retireSeen.run(...limits);
-      retireDetails.run(...limits);
-      retireCursors.run(...limits);
+    ops.runChangeTransaction(change => {
+      const removed = retireBuckets.run(...limits).changes + retireSeen.run(...limits).changes +
+        retireDetails.run(...limits).changes + retireCursors.run(...limits).changes;
+      if (!removed) return false;
+      change.retires.push(guid);
+      return true;
     });
     return true;
   }
@@ -975,29 +1004,34 @@ function pluginDatabaseViews(main, m, db, ops) {
     const prefix = keyPrefix(guid);
     const resolvedPlatform = ['linux', 'darwin', 'win32'].includes(platform) ? platform : process.platform;
     let count = 0;
-    withTransaction(main, () => {
+    ops.runChangeTransaction(change => {
       for (const row of rows) {
         if (!Array.isArray(row)) continue;
         if (table === 'buckets') {
           if (typeof row[3] !== 'string' || !row[3].startsWith(prefix)) continue;
           m.saveBucket.run(...row);
+          change.buckets.push(row);
           count++;
         } else if (table === 'seen') {
           if (typeof row[0] !== 'string' || !row[0].startsWith(prefix)) continue;
           m.remember.run(...row);
+          change.seen.push(row);
           count++;
         } else if (table === 'details') {
           if (typeof row[0] !== 'string' || !row[0].startsWith(prefix) || typeof row[3] !== 'string') continue;
           const record = JSON.parse(row[3]);
           m.addDetail.run(...row);
-          ops.indexDetail(row[0], row[2], record, prefix, resolvedPlatform);
+          change.details.push(row);
+          ops.indexDetail(row[0], row[2], record, prefix, resolvedPlatform, change);
           count++;
         } else if (table === 'scan_progress') {
           if (typeof row[0] !== 'string' || !row[0].startsWith(prefix)) continue;
           m.cursor.run(...row);
+          change.scan_progress.push(row);
           count++;
         }
       }
+      return count > 0;
     });
     return count;
   }
@@ -1011,13 +1045,14 @@ function pluginDatabaseViews(main, m, db, ops) {
     const next = { platform, timeZone };
     ops.runChangeTransaction(() => {
       db.saveSetting('sources', { ...Object.fromEntries(sources), [guid]: next });
+      markSynced(guid);
       const nextPub = Math.max(db.setting('published:' + guid, 0), Number.isSafeInteger(metadata?.publishedAt) ? metadata.publishedAt : 0, 1);
       db.saveSetting('published:' + guid, nextPub);
       if (Number.isSafeInteger(metadata?.accountId) && metadata.accountId > 0 && !db.setting('account:' + guid)) {
         db.saveSetting('account:' + guid, metadata.accountId);
       }
       return true;
-    }, { fullSync: true });
+    });
     sources.set(guid, next);
     pruned.delete(guid);
     return true;
@@ -1038,32 +1073,32 @@ function pluginDatabaseViews(main, m, db, ops) {
       const incoming = new Set(seenRows.map(row => Array.isArray(row) ? row[0] : null));
       if (daySeenIdsQuery.all(day, ...limits).some(row => !incoming.has(row.id))) return 0;
     }
-    const useFullSync = hadExisting || totalRows > 1000;
     let applied = 0;
     ops.runChangeTransaction(change => {
       if (hadExisting) {
         deleteDayBuckets.run(day, ...limits);
         deleteDaySeen.run(day, day + '~', ...limits);
         deleteDayDetails.run(day, ...limits);
+        change.dayDeletes.push({ guid, day });
       }
       for (const row of seenRows) {
         if (!Array.isArray(row) || typeof row[0] !== 'string' || !row[0].startsWith(prefix)) continue;
         m.remember.run(...row);
-        if (!useFullSync) change.seen.push(row);
+        change.seen.push(row);
         applied++;
       }
       for (const row of detailRows) {
         if (!Array.isArray(row) || typeof row[0] !== 'string' || !row[0].startsWith(prefix) || typeof row[3] !== 'string') continue;
         const record = JSON.parse(row[3]);
         m.addDetail.run(...row);
-        if (!useFullSync) change.details.push(row);
-        ops.indexDetail(row[0], row[2], record, prefix, source.platform, useFullSync ? undefined : change);
+        change.details.push(row);
+        ops.indexDetail(row[0], row[2], record, prefix, source.platform, change);
         applied++;
       }
       for (const row of bucketRows) {
         if (!Array.isArray(row) || typeof row[3] !== 'string' || !row[3].startsWith(prefix)) continue;
         m.saveBucket.run(...row);
-        if (!useFullSync) change.buckets.push(row);
+        change.buckets.push(row);
         applied++;
       }
       const prevPub = db.setting('published:' + guid, 0);
@@ -1073,7 +1108,7 @@ function pluginDatabaseViews(main, m, db, ops) {
         db.saveSetting('account:' + guid, metadata.accountId);
       }
       return true;
-    }, { fullSync: useFullSync });
+    });
     pruned.delete(guid);
     return applied;
   }
@@ -1174,16 +1209,9 @@ function pluginDatabaseViews(main, m, db, ops) {
       if (remote.platform && otherSource.platform !== remote.platform) continue;
       if (remoteSeen > (deviceSeenCountQuery.get(...range(otherGuid))?.n ?? 0)) continue;
       const prefix = keyPrefix(otherGuid);
-      const allHit = sampleIds.every(item => {
-        const rawId = Array.isArray(item) ? item[0] : item;
-        const sampleAt = Array.isArray(item) ? item[1] : null;
-        if (!m.seen.get(prefix + rawId)) return false;
-        if (sampleAt !== null) {
-          const det = m.detail.get(prefix + rawId);
-          if (det && JSON.parse(det.record).completedAt !== sampleAt) return false;
-        }
-        return true;
-      });
+      // Request IDs carry session IDs, so a full match means the same machine even if a newer parser
+      // rewrote some fields of those requests.
+      const allHit = sampleIds.every(item => Boolean(m.seen.get(prefix + (Array.isArray(item) ? item[0] : item))));
       if (allHit) return otherGuid;
     }
     return null;
@@ -1214,7 +1242,6 @@ function pluginDatabaseViews(main, m, db, ops) {
       }
       const sampleIds = entry.sampleIds ?? [];
       if (sampleIds.length < 2) continue;
-      const entryPrefix = keyPrefix(entry.guid);
       for (const other of entries) {
         if (other.guid === entry.guid || retired.includes(other.guid)) continue;
         if (other.platform !== entry.platform) continue;
@@ -1226,13 +1253,7 @@ function pluginDatabaseViews(main, m, db, ops) {
           (otherStats.seen === stats.seen && other.latestAt > entry.latestAt);
         if (!otherPreferred) continue;
         const prefix = keyPrefix(other.guid);
-        const allHit = sampleIds.every(item => {
-          const rawId = Array.isArray(item) ? item[0] : item;
-          if (!m.seen.get(prefix + rawId)) return false;
-          const aDet = m.detail.get(entryPrefix + rawId);
-          const bDet = m.detail.get(prefix + rawId);
-          return !(aDet && bDet && aDet.record !== bDet.record);
-        });
+        const allHit = sampleIds.every(item => Boolean(m.seen.get(prefix + (Array.isArray(item) ? item[0] : item))));
         if (allHit) {
           if (retireDevice(entry.guid)) retired.push(entry.guid);
           break;
@@ -1245,6 +1266,7 @@ function pluginDatabaseViews(main, m, db, ops) {
   return {
     register, retireDevice, view, importHistory, retainArchive, pruneDevices, planReprojection,
     syncManifest, dayDetailCount, findDuplicateDevice, pruneDuplicateDevices,
+    isSyncedDevice, markDirectDevice,
     beginDeviceFullImport, applyDeviceFullBatch, finishDeviceFullImport,
     replaceDeviceDay, mergeDeviceDetails, mergeDeviceCursors,
     devices: () => [...sources.keys()],
@@ -1875,9 +1897,22 @@ export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, g
   return { changed, devicesMerged, rowsApplied };
 }
 
+// Merges into one database run one at a time: two concurrent imports of the same device would interleave
+// rows from different snapshots and leave rollups out of step with requests.
+const mergeQueues = new WeakMap();
+function serializedMerge(db, operation) {
+  const job = (mergeQueues.get(db) ?? Promise.resolve()).then(operation);
+  mergeQueues.set(db, job.catch(() => {}));
+  return job;
+}
+
 // One source (a peer's primary or replica): compare device digests, fetch days only for devices that may
 // hold more, plan per day, then apply. Shared by local replica files and remote SSH peers.
-export async function syncFromSource(db, source, {
+export function syncFromSource(db, source, options = {}) {
+  return serializedMerge(db, () => syncFromSourceNow(db, source, options));
+}
+
+async function syncFromSourceNow(db, source, {
   fetchDeviceDays, fetchBatch, localGuid = null, allowLocal = true, generation, batchSize = 500, now = Date.now()
 } = {}) {
   const findDuplicateDevice = remote => db.findDuplicateDevice(remote);

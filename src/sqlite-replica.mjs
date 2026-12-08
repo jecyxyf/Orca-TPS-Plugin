@@ -11,7 +11,7 @@ function countChangeRows(change) {
   return (change.settings?.length ?? 0) + (change.scan_progress?.length ?? 0) + (change.seen?.length ?? 0) +
     (change.details?.length ?? 0) + (change.detail_channels?.length ?? 0) +
     (change.buckets?.length ?? 0) + (change.deleteBuckets?.length ?? 0) +
-    (change.prunes?.length ?? 0) + (change.retires?.length ?? 0);
+    (change.prunes?.length ?? 0) + (change.retires?.length ?? 0) + (change.dayDeletes?.length ?? 0);
 }
 
 function splitDeltaBatches(changes, maxRows = MAX_DELTA_BATCH_ROWS, maxBytes = MAX_DELTA_BATCH_BYTES) {

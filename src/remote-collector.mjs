@@ -78,7 +78,10 @@ function prepareReplicaStatements(db) {
     retireBuckets: db.prepare('DELETE FROM buckets WHERE project>=? AND project<?'),
     retireSeen: db.prepare('DELETE FROM seen WHERE id>=? AND id<?'),
     retireDetails: db.prepare('DELETE FROM details WHERE id>=? AND id<?'),
-    retireCursors: db.prepare('DELETE FROM scan_progress WHERE source>=? AND source<?')
+    retireCursors: db.prepare('DELETE FROM scan_progress WHERE source>=? AND source<?'),
+    deleteDayBuckets: db.prepare('DELETE FROM buckets WHERE kind IN (0, 1) AND day=? AND project>=? AND project<?'),
+    deleteDaySeen: db.prepare('DELETE FROM seen WHERE (day=? OR day=?) AND id>=? AND id<?'),
+    deleteDayDetails: db.prepare('DELETE FROM details WHERE day=? AND id>=? AND id<?')
   };
 }
 
@@ -439,6 +442,14 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
         withTransaction(db, () => {
           let lastRevision = null;
           for (const change of payload) {
+            // A replaced day is cleared before its rows are written again.
+            for (const { guid, day } of change.dayDeletes ?? []) {
+              if (typeof guid !== 'string' || typeof day !== 'string') continue;
+              const limits = [guid + '\x1f', guid + '\x20'];
+              stmt.deleteDayBuckets.run(day, ...limits);
+              stmt.deleteDaySeen.run(day, day + '~', ...limits);
+              stmt.deleteDayDetails.run(day, ...limits);
+            }
             for (const [k, v] of change.settings ?? []) {
               if (!RESERVED_SETTINGS.has(k)) stmt.settings.run(k, v);
             }

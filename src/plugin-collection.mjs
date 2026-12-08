@@ -330,6 +330,8 @@ export async function createPluginCollection(orca, {
       if (!/Unknown collection request/i.test(error?.message ?? '')) log('remote sync pull', error);
     }
     db.register(peer.guid, peer.platform, undefined, generation);
+    // A host scanned directly over SSH is ours to relay, even if its rows first arrived through sync.
+    db.markDirectDevice(peer.guid, generation);
     db.ensureCurrent(generation);
     await collector.request('seed', { entries: db.view(peer.guid).cursors() });
     peer.seededGeneration = generation;
@@ -450,6 +452,10 @@ export async function createPluginCollection(orca, {
     if (local.scannedGeneration !== db.generation) return;
     const now = clock();
     const accountId = reporter.accountId;
+    // Record who owns this machine, so peers that merge our database know whose usage it is.
+    if (accountId && db.setting('account:' + local.guid) !== accountId) {
+      try { db.saveSetting('account:' + local.guid, accountId, undefined, { sync: true }); } catch {}
+    }
     const sources = [];
     const reports = [];
     for (const guid of db.devices()) {
@@ -461,6 +467,8 @@ export async function createPluginCollection(orca, {
       if (!accountId) continue;
       const oldAccount = db.setting('account:' + guid);
       if (guid !== local.guid && oldAccount && oldAccount !== accountId) continue;
+      // A device known only from another machine's database is relayed only when it names this account.
+      if (guid !== local.guid && oldAccount !== accountId && db.isSyncedDevice(guid)) continue;
       reports.push(makeLeaderboardPacket(view, accountId, publishedAt));
     }
     for (const archive of db.archived()) {
