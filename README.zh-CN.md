@@ -117,7 +117,7 @@ TPS Plugin 在 Orca 右侧栏显示 AI 请求的 Token 用量和生成速度。�
 
 - 本机插件每秒采集本机用量写入 `~/.orca/tpsplugin/sync/tpslugin.db`，面板缓存存放在 `~/.orca/tpsplugin/panel-cache.sqlite`（不写入 Orca 私有配置目录）。
 - 写入前会检查本地主库是否还在指定路径。文件缺失时，插件会自动建库并重新采集仍可读取的用量记录，无需重启 Orca。
-- 个人统计页右侧的 **SSH数据采集同步** 开关默认关闭。关闭时不发起任何 SSH 连接；开启后才通过临时 SSH Node.js 进程采集已连接主机的 Token 数据写入本地主库（模块载入内存后立即删除临时文件，随 Orca 关闭自动退出），同时每 3 秒分批压缩同步到远程 `~/.orca/tpsplugin/sync/replicas/<主库ID>.db`（与对方主库隔离，支持断线续传、增量更新和中断保护，也可在设置里用 `replicaHosts` 限定同步主机）。关闭开关会立即断开全部 SSH 采集进程。
+- 个人统计页右侧的 **SSH数据采集同步** 开关默认关闭。关闭时不发起任何 SSH 连接（仅会在本地自动合并本机 `~/.orca/tpsplugin/sync/replicas/` 中已有的完整副本）；开启后才通过临时 SSH Node.js 进程采集已连接主机的 Token 数据写入本地主库（模块载入内存后立即删除临时文件，随 Orca 关闭自动退出），同时每 3 秒执行双向多机数据库同步：各主机在 `~/.orca/tpsplugin/sync/sync-state.json` 与 `~/.orca/tpsplugin/sync/sync-peers.json` 中记录库文件大小、修改时间和最新时间戳，未变化时直接跳过，发现变化时按设备和时间戳只拉取缺失时段并按请求编号去重合并，再把本地主库分批压缩增量推送到远程 `~/.orca/tpsplugin/sync/replicas/<主库ID>.db`（与对方主库隔离，支持断线续传、增量更新、中断保护以及 `replicaHosts` 名单过滤）。关闭开关会立即断开全部 SSH 采集进程。
 - 从旧版管家（1.6.5–1.6.8.1）升级时，首次启动会自动导入本地旧库历史（开启 SSH数据采集同步 后导入远程旧库）并清理旧版管家程序文件，不改动原有 `database` 目录。
 - **隐私与网络说明**：默认可选天梯榜服务地址为 `https://itps8.com`。[服务端说明](./server/README.md) 在你主动登录或打开天梯榜前，插件不会向 `https://itps8.com` 发送任何请求，且远程 SSH 主机永远不会连接天梯榜或接收你的登录令牌。登录后的设备仅上报逐次请求的时间、Token 数、生成速度、模型名、工具名、统计时区与设备 ID，绝不上传提示词、代码、文件路径或原始会话内容。服务端只在内存中计算用量和速度排名，仅把 GitHub 账号 ID、用户名、登录态与封禁状态保存在服务器状态文件 `leaderboard.bin` 中。
 - **数据清理命令**：插件提供 **Remove Local TPS Data**（清除本机 `~/.orca/tpsplugin`、插件存储与本地天梯榜登录令牌）和 **Remove TPS Data from SSH Hosts**（自动关闭 SSH 同步并清理已连接 SSH 主机上的 `~/.orca/tpsplugin`）两条命令，方便彻底卸载清理。

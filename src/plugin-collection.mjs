@@ -2,15 +2,21 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { zstdDecompressSync } from 'node:zlib';
 import { openRemoteCollector, removeRemoteTpsDirectory, transferFile, transferId } from './collection-transport.mjs';
 import {
-  adoptLocalPrimaryId, cleanupLegacyManager, legacyDatabasePath, openPluginDatabase,
-  PluginDatabaseReinitialized, readRemoteDeviceCache, TOKENS_ROOT
+  adoptLocalPrimaryId, cleanupLegacyManager, legacyDatabasePath,
+  mergeFromDatabaseFile, openPluginDatabase, PluginDatabaseReinitialized,
+  readRemoteDeviceCache, readSyncPeersConfig, refreshSyncStateConfig, replicaDatabasePath,
+  saveSyncPeersConfig, serializedMerge, syncFromSource, syncStateFingerprint, TOKENS_ROOT
 } from './database.mjs';
 import { HarnessParser, enrichChannelRecords } from './harness_parser.mjs';
 import { harnessFamily } from './harnesses.mjs';
 import { createLeaderboardReporter } from './leaderboard-reporter.mjs';
-import { HOUR_MS, leaderboardPacketFromPersonal, makeLeaderboardPacket, validInstallationId } from './leaderboard_stats.mjs';
+import {
+  HOUR_MS, hourStart, leaderboardPacketFromPersonal, makeLeaderboardPacket,
+  SPEED_SAMPLE_WINDOW_MS, validInstallationId
+} from './leaderboard_stats.mjs';
 import { sourceMessage } from './locales.mjs';
 import { calendarFor, inStatisticsTimeZone, makePersonalPacket, mergePersonalPackets, RETENTION_DAYS } from './personal_stats.mjs';
 import { createConnectedSshLookup } from './remote-channel.mjs';
@@ -20,6 +26,7 @@ const PRIMARY_KEY = 'tps:database-primary';
 const REPLICA_SYNC_KEY = 'tps:replica-sync-enabled';
 const REMOTE_DISCOVERY_MS = 5_000;
 const DAY_MS = 24 * HOUR_MS;
+const MAX_DECOMPRESS_BYTES = 16 * 1024 * 1024;
 const cutoffFor = (view, at) => Date.parse(view.calendar.dayAgo(at, RETENTION_DAYS - 1)) - DAY_MS;
 const sourceAddress = ({ host, port, username }) => JSON.stringify([host.toLowerCase(), port, username]);
 
@@ -42,8 +49,11 @@ export async function createPluginCollection(orca, {
   fetcher = fetch, lookup = createConnectedSshLookup(orca), openRemote = openRemoteCollector,
   removeRemote = removeRemoteTpsDirectory,
   copy = transferFile, parser = new HarnessParser(), scanEvery = 1000, replicaEvery = 3000,
-  replicaBatchSize, replicaSend, onChange = () => {}, onServerVersion = () => {}, onPeersChanged = () => {}
+  replicaBatchSize, replicaBudgetMs, replicaSend, onChange = () => {}, onServerVersion = () => {}, onPeersChanged = () => {}
 }) {
+  const syncBudgetMs = Number.isFinite(replicaBudgetMs) && replicaBudgetMs >= 0
+    ? replicaBudgetMs
+    : (replicaEvery > 0 ? Math.max(500, Math.floor(replicaEvery * 0.5)) : 0);
   await cleanupLegacyManager(root);
   let owner = await orca.storage.get(PRIMARY_KEY);
   if (!validInstallationId(owner)) {
@@ -52,6 +62,11 @@ export async function createPluginCollection(orca, {
   }
   let replicaSyncEnabled = (await orca.storage.get(REPLICA_SYNC_KEY).catch(() => undefined)) === true;
   let replicaSyncWrite = Promise.resolve();
+  let peersConfig = { version: 1, updatedAt: 0, peers: {} };
+  let peersConfigWrite = Promise.resolve();
+  let localStateWrite = Promise.resolve();
+  let localReplicaJob = null, nextLocalReplicaCheck = 0;
+  const peerPullJobs = new Map();
   let timeZone;
   try { timeZone = calendarFor(initialZone || undefined).timeZone; }
   catch { timeZone = calendarFor().timeZone; }
@@ -91,7 +106,7 @@ export async function createPluginCollection(orca, {
   }
 
   function latest(guid) {
-    return advance.get(guid) ?? db.setting('published:' + guid, 0);
+    return Math.max(advance.get(guid) ?? 0, db.setting('published:' + guid, 0));
   }
 
   function scanned(source, generation) {
@@ -106,8 +121,260 @@ export async function createPluginCollection(orca, {
     if (!summary && source === local) publishRound();
   }
 
+  function refreshLocalSyncState() {
+    const job = localStateWrite.then(() => refreshSyncStateConfig(root));
+    localStateWrite = job.catch(() => {});
+    return job;
+  }
+
+  function savePeerSyncRecord(peerKey, record) {
+    const prev = peersConfig.peers[peerKey];
+    if (prev && JSON.stringify(prev) === JSON.stringify(record)) return Promise.resolve();
+    peersConfig = {
+      version: 1,
+      updatedAt: clock(),
+      peers: { ...peersConfig.peers, [peerKey]: record }
+    };
+    const writing = peersConfigWrite.then(() => saveSyncPeersConfig(root, peersConfig));
+    peersConfigWrite = writing.catch(() => {});
+    return writing;
+  }
+
+  async function ingestLocalReplicas(expectedGeneration) {
+    if (signal.aborted) return false;
+    const generation = expectedGeneration ?? db.ensureCurrent();
+    db.ensureCurrent(generation);
+    const localGen = db.setting('generation');
+    const state = await refreshLocalSyncState();
+    if (signal.aborted) return false;
+    db.ensureCurrent(generation);
+    const { fingerprint, files } = syncStateFingerprint(state, { excludeOwner: owner, includePrimary: false });
+    const saved = peersConfig.peers['local-replicas'];
+    if (saved && saved.localGeneration === localGen && saved.fingerprint === fingerprint) return false;
+    // Recover our own device once per individual source file in this local generation; an empty directory
+    // never marks future replicas as already recovered.
+    const syncedSources = new Set(
+      saved?.localGeneration === localGen && Array.isArray(saved.syncedSources) ? saved.syncedSources : []
+    );
+    const beforeDevices = new Set(db.devices());
+    const tickStart = syncBudgetMs > 0 ? performance.now() : 0;
+    let mergedAny = false;
+    let partialAny = false;
+    for (const sourceId of Object.keys(files)) {
+      if (signal.aborted) return false;
+      if (syncBudgetMs > 0 && mergedAny && (performance.now() - tickStart) >= syncBudgetMs) {
+        partialAny = true;
+        break;
+      }
+      const remainingMs = syncBudgetMs > 0 ? Math.max(1, syncBudgetMs - (performance.now() - tickStart)) : 0;
+      const rOwner = sourceId.slice('replica:'.length);
+      const filename = replicaDatabasePath(root, rOwner);
+      const result = await mergeFromDatabaseFile(db, filename, {
+        localGuid: local.guid, allowLocal: !syncedSources.has(sourceId),
+        directGuids: new Set([local.guid, ...byDevice.keys()]), generation,
+        batchSize: replicaBatchSize || 500, maxDurationMs: remainingMs
+      });
+      if (result.changed) mergedAny = true;
+      if (result.partial) {
+        partialAny = true;
+        break;
+      }
+      syncedSources.add(sourceId);
+    }
+    if (signal.aborted) return false;
+    if (!partialAny) {
+      await savePeerSyncRecord('local-replicas', {
+        localGeneration: localGen,
+        fingerprint,
+        syncedAt: clock(),
+        files,
+        syncedSources: [...syncedSources]
+      });
+    } else if (syncedSources.size > (saved?.localGeneration === localGen && Array.isArray(saved.syncedSources) ? saved.syncedSources.length : 0)) {
+      const sameGen = saved?.localGeneration === localGen;
+      await savePeerSyncRecord('local-replicas', {
+        localGeneration: localGen,
+        fingerprint: sameGen ? (saved.fingerprint ?? '') : '',
+        syncedAt: sameGen ? (saved.syncedAt ?? 0) : 0,
+        files: sameGen ? (saved.files ?? {}) : {},
+        syncedSources: [...syncedSources]
+      });
+    }
+    if (mergedAny) {
+      if (db.devices().some(guid => !beforeDevices.has(guid))) {
+        await serializedMerge(db, () => {
+          if (signal.aborted) return;
+          db.ensureCurrent(generation);
+          db.pruneDuplicateDevices(new Set([local.guid, ...byDevice.keys()]), generation);
+        });
+      }
+      await refreshLocalSyncState().catch(() => {});
+      publishRound();
+    }
+    return mergedAny;
+  }
+
+  function pullRemoteSync(peerGuid, collector, generation, knownSyncState = null, { includeOwn: requestOwn = false, backupKey = null } = {}) {
+    if (!peerGuid || !collector || signal.aborted) return Promise.resolve({ changed: false, skipped: true });
+    const existingJob = peerPullJobs.get(peerGuid);
+    if (existingJob) {
+      if (!requestOwn || existingJob.includeOwn) return existingJob.job;
+      return existingJob.job.catch(() => {}).then(() =>
+        pullRemoteSync(peerGuid, collector, generation, knownSyncState, { includeOwn: true, backupKey }));
+    }
+    const job = (async () => {
+      db.ensureCurrent(generation);
+      const localGen = db.setting('generation');
+      const saved = peersConfig.peers[peerGuid];
+      const sameGeneration = saved?.localGeneration === localGen;
+      const syncedSources = new Set(
+        sameGeneration && Array.isArray(saved.syncedSources)
+          ? saved.syncedSources
+          : (sameGeneration && saved?.files ? Object.keys(saved.files) : [])
+      );
+      const backupAlreadyMerged = Boolean(backupKey) && sameGeneration && saved.ownBackupKey === backupKey;
+      // Our own replica on the peer is normally skipped (it only echoes our pushes), but after the local
+      // database was rebuilt, or when the replica is ahead of us, it is the backup to recover from.
+      const ownNotCheckedYet = !sameGeneration || !saved?.fingerprint;
+      const includeOwn = ownNotCheckedYet || (requestOwn && !backupAlreadyMerged);
+      if (!includeOwn && knownSyncState?.fingerprint && sameGeneration &&
+          saved.fingerprint === knownSyncState.fingerprint) {
+        return { changed: false, skipped: true };
+      }
+      if (!includeOwn && knownSyncState?.files && Object.keys(knownSyncState.files).length === 0) {
+        const latestSaved = peersConfig.peers[peerGuid];
+        const stillSameGen = latestSaved?.localGeneration === localGen;
+        await savePeerSyncRecord(peerGuid, {
+          ...(stillSameGen ? latestSaved : {}),
+          localGeneration: localGen,
+          fingerprint: knownSyncState.fingerprint,
+          syncedAt: clock(),
+          files: {},
+          syncedSources: [...syncedSources]
+        });
+        return { changed: false, skipped: false };
+      }
+      const manifest = await collector.request('syncManifest', { excludeOwner: includeOwn ? null : owner });
+      signal.throwIfAborted();
+      db.ensureCurrent(generation);
+      // Saved fingerprints always describe the peer without our own replica, as status replies do.
+      const ownKey = 'replica:' + owner;
+      const peerFiles = { ...(manifest.files ?? {}) };
+      delete peerFiles[ownKey];
+      const peerFingerprint = includeOwn ? JSON.stringify(peerFiles) : manifest.fingerprint;
+      if (!includeOwn && sameGeneration && saved.fingerprint === peerFingerprint) {
+        return { changed: false, skipped: true };
+      }
+      const beforeDevices = new Set(db.devices());
+      const tickStart = syncBudgetMs > 0 ? performance.now() : 0;
+      let mergedAny = false;
+      let partialAny = false;
+      let mergedBackupKey = sameGeneration ? (saved.ownBackupKey ?? null) : null;
+      for (const source of manifest.sources ?? []) {
+        signal.throwIfAborted();
+        db.ensureCurrent(generation);
+        if (syncBudgetMs > 0 && mergedAny && (performance.now() - tickStart) >= syncBudgetMs) {
+          partialAny = true;
+          break;
+        }
+        const remainingMs = syncBudgetMs > 0 ? Math.max(1, syncBudgetMs - (performance.now() - tickStart)) : 0;
+        const allowLocalForSource = source.sourceId === ownKey || !syncedSources.has(source.sourceId);
+        const result = await syncFromSource(db, source, {
+          beginSnapshot: async () => {
+            signal.throwIfAborted();
+            try {
+              const reply = await collector.request('syncSnapshotBegin', { sourceId: source.sourceId });
+              return reply?.snapshotId ? { snapshotId: reply.snapshotId, devices: reply.devices ?? null } : null;
+            } catch (error) {
+              if (/Unknown collection request/i.test(error?.message ?? '')) return null;
+              throw error;
+            }
+          },
+          endSnapshot: async snapshotId => {
+            await collector.request('syncSnapshotEnd', { snapshotId }).catch(() => {});
+          },
+          fetchDeviceDays: async (guid, snapshotId) => {
+            signal.throwIfAborted();
+            return (await collector.request('syncDeviceDays', {
+              sourceId: source.sourceId, guid, ...(snapshotId !== null ? { snapshotId } : {})
+            }))?.device ?? null;
+          },
+          fetchBatch: async request => {
+            signal.throwIfAborted();
+            const reply = await collector.request('syncExport', { sourceId: source.sourceId, ...request });
+            const rows = JSON.parse(
+              zstdDecompressSync(Buffer.from(reply.data, 'base64'), { maxOutputLength: MAX_DECOMPRESS_BYTES }).toString('utf8')
+            );
+            return { rows, nextCursor: reply.nextCursor, done: reply.done };
+          },
+          localGuid: local.guid, allowLocal: allowLocalForSource,
+          directGuids: new Set([local.guid, peerGuid, ...byDevice.keys()]), generation,
+          batchSize: replicaBatchSize || 500, maxDurationMs: remainingMs, now: clock()
+        });
+        if (result.changed) mergedAny = true;
+        if (result.partial) {
+          partialAny = true;
+          break;
+        }
+        if (source.sourceId === ownKey) {
+          mergedBackupKey = `${source.generation ?? 'none'}:${source.revision}`;
+        } else {
+          syncedSources.add(source.sourceId);
+        }
+      }
+      // Re-read latest saved record and carry push metadata ONLY if it belongs to this localGeneration.
+      const latestSaved = peersConfig.peers[peerGuid];
+      const stillSameGen = latestSaved?.localGeneration === localGen;
+      if (!partialAny) {
+        await savePeerSyncRecord(peerGuid, {
+          localGeneration: localGen,
+          fingerprint: peerFingerprint,
+          syncedAt: clock(),
+          files: peerFiles,
+          syncedSources: [...syncedSources],
+          ...(mergedBackupKey ? { ownBackupKey: mergedBackupKey } : {}),
+          ...(stillSameGen && latestSaved?.writtenFile ? { writtenFile: latestSaved.writtenFile } : {}),
+          ...(stillSameGen && latestSaved?.pushedRevision !== undefined ? { pushedRevision: latestSaved.pushedRevision } : {}),
+          ...(stillSameGen && latestSaved?.attemptedRevision !== undefined ? { attemptedRevision: latestSaved.attemptedRevision } : {}),
+          ...(stillSameGen && latestSaved?.pushedAt !== undefined ? { pushedAt: latestSaved.pushedAt } : {})
+        });
+      } else if (mergedBackupKey !== (stillSameGen ? (latestSaved.ownBackupKey ?? null) : null) ||
+                 syncedSources.size > (stillSameGen && Array.isArray(latestSaved.syncedSources) ? latestSaved.syncedSources.length : 0)) {
+        await savePeerSyncRecord(peerGuid, {
+          localGeneration: localGen,
+          fingerprint: stillSameGen ? (latestSaved.fingerprint ?? '') : '',
+          syncedAt: stillSameGen ? (latestSaved.syncedAt ?? 0) : 0,
+          files: stillSameGen ? (latestSaved.files ?? {}) : {},
+          syncedSources: [...syncedSources],
+          ...(mergedBackupKey ? { ownBackupKey: mergedBackupKey } : {}),
+          ...(stillSameGen && latestSaved?.writtenFile ? { writtenFile: latestSaved.writtenFile } : {}),
+          ...(stillSameGen && latestSaved?.pushedRevision !== undefined ? { pushedRevision: latestSaved.pushedRevision } : {}),
+          ...(stillSameGen && latestSaved?.attemptedRevision !== undefined ? { attemptedRevision: latestSaved.attemptedRevision } : {}),
+          ...(stillSameGen && latestSaved?.pushedAt !== undefined ? { pushedAt: latestSaved.pushedAt } : {})
+        });
+      }
+      if (mergedAny) {
+        if (db.devices().some(guid => !beforeDevices.has(guid))) {
+          await serializedMerge(db, () => {
+            if (signal.aborted) return;
+            db.ensureCurrent(generation);
+            db.pruneDuplicateDevices(new Set([local.guid, peerGuid, ...byDevice.keys()]), generation);
+          });
+        }
+        await refreshLocalSyncState().catch(() => {});
+        publishRound();
+      }
+      return { changed: mergedAny, skipped: false, partial: partialAny };
+    })();
+    const entry = { job, includeOwn: requestOwn };
+    peerPullJobs.set(peerGuid, entry);
+    void job.finally(() => { if (peerPullJobs.get(peerGuid) === entry) peerPullJobs.delete(peerGuid); }).catch(() => {});
+    return job;
+  }
+
   async function scanLocal() {
     const generation = db.ensureCurrent();
+    const beforeRevision = db.setting('revision', 0);
     if (resetGeneration !== generation) {
       summary = undefined;
       localProgress = { done: 0, total: 0 };
@@ -115,13 +382,18 @@ export async function createPluginCollection(orca, {
       resetGeneration = generation;
     }
     if (!db.view(local.guid)) {
-      try {
-        db.importHistory(local.guid, legacyDatabasePath(root), local.platform, legacyDatabasePath(root, 'daily.db'), generation);
-      } catch (error) {
-        if (error instanceof PluginDatabaseReinitialized) throw error;
-        log('legacy import', error);
-      }
-      db.register(local.guid, local.platform, undefined, generation);
+      await serializedMerge(db, () => {
+        signal.throwIfAborted();
+        db.ensureCurrent(generation);
+        if (db.view(local.guid)) return;
+        try {
+          db.importHistory(local.guid, legacyDatabasePath(root), local.platform, legacyDatabasePath(root, 'daily.db'), generation);
+        } catch (error) {
+          if (error instanceof PluginDatabaseReinitialized) throw error;
+          log('legacy import', error);
+        }
+        db.register(local.guid, local.platform, undefined, generation);
+      });
     }
     const view = db.view(local.guid);
     const at = clock();
@@ -136,10 +408,11 @@ export async function createPluginCollection(orca, {
     signal.throwIfAborted();
     db.finishScan(at, generation);
     scanned(local, generation);
+    if (db.setting('revision', 0) !== beforeRevision) track(refreshLocalSyncState().catch(() => {}));
   }
 
   async function importRemote(peer, identity, generation) {
-    if (!identity.hasHistory || db.setting('imported:' + peer.guid)) return;
+    if (!identity.hasHistory || db.setting('imported:' + peer.guid) || db.view(peer.guid)) return;
     const key = transferId();
     const directory = await mkdtemp(path.join(tmpdir(), 'orca-tps-history-'));
     try {
@@ -148,7 +421,11 @@ export async function createPluginCollection(orca, {
       await copy(peer.destination, 'get', localFile, remote.filename, signal);
       if (remote.daily) await copy(peer.destination, 'get', path.join(directory, 'daily.db'), remote.daily, signal);
       signal.throwIfAborted();
-      db.importHistory(peer.guid, localFile, peer.platform, undefined, generation);
+      await serializedMerge(db, () => {
+        signal.throwIfAborted();
+        db.ensureCurrent(generation);
+        if (!db.view(peer.guid)) db.importHistory(peer.guid, localFile, peer.platform, undefined, generation);
+      });
     } catch (error) {
       if (error instanceof PluginDatabaseReinitialized || signal.aborted) throw error;
       log('remote legacy import', error);
@@ -159,17 +436,26 @@ export async function createPluginCollection(orca, {
   }
 
   async function connect(peer, generation) {
+    // Clear prior connection readiness before attaching a new collector so replicas.tick() never uses it mid-handshake.
+    peer.scannedGeneration = undefined;
+    peer.seededGeneration = undefined;
     const collector = await openRemote(peer.destination, { signal });
     if (signal.aborted || peers.get(peer.key) !== peer) {
       await collector.close();
       throw new Error('Collection closed');
     }
     peer.collector = collector;
-    const identity = await collector.request('identify');
+    const identity = await collector.request('identify', { owner });
+    if (signal.aborted || peers.get(peer.key) !== peer) {
+      await collector.close();
+      throw new Error('Collection closed');
+    }
     db.ensureCurrent(generation);
     if (!validInstallationId(identity.guid) || !['linux', 'darwin', 'win32'].includes(identity.platform)) {
       throw new Error('Remote device identity is unavailable');
     }
+    const prevGuid = peer.guid;
+    if (prevGuid && prevGuid !== identity.guid && byDevice.get(prevGuid) === peer) byDevice.delete(prevGuid);
     peer.guid = identity.guid;
     peer.platform = identity.platform;
     const existing = byDevice.get(peer.guid);
@@ -183,14 +469,30 @@ export async function createPluginCollection(orca, {
     const previousGuid = peerDevices[peer.key];
     if (previousGuid && previousGuid !== peer.guid && previousGuid !== local.guid &&
         ![...peers.values()].some(other => other !== peer && other.guid === previousGuid)) {
-      db.retireDevice(previousGuid, generation);
+      await serializedMerge(db, () => {
+        signal.throwIfAborted();
+        db.ensureCurrent(generation);
+        db.retireDevice(previousGuid, generation);
+      });
       advance.delete(previousGuid);
     }
     if (previousGuid !== peer.guid) {
-      db.saveSetting('peerDevices', { ...peerDevices, [peer.key]: peer.guid }, generation, { sync: true });
+      db.saveSetting('peerDevices', { ...db.setting('peerDevices', {}), [peer.key]: peer.guid }, generation, { sync: true });
+    }
+    try {
+      await pullRemoteSync(peer.guid, collector, generation, identity.syncState ?? null);
+    } catch (error) {
+      if (error instanceof PluginDatabaseReinitialized || signal.aborted) throw error;
+      if (!/Unknown collection request/i.test(error?.message ?? '')) log('remote sync pull', error);
     }
     await importRemote(peer, identity, generation);
-    db.register(peer.guid, peer.platform, undefined, generation);
+    await serializedMerge(db, () => {
+      signal.throwIfAborted();
+      db.ensureCurrent(generation);
+      db.register(peer.guid, peer.platform, undefined, generation);
+      // A host scanned directly over SSH is ours to relay, even if its rows first arrived through sync.
+      db.markDirectDevice(peer.guid, generation);
+    });
     db.ensureCurrent(generation);
     await collector.request('seed', { entries: db.view(peer.guid).cursors() });
     peer.seededGeneration = generation;
@@ -199,6 +501,7 @@ export async function createPluginCollection(orca, {
   async function scanRemote(peer) {
     try {
       const generation = db.ensureCurrent();
+      const beforeRevision = db.setting('revision', 0);
       if (peer.collector && !peer.collector.closed && peer.seededGeneration !== generation) {
         await peer.collector.close();
       }
@@ -220,6 +523,7 @@ export async function createPluginCollection(orca, {
       });
       db.finishScan(at, generation);
       scanned(peer, generation);
+      if (db.setting('revision', 0) !== beforeRevision) track(refreshLocalSyncState().catch(() => {}));
     } catch (error) {
       await peer.collector?.close();
       if (error instanceof PluginDatabaseReinitialized) return;
@@ -287,6 +591,12 @@ export async function createPluginCollection(orca, {
   function tick() {
     if (signal.aborted) return;
     startScan(local, scanLocal);
+    if (!localReplicaJob && clock() >= nextLocalReplicaCheck) {
+      nextLocalReplicaCheck = clock() + (replicaEvery > 0 ? replicaEvery : 3000);
+      localReplicaJob = track(ingestLocalReplicas().catch(error => {
+        if (!(error instanceof PluginDatabaseReinitialized)) log('replica merge', error);
+      }).finally(() => { localReplicaJob = null; }));
+    }
     if (!replicaSyncEnabled) return;
     for (const peer of peers.values()) startScan(peer, () => scanRemote(peer));
     if (!discovery && clock() >= nextDiscovery) {
@@ -295,49 +605,130 @@ export async function createPluginCollection(orca, {
     }
   }
 
+  let packetCacheGeneration = null;
+  let packetCacheTimeZone = null;
+  const packetCache = new Map();
+
   function publishRound() {
     clearTimeout(roundTimer);
     if (signal.aborted) return;
-    roundTimer = setTimeout(publishRound, reporter.intervals.personalMs);
-    roundTimer.unref?.();
-    if (local.scannedGeneration !== db.generation) return;
-    const now = clock();
-    const accountId = reporter.accountId;
-    const sources = [];
-    const reports = [];
-    for (const guid of db.devices()) {
-      const publishedAt = db.setting('published:' + guid, 0);
-      if (!publishedAt) continue;
-      const view = inStatisticsTimeZone(db.view(guid), db.calendar);
-      if (!view) continue;
-      sources.push(makePersonalPacket(view, publishedAt));
-      if (!accountId) continue;
-      const oldAccount = db.setting('account:' + guid);
-      if (guid !== local.guid && oldAccount && oldAccount !== accountId) continue;
-      reports.push(makeLeaderboardPacket(view, accountId, publishedAt));
+    try {
+      if (local.scannedGeneration !== db.generation) return;
+      const now = clock();
+      const accountId = reporter.accountId;
+      // Record who owns this machine, so peers that merge our database know whose usage it is.
+      if (accountId && db.setting('account:' + local.guid) !== accountId) {
+        try { db.saveSetting('account:' + local.guid, accountId, undefined, { sync: true }); } catch {}
+      }
+      const targetCalendar = db.calendar;
+      if (packetCacheGeneration !== db.generation || packetCacheTimeZone !== targetCalendar.timeZone) {
+        packetCache.clear();
+        packetCacheGeneration = db.generation;
+        packetCacheTimeZone = targetCalendar.timeZone;
+      }
+      const activeGuids = db.devices();
+      const activeSet = new Set(activeGuids);
+      for (const cachedGuid of packetCache.keys()) {
+        if (!activeSet.has(cachedGuid)) packetCache.delete(cachedGuid);
+      }
+      const sources = [];
+      const reports = [];
+      for (const guid of activeGuids) {
+        const publishedAt = db.setting('published:' + guid, 0);
+        if (!publishedAt) continue;
+        const version = db.deviceVersion(guid);
+        const devHour = hourStart(publishedAt);
+        const devOldest = targetCalendar.dayAgo(publishedAt, RETENTION_DAYS - 1);
+        let entry = packetCache.get(guid);
+        let rawView, projView;
+        if (!entry || entry.version !== version || entry.hour !== devHour || entry.oldest !== devOldest) {
+          rawView = db.view(guid);
+          if (!rawView) continue;
+          projView = inStatisticsTimeZone(rawView, targetCalendar);
+          const personal = projView ? makePersonalPacket(projView, publishedAt) : null;
+          entry = {
+            version, hour: devHour, oldest: devOldest, personal,
+            leaderboardAccountId: null, leaderboard: null, leaderboardMaxAt: 0, minSampleAt: Infinity
+          };
+          packetCache.set(guid, entry);
+        }
+        const personal = entry.personal
+          ? (entry.personal.publishedAt === publishedAt ? entry.personal : { ...entry.personal, publishedAt })
+          : null;
+        if (personal) sources.push(personal);
+        if (!accountId) continue;
+        const oldAccount = db.setting('account:' + guid);
+        if (guid !== local.guid && oldAccount && oldAccount !== accountId) continue;
+        // A device known only from another machine's database is relayed only when it names this account.
+        if (guid !== local.guid && oldAccount !== accountId && db.isSyncedDevice(guid)) continue;
+        const recentCutoff = publishedAt - SPEED_SAMPLE_WINDOW_MS;
+        const leaderboardHit = entry.leaderboard &&
+          entry.leaderboardAccountId === accountId &&
+          entry.leaderboard.publishedAt >= entry.leaderboardMaxAt &&
+          publishedAt >= entry.leaderboardMaxAt &&
+          entry.minSampleAt >= recentCutoff;
+        if (leaderboardHit) {
+          reports.push(entry.leaderboard.publishedAt === publishedAt
+            ? entry.leaderboard
+            : { ...entry.leaderboard, publishedAt });
+        } else {
+          if (!rawView) rawView = db.view(guid);
+          if (!rawView) continue;
+          let packet;
+          if (projView && entry.personal) {
+            const sharedHours = entry.personal.hours;
+            const sharedView = {
+              deviceGuid: projView.deviceGuid,
+              calendar: targetCalendar,
+              buckets: (kind, from = '') => kind === 1
+                ? (from ? sharedHours.filter(row => row.day >= from) : sharedHours)
+                : projView.buckets(kind, from),
+              details: from => projView.details(from)
+            };
+            packet = makeLeaderboardPacket(sharedView, accountId, publishedAt, targetCalendar);
+          } else {
+            packet = makeLeaderboardPacket(rawView, accountId, publishedAt, targetCalendar);
+          }
+          let minSampleAt = Infinity;
+          for (const sample of packet.samples) {
+            if (sample[1] < minSampleAt) minSampleAt = sample[1];
+          }
+          entry.leaderboardAccountId = accountId;
+          entry.leaderboard = packet;
+          entry.leaderboardMaxAt = db.deviceMaxAt(guid);
+          entry.minSampleAt = minSampleAt;
+          reports.push(packet);
+        }
+      }
+      for (const archive of db.archived()) {
+        if (!archive || archive.timeZone !== db.calendar.timeZone) continue;
+        sources.push(archive);
+        if (!accountId) continue;
+        const relays = db.archiveRelays(archive.deviceGuid);
+        const previous = relays[accountId];
+        if (!archive.ranking && Object.keys(relays).length && !previous) continue;
+        const matchingRelay = previous?.publishedAt === archive.publishedAt && previous.timeZone === archive.timeZone ? previous : null;
+        const report = archive.ranking ?? matchingRelay ?? leaderboardPacketFromPersonal(archive, accountId);
+        if (!report || report.accountId && report.accountId !== accountId) continue;
+        reports.push({ ...report, accountId });
+      }
+      const value = mergePersonalPackets(sources, db.calendar.timeZone, now);
+      if (JSON.stringify(value) !== JSON.stringify(summary)) {
+        summary = value;
+        onChange(value);
+      }
+      if (accountId) track(reporter.upload(reports));
+    } finally {
+      if (!signal.aborted) {
+        clearTimeout(roundTimer);
+        roundTimer = setTimeout(publishRound, reporter.intervals.personalMs);
+        roundTimer.unref?.();
+      }
     }
-    for (const archive of db.archived()) {
-      if (!archive || archive.timeZone !== db.calendar.timeZone) continue;
-      sources.push(archive);
-      if (!accountId) continue;
-      const relays = db.archiveRelays(archive.deviceGuid);
-      const previous = relays[accountId];
-      if (!archive.ranking && Object.keys(relays).length && !previous) continue;
-      const matchingRelay = previous?.publishedAt === archive.publishedAt && previous.timeZone === archive.timeZone ? previous : null;
-      const report = archive.ranking ?? matchingRelay ?? leaderboardPacketFromPersonal(archive, accountId);
-      if (!report || report.accountId && report.accountId !== accountId) continue;
-      reports.push({ ...report, accountId });
-    }
-    const value = mergePersonalPackets(sources, db.calendar.timeZone, now);
-    if (JSON.stringify(value) !== JSON.stringify(summary)) {
-      summary = value;
-      onChange(value);
-    }
-    if (accountId) track(reporter.upload(reports));
   }
 
   const replicas = createReplicaSync({
-    db, every: replicaEvery,
+    db, every: replicaEvery, maxDurationMs: syncBudgetMs,
     enabled: () => replicaSyncEnabled,
     ...(replicaBatchSize ? { batchSize: replicaBatchSize } : {}),
     ...(replicaSend ? { send: replicaSend } : {}),
@@ -357,6 +748,67 @@ export async function createPluginCollection(orca, {
         }
       }
       return [...matched.values()];
+    },
+    onRemoteSyncState: async ({ id, collector }, syncState, generation, options) => {
+      try {
+        return await pullRemoteSync(id, collector, generation, syncState, options);
+      } catch (error) {
+        if (error instanceof PluginDatabaseReinitialized || signal.aborted) throw error;
+        if (!/Unknown collection request/i.test(error?.message ?? '')) log('remote sync pull', error);
+      }
+    },
+    // Replacing an existing replica is allowed only after that exact backup generation and revision was merged back.
+    canReplace: async ({ id, backupKey }) => {
+      const saved = peersConfig.peers[id];
+      return Boolean(backupKey) && saved?.localGeneration === db.setting('generation') && saved.ownBackupKey === backupKey;
+    },
+    lastPushedRevision: (id, dbGen) => {
+      const saved = peersConfig.peers[id];
+      if (saved?.localGeneration !== dbGen) return null;
+      const vals = [saved.pushedRevision, saved.attemptedRevision].filter(Number.isSafeInteger);
+      return vals.length ? Math.max(...vals) : null;
+    },
+    beforePush: async ({ id, dbGeneration, revision }) => {
+      if (db.setting('generation') !== dbGeneration) return;
+      const saved = peersConfig.peers[id];
+      const sameGeneration = saved?.localGeneration === dbGeneration;
+      const prevAttempted = sameGeneration && Number.isSafeInteger(saved.attemptedRevision) ? saved.attemptedRevision : -1;
+      if (sameGeneration && revision <= prevAttempted) return;
+      await savePeerSyncRecord(id, {
+        localGeneration: dbGeneration,
+        fingerprint: sameGeneration ? (saved.fingerprint ?? '') : '',
+        syncedAt: sameGeneration ? (saved.syncedAt ?? 0) : 0,
+        files: sameGeneration ? (saved.files ?? {}) : {},
+        ...(sameGeneration && Array.isArray(saved.syncedSources) ? { syncedSources: saved.syncedSources } : {}),
+        ...(sameGeneration && saved.ownBackupKey ? { ownBackupKey: saved.ownBackupKey } : {}),
+        ...(sameGeneration && saved.writtenFile ? { writtenFile: saved.writtenFile } : {}),
+        ...(sameGeneration && saved.pushedRevision !== undefined ? { pushedRevision: saved.pushedRevision } : {}),
+        ...(sameGeneration && saved.pushedAt !== undefined ? { pushedAt: saved.pushedAt } : {}),
+        attemptedRevision: Math.max(prevAttempted, revision)
+      });
+    },
+    // A push only records what was written; it never marks the peer's data as pulled and avoids idle disk churn.
+    onSynced: async ({ id }, { dbGeneration, writtenFile, revision, pushed = false }) => {
+      const localGen = dbGeneration ?? db.setting('generation');
+      if (db.setting('generation') !== localGen) return;
+      const saved = peersConfig.peers[id];
+      const sameGeneration = saved?.localGeneration === localGen;
+      if (!pushed && !writtenFile && sameGeneration && saved.pushedRevision === revision) return;
+      const prevAttempted = sameGeneration && Number.isSafeInteger(saved.attemptedRevision) ? saved.attemptedRevision : -1;
+      const nextRecord = {
+        localGeneration: localGen,
+        fingerprint: sameGeneration ? (saved.fingerprint ?? '') : '',
+        syncedAt: sameGeneration ? (saved.syncedAt ?? 0) : 0,
+        files: sameGeneration ? (saved.files ?? {}) : {},
+        ...(sameGeneration && Array.isArray(saved.syncedSources) ? { syncedSources: saved.syncedSources } : {}),
+        ...(sameGeneration && saved.ownBackupKey ? { ownBackupKey: saved.ownBackupKey } : {}),
+        ...(writtenFile ? { writtenFile } : (sameGeneration && saved?.writtenFile ? { writtenFile: saved.writtenFile } : {})),
+        pushedRevision: revision,
+        attemptedRevision: Math.max(prevAttempted, revision),
+        pushedAt: pushed || !sameGeneration || saved.pushedRevision !== revision ? clock() : (saved.pushedAt ?? clock())
+      };
+      await savePeerSyncRecord(id, nextRecord);
+      if (pushed || writtenFile) await refreshLocalSyncState().catch(() => {});
     },
     onError: (_, error) => log('replica', error)
   });
@@ -385,8 +837,22 @@ export async function createPluginCollection(orca, {
   }
 
   try {
+    peersConfig = await readSyncPeersConfig(root);
+    // Check for a rolled-back local DB BEFORE retainArchive or any other write can bump revision.
+    const startupGen = db.setting('generation');
+    const startupRev = db.setting('revision', 0);
+    const rolledBack = Object.values(peersConfig.peers ?? {}).some(entry => {
+      if (entry?.localGeneration !== startupGen) return false;
+      const vals = [entry.pushedRevision, entry.attemptedRevision].filter(Number.isSafeInteger);
+      return vals.length > 0 && Math.max(...vals) > startupRev;
+    });
+    if (rolledBack) db.rotateGeneration(db.generation);
     const cached = await readRemoteDeviceCache(root);
     for (const packet of cached.personal.values()) db.retainArchive(packet, cached.relays.get(packet.deviceGuid));
+    db.pruneDuplicateDevices(new Set([local.guid]), db.generation);
+    // Replicas pushed to this machine are merged by the first tick in the background, so startup never
+    // waits for a large first merge.
+    await refreshLocalSyncState().catch(() => {});
     await setReplicaHosts();
     reporter.initialize(db, endpoint);
   } catch (error) {
@@ -429,14 +895,37 @@ export async function createPluginCollection(orca, {
       if (!destinations.has(address)) destinations.set(address, route.destination);
     }
     let removed = 0, failed = 0;
-    for (const destination of destinations.values()) {
+    const removedAddresses = new Set();
+    for (const [address, destination] of destinations.entries()) {
       try {
         await removeRemote(destination, { signal });
         removed += 1;
+        removedAddresses.add(address);
       } catch (error) {
         failed += 1;
         log('remote cleanup', error);
       }
+    }
+    if (removed > 0) {
+      // Remove only peers whose remote directories were actually cleaned, keeping offline/failed peers'
+      // push history intact for rollback detection.
+      const peerDevices = db.setting('peerDevices', {});
+      const removedGuids = new Set();
+      for (const address of removedAddresses) {
+        if (peerDevices[address]) removedGuids.add(peerDevices[address]);
+      }
+      const remaining = {};
+      for (const [peerKey, record] of Object.entries(peersConfig.peers)) {
+        if (peerKey === 'local-replicas' || !removedGuids.has(peerKey)) remaining[peerKey] = record;
+      }
+      peersConfig = {
+        version: 1,
+        updatedAt: clock(),
+        peers: remaining
+      };
+      const writing = peersConfigWrite.then(() => saveSyncPeersConfig(root, peersConfig));
+      peersConfigWrite = writing.catch(() => {});
+      await writing.catch(() => {});
     }
     return { removed, failed, total: destinations.size };
   }
@@ -470,10 +959,10 @@ export async function createPluginCollection(orca, {
       try {
         const chosen = calendarFor(value || undefined);
         db.ensureCurrent();
-        if (db.devices().some(guid => !inStatisticsTimeZone(db.view(guid), chosen))) {
-          return { ok: false, timeZone: db.calendar.timeZone };
-        }
-        db.setTimeZone(chosen.timeZone);
+        if (chosen.timeZone === db.calendar.timeZone) return { ok: true, timeZone: db.calendar.timeZone };
+        if (!db.setTimeZone(chosen.timeZone)) return { ok: false, timeZone: db.calendar.timeZone };
+        packetCache.clear();
+        track(refreshLocalSyncState().catch(() => {}));
         publishRound();
         return { ok: true, timeZone: db.calendar.timeZone };
       } catch { return { ok: false, timeZone: db.calendar.timeZone }; }
@@ -494,13 +983,14 @@ export async function createPluginCollection(orca, {
     onUploadState(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     async close() {
       abort.abort();
+      packetCache.clear();
       clearInterval(scanning);
       clearInterval(configuration);
       clearTimeout(roundTimer);
       reporter.close();
       try {
         const closing = [...peers.values()].map(peer => peer.collector?.close());
-        await Promise.allSettled([...closing, replicas.close(), replicaSyncWrite, ...tasks]);
+        await Promise.allSettled([...closing, replicas.close(), replicaSyncWrite, peersConfigWrite, localStateWrite, ...tasks]);
       } finally { db.close(); }
     }
   };

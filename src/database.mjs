@@ -1,11 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { readFile, readdir, rm } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { HOUR_MS, USAGE_COUNTER, countUsageRecord, emptyUsageCounters, validInstallationId } from './leaderboard_stats.mjs';
-import { calendarFor, inStatisticsTimeZone, RETENTION_DAYS } from './personal_stats.mjs';
+import { HOUR_MS, USAGE_COUNTER, countUsageRecord, emptyUsageCounters, requestTokens, usageCounterTokens, validInstallationId } from './leaderboard_stats.mjs';
+import { calendarFor, RETENTION_DAYS } from './personal_stats.mjs';
 import { harnessFamily as channelProvider, normalizeComparePath } from './harnesses.mjs';
 import { openReadonlyDatabase, withTransaction } from './sqlite.mjs';
 
@@ -28,7 +28,11 @@ const MAX_CHANGE_LOG = 256;
 const MAX_PINNED_CHANGE_LOG = 4096;
 const MAX_CHANGE_ROWS = 2000;
 const MAX_PINNED_CHANGE_ROWS = 32_000;
+const MAX_CHANGE_LOG_BYTES = 16 * 1024 * 1024;
+const MAX_SINGLE_CHANGE_BYTES = 12 * 1024 * 1024;
 const MAX_SYNC_BATCH_BYTES = 512 * 1024;
+const MAX_EXPORT_LIMIT = 500;
+const MAX_EXPORT_IDS = 2000;
 export const PRUNE_DETAILS_SQL = `DELETE FROM details WHERE id>=? AND id<? AND day < ? AND (day < ? OR id NOT IN (
     SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY cwd ORDER BY at DESC, id) AS n FROM detail_channels WHERE cwd IS NOT NULL)
     WHERE n <= ${CHANNEL_DETAILS}
@@ -97,6 +101,14 @@ export function pluginDatabasePath(root) {
 export function replicaDatabasePath(root, owner) {
   if (!validInstallationId(owner)) throw new Error('Invalid primary owner');
   return path.join(root, 'sync', 'replicas', owner + '.db');
+}
+
+export function syncStatePath(root) {
+  return path.join(root, 'sync', 'sync-state.json');
+}
+
+export function syncPeersPath(root) {
+  return path.join(root, 'sync', 'sync-peers.json');
 }
 
 export function legacyDatabasePath(root, name = MAIN_DATABASE) {
@@ -215,11 +227,16 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
     get deviceGuid() { return current().deviceGuid; },
     get calendar() { return current().calendar; },
     get generation() { return generation; },
+    get deltaBase() { return current().deltaBase; },
     ensureCurrent,
     setting: (...args) => current().setting(...args),
     saveSetting(key, value, expectedGeneration, options) {
       ensureCurrent(expectedGeneration);
       database.saveSetting(key, value, options);
+    },
+    rotateGeneration(expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.rotateGeneration();
     },
     setTimeZone: (...args) => forWrite().setTimeZone(...args),
     finishScan(at, expectedGeneration) {
@@ -242,6 +259,58 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
     archived: () => current().archived(),
     archiveRelays: guid => current().archiveRelays(guid),
     devices: () => current().devices(),
+    deviceVersion: guid => current().deviceVersion(guid),
+    deviceMaxAt: guid => current().deviceMaxAt(guid),
+    syncManifest: options => current().syncManifest(options),
+    isSyncedDevice: guid => current().isSyncedDevice(guid),
+    markDirectDevice(guid, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.markDirectDevice(guid);
+    },
+    dayDetailCount: (guid, day) => current().dayDetailCount(guid, day),
+    dayTokens: (guid, day) => current().dayTokens(guid, day),
+    deviceTokens: guid => current().deviceTokens(guid),
+    missingDetailIds: (guid, ids) => current().missingDetailIds(guid, ids),
+    findDuplicateDevice: remote => current().findDuplicateDevice(remote),
+    pruneDuplicateDevices(activeGuids, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.pruneDuplicateDevices(activeGuids);
+    },
+    beginDeviceFullImport(guid, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.beginDeviceFullImport(guid);
+    },
+    cancelDeviceFullImport(guid) {
+      database?.cancelDeviceFullImport(guid);
+    },
+    applyDeviceFullBatch(guid, table, rows, platform, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.applyDeviceFullBatch(guid, table, rows, platform);
+    },
+    finishDeviceFullImport(guid, metadata, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.finishDeviceFullImport(guid, metadata);
+    },
+    replaceDeviceDay(guid, day, data, metadata, expectedGeneration, options) {
+      ensureCurrent(expectedGeneration);
+      return database.replaceDeviceDay(guid, day, data, metadata, options);
+    },
+    mergeDeviceDetails(guid, rows, metadata, expectedGeneration, options) {
+      ensureCurrent(expectedGeneration);
+      return database.mergeDeviceDetails(guid, rows, metadata, options);
+    },
+    mergeDeviceAliases(guid, rows, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.mergeDeviceAliases(guid, rows);
+    },
+    syncDeviceMetadata(guid, metadata, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.syncDeviceMetadata(guid, metadata);
+    },
+    mergeDeviceCursors(guid, rows, options, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.mergeDeviceCursors(guid, rows, options);
+    },
     readSyncBatch: (...args) => current().readSyncBatch(...args),
     openSyncSnapshot(expectedGeneration) {
       ensureCurrent(expectedGeneration);
@@ -314,7 +383,7 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
 function initializePrimary(root, filename, { owner, deviceGuid, timeZone, now, revisionFloor, minSnapshotRevision }) {
   mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
   if (lstatSync(filename, { throwIfNoEntry: false })) {
-    const previous = openReadonlyDatabase(filename);
+    const previous = openReadonlyDatabase(filename, 5000);
     try {
       const hasSchema = previous.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
       if (hasSchema && previous.prepare("SELECT value FROM settings WHERE key = 'primaryId'").get()?.value !== JSON.stringify(owner)) {
@@ -338,9 +407,11 @@ export function createSchema(main) {
     CREATE TABLE IF NOT EXISTS scan_progress (source TEXT PRIMARY KEY, stamp TEXT NOT NULL, scanned_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, day TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS seen_day ON seen(day);
+    CREATE INDEX IF NOT EXISTS seen_day_id ON seen(day, id);
     CREATE TABLE IF NOT EXISTS details (id TEXT PRIMARY KEY, day TEXT NOT NULL, at INTEGER NOT NULL, record TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS details_at ON details(at);
     CREATE INDEX IF NOT EXISTS details_day ON details(day);
+    CREATE INDEX IF NOT EXISTS details_day_id ON details(day, id, at);
     CREATE TABLE IF NOT EXISTS detail_channels (id TEXT PRIMARY KEY, cwd TEXT, session TEXT, at INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS detail_channels_cwd ON detail_channels(cwd, at DESC, id);
     CREATE INDEX IF NOT EXISTS detail_channels_session ON detail_channels(session, at DESC, id);
@@ -355,6 +426,7 @@ export function createSchema(main) {
       provider TEXT NOT NULL, model TEXT NOT NULL, counters TEXT NOT NULL,
       PRIMARY KEY (kind, day, at, project, provider, model)
     ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS buckets_device_day ON buckets(kind, project, day);
   `);
 }
 
@@ -411,7 +483,8 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
     calendar = calendarFor(setting('timeZone', timeZone));
     const generation = setting('generation');
     const version = setting('version');
-    if (version === undefined && !generation && setting('primaryId') === undefined) {
+    const existed = version !== undefined || Boolean(generation) || setting('primaryId') !== undefined;
+    if (!existed) {
       saveSetting('timeZone', calendar.timeZone);
       saveSetting('generation', randomUUID());
       saveSetting('version', DATABASE_VERSION);
@@ -419,7 +492,12 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
     } else if (setting('primaryId') !== owner || version !== DATABASE_VERSION) {
       throw new Error('This database belongs to another plugin instance');
     }
-    if (setting('revision', -1) < revisionFloor) saveSetting('revision', revisionFloor);
+    if (setting('revision', -1) < revisionFloor) {
+      // Reopening an existing database whose revision is behind the prior in-process revisionFloor means
+      // the file was replaced with an older backup; rotate generation so peers merge back their newer replica first.
+      if (existed) saveSetting('generation', randomUUID());
+      saveSetting('revision', revisionFloor);
+    }
     const previousGuid = setting('deviceGuid');
     if (validInstallationId(previousGuid) && previousGuid !== guid) priorLocalGuid = previousGuid;
     saveSetting('deviceGuid', guid);
@@ -428,10 +506,19 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
   let revision = setting('revision', 0);
   let deltaBase = revision;
   const changeLog = [];
+  const changeSizes = [];
+  let changeLogBytes = 0;
+
+  function clearChangeLog(nextBase) {
+    changeLog.length = 0;
+    changeSizes.length = 0;
+    changeLogBytes = 0;
+    deltaBase = nextBase;
+  }
 
   function runChangeTransaction(body, { fullSync = false } = {}) {
     const change = {
-      settings: [], scan_progress: [], seen: [], details: [], detail_channels: [],
+      settings: [], scan_progress: [], seen: [], details: [], detail_channels: [], deleteDetails: [], dayDeletes: [],
       buckets: [], deleteBuckets: [], prunes: [], retires: []
     };
     const txSettings = new Map();
@@ -457,25 +544,34 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
     for (const [key, value] of txSettings) mergedSettings.set(key, value);
     pendingSettings.clear();
     if (fullSync) {
-      changeLog.length = 0;
-      deltaBase = nextRevision;
+      clearChangeLog(nextRevision);
       return;
     }
     change.settings = [...mergedSettings.entries()];
     const rowCount = change.settings.length + change.scan_progress.length + change.seen.length +
-      change.details.length + change.detail_channels.length + change.buckets.length + change.deleteBuckets.length;
+      change.details.length + change.detail_channels.length + change.deleteDetails.length +
+      change.buckets.length + change.deleteBuckets.length;
     const pinnedRevision = minSnapshotRevision();
     const maxRows = pinnedRevision !== null ? MAX_PINNED_CHANGE_ROWS : MAX_CHANGE_ROWS;
     if (rowCount > maxRows) {
-      changeLog.length = 0;
-      deltaBase = nextRevision;
+      clearChangeLog(nextRevision);
       return;
     }
-    changeLog.push({ revision: nextRevision, ...change });
+    const entry = { revision: nextRevision, ...change };
+    const entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8');
+    if (entryBytes > MAX_SINGLE_CHANGE_BYTES) {
+      clearChangeLog(nextRevision);
+      return;
+    }
+    changeLog.push(entry);
+    changeSizes.push(entryBytes);
+    changeLogBytes += entryBytes;
     const maxEntries = pinnedRevision !== null ? MAX_PINNED_CHANGE_LOG : MAX_CHANGE_LOG;
-    while (changeLog.length > MAX_CHANGE_LOG) {
-      if (pinnedRevision !== null && changeLog.length <= maxEntries && changeLog[0].revision > pinnedRevision) break;
+    while (changeLog.length > 1 && (changeLogBytes > MAX_CHANGE_LOG_BYTES || changeLog.length > MAX_CHANGE_LOG)) {
+      if (changeLogBytes <= MAX_CHANGE_LOG_BYTES && pinnedRevision !== null &&
+          deltaBase <= pinnedRevision && changeLog.length <= maxEntries && changeLog[0].revision > pinnedRevision) break;
       changeLog.shift();
+      changeLogBytes -= changeSizes.shift();
       deltaBase = changeLog[0].revision - 1;
     }
   }
@@ -483,14 +579,10 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
   function setTimeZone(timeZone) {
     const next = calendarFor(timeZone);
     if (next.timeZone === calendar.timeZone) return false;
-    const plan = views.planReprojection(next);
-    if (!plan) return false;
-    runChangeTransaction(change => {
-      plan.apply(change);
+    runChangeTransaction(() => {
       saveSetting('timeZone', next.timeZone);
       return true;
     });
-    plan.commit();
     calendar = next;
     return true;
   }
@@ -504,9 +596,11 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
   function commitSource(source, stamp, records, at = now(), prefix = '', sourceCalendar = calendar, platform) {
     const firstDay = sourceCalendar.dayAgo(at, RETENTION_DAYS - 1);
     const today = sourceCalendar.day(at);
+    let dataChanged = false;
     runChangeTransaction(change => {
       const buckets = new Map();
       let changed = false;
+      let maxCompletedAt = 0;
       for (const sourceRecord of records) {
         let record = sourceRecord;
         if (!record || !validTime(record.completedAt) || typeof record.id !== 'string' || !record.id ||
@@ -532,18 +626,21 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
             m.remember.run(other, day + '~');
             change.seen.push([other, day + '~']);
             changed = true;
+            dataChanged = true;
           }
         }
         const body = JSON.stringify(record);
         if (previous?.record === body) continue;
         const priorRecord = previous ? JSON.parse(previous.record) : null;
         if (record.dataSource === 'claude_desktop_ledger' && priorRecord?.dataSource === 'claude_desktop_audit') continue;
+        if (record.completedAt > maxCompletedAt) maxCompletedAt = record.completedAt;
         // A counted request whose detail was pruned only gets its detail back; an alias stays hidden.
         const seen = previous ? null : m.seen.get(id);
         if (seen) {
           if (!seen.day.endsWith('~')) {
             saveDetail(id, day, record, body, prefix, platform, change);
             changed = true;
+            dataChanged = true;
           }
           continue;
         }
@@ -553,6 +650,7 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
         saveDetail(id, day, record, body, prefix, platform, change);
         addBucket(buckets, sourceCalendar, record, 1, prefix);
         changed = true;
+        dataChanged = true;
       }
       for (const { dimensions, counters } of buckets.values()) writeBucket(m, dimensions, counters, change);
       const sourceKey = prefix + source;
@@ -561,8 +659,16 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
         change.scan_progress.push([sourceKey, stamp, at]);
         changed = true;
       }
+      // Keep published:<guid> at least as new as the latest committed request in the same transaction
+      // so replicas never receive rows newer than published:<guid>, without adding an extra revision bump.
+      if (changed && prefix && maxCompletedAt > 0) {
+        const deviceGuid = prefix.slice(0, -1);
+        const prevPub = setting('published:' + deviceGuid, 0);
+        if (prevPub > 0 && maxCompletedAt > prevPub) saveSetting('published:' + deviceGuid, maxCompletedAt);
+      }
       return changed;
     });
+    return dataChanged;
   }
 
   function channelDetails(cwd, sessions, prefix = '') {
@@ -583,9 +689,19 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
     return changeLog.filter(item => item.revision > fromRevision);
   }
 
+  function rotateGeneration() {
+    const next = randomUUID();
+    runChangeTransaction(() => {
+      saveSetting('generation', next);
+      return true;
+    }, { fullSync: true });
+    return next;
+  }
+
   const db = {
-    deviceGuid: guid, get calendar() { return calendar; }, setting, saveSetting, setTimeZone,
+    deviceGuid: guid, get calendar() { return calendar; }, setting, saveSetting, rotateGeneration, setTimeZone,
     get revision() { return revision; },
+    get deltaBase() { return deltaBase; },
     finishScan: (at = now()) => db.pruneDevices(at),
     readSyncBatch, changesSince,
     checkpoint() { main.exec('PRAGMA wal_checkpoint(TRUNCATE)'); },
@@ -659,8 +775,9 @@ function pluginDatabaseViews(main, m, db, ops) {
   const archives = db.setting('archivedDevices', []);
   const range = guid => [keyPrefix(guid), guid + '\x20'];
   const details = main.prepare('SELECT record FROM details WHERE at >= ? AND id >= ? AND id < ? ORDER BY at DESC, id');
+  const detailsRecent = main.prepare('SELECT record FROM details WHERE at >= ? AND +id >= ? AND +id < ? ORDER BY at DESC, id');
   const buckets = main.prepare(`SELECT day, at, project, provider, model, counters FROM buckets
-    WHERE kind=? AND day>=? AND project>=? AND project<? ORDER BY day, at, project, provider, model`);
+    WHERE kind=? AND project>=? AND project<? AND +day>=?`);
   const cursors = main.prepare('SELECT source, stamp FROM scan_progress WHERE source>=? AND source<?');
   // Older details stay only while they are among the newest requests of a folder or session.
   const pruneDetails = main.prepare(PRUNE_DETAILS_SQL);
@@ -672,54 +789,22 @@ function pluginDatabaseViews(main, m, db, ops) {
   const retireDetails = main.prepare('DELETE FROM details WHERE id>=? AND id<?');
   const retireCursors = main.prepare('DELETE FROM scan_progress WHERE source>=? AND source<?');
   const deleteSetting = main.prepare('DELETE FROM settings WHERE key = ?');
-  const deviceBuckets = main.prepare('SELECT kind, day, at, project, provider, model FROM buckets WHERE project>=? AND project<?');
+  const hasDeviceBucket = main.prepare('SELECT 1 FROM buckets WHERE kind IN (0, 1) AND project>=? AND project<? LIMIT 1');
+  const deviceMaxDetailAt = main.prepare('SELECT MAX(at) AS maxAt FROM details WHERE id>=? AND id<?');
+  const sampleFirstQuery = main.prepare("SELECT s.id, d.at FROM seen AS s LEFT JOIN details AS d ON d.id = s.id WHERE s.id>=? AND s.id<? AND substr(s.day,-1)<>'~' ORDER BY s.id ASC LIMIT 16");
+  const sampleLastQuery = main.prepare("SELECT s.id, d.at FROM seen AS s LEFT JOIN details AS d ON d.id = s.id WHERE s.id>=? AND s.id<? AND substr(s.day,-1)<>'~' ORDER BY s.id DESC LIMIT 16");
+  const deleteDetailById = main.prepare('DELETE FROM details WHERE id = ?');
+  const isSeenSubset = main.prepare(`SELECT 1 FROM seen AS s1
+    WHERE s1.id >= ? AND s1.id < ? AND substr(s1.day, -1) <> '~'
+    AND NOT EXISTS (SELECT 1 FROM seen AS s2 WHERE s2.id = ? || substr(s1.id, ?)) LIMIT 1`);
+  const activeFullImports = new Set();
   const pruned = new Map();
-
-  function planReprojection(nextCalendar) {
-    const updates = [];
-    for (const [guid, source] of sources) {
-      if (source.timeZone === nextCalendar.timeZone) continue;
-      const projected = inStatisticsTimeZone(view(guid), nextCalendar);
-      if (!projected) return null;
-      updates.push({
-        guid,
-        nextSource: { ...source, timeZone: nextCalendar.timeZone },
-        days: projected.buckets(0),
-        hours: projected.buckets(1)
-      });
-    }
-    return {
-      apply(change) {
-        if (!updates.length) return;
-        const nextSources = Object.fromEntries(sources);
-        for (const { guid, nextSource, days, hours } of updates) {
-          const limits = range(guid);
-          const prefix = keyPrefix(guid);
-          for (const row of deviceBuckets.all(...limits)) {
-            const dims = [row.kind, row.day, row.at, row.project, row.provider, row.model];
-            m.deleteBucket.run(...dims);
-            change.deleteBuckets.push(dims);
-          }
-          for (const [kind, rows] of [[0, days], [1, hours]]) {
-            for (const row of rows) {
-              const encoded = JSON.stringify(row.counters);
-              const project = prefix + row.project;
-              m.saveBucket.run(kind, row.day, row.at, project, row.provider, row.model, encoded);
-              change.buckets.push([kind, row.day, row.at, project, row.provider, row.model, encoded]);
-            }
-          }
-          nextSources[guid] = nextSource;
-        }
-        db.saveSetting('sources', nextSources);
-      },
-      commit() {
-        for (const { guid, nextSource } of updates) {
-          sources.set(guid, nextSource);
-          pruned.delete(guid);
-        }
-      }
-    };
-  }
+  const deviceVersions = new Map();
+  const manifestDigestCache = new Map();
+  const bumpDevice = guid => {
+    deviceVersions.set(guid, (deviceVersions.get(guid) ?? 0) + 1);
+    manifestDigestCache.delete(guid);
+  };
 
   function pruneDevices(at) {
     for (const [guid, source] of sources) {
@@ -730,17 +815,20 @@ function pluginDatabaseViews(main, m, db, ops) {
       const firstDay = calendar.dayAgo(at, RETENTION_DAYS - 1);
       const detailDay = calendar.dayAgo(at, DETAIL_DAYS - 1);
       const cursorCutoff = Date.parse(firstDay + 'T00:00:00Z') - DAY_MS;
+      let removedCount = 0;
       ops.runChangeTransaction(change => {
         const count = pruneBuckets.run(0, firstDay, ...limits).changes + pruneBuckets.run(1, firstDay, ...limits).changes +
           pruneSeen.run(firstDay, ...limits).changes +
           pruneDetails.run(...limits, detailDay, firstDay).changes +
           pruneCursors.run(cursorCutoff, ...limits).changes;
         if (count) {
+          removedCount = count;
           change.prunes.push({ guid, firstDay, detailDay, cursorCutoff });
           return true;
         }
         return false;
       });
+      if (removedCount > 0) bumpDevice(guid);
       pruned.set(guid, today);
     }
   }
@@ -748,12 +836,19 @@ function pluginDatabaseViews(main, m, db, ops) {
   function register(guid, platform, timeZone = db.calendar.timeZone) {
     if (!validInstallationId(guid)) throw new Error('Invalid source device GUID');
     if (sources.has(guid)) return;
+    if (activeFullImports.has(guid)) throw new Error('Device full import is in progress');
+    const limits = range(guid);
     const next = { platform, timeZone: calendarFor(timeZone).timeZone };
-    ops.runChangeTransaction(() => {
+    ops.runChangeTransaction(change => {
+      // Clear any leftover rows from an interrupted full import before registering the device.
+      const removed = retireBuckets.run(...limits).changes + retireSeen.run(...limits).changes +
+        retireDetails.run(...limits).changes + retireCursors.run(...limits).changes;
+      if (removed) change.retires.push(guid);
       db.saveSetting('sources', { ...Object.fromEntries(sources), [guid]: next });
       return true;
     });
     sources.set(guid, next);
+    bumpDevice(guid);
   }
 
   function view(guid) {
@@ -763,7 +858,7 @@ function pluginDatabaseViews(main, m, db, ops) {
     const limits = range(guid);
     const currentSource = () => sources.get(guid) ?? source;
     const currentCalendar = () => calendarFor(currentSource().timeZone);
-    const rowValues = (kind, from) => buckets.all(kind, from, ...limits).map(({ project, counters, ...row }) => ({
+    const rowValues = (kind, from) => buckets.all(kind, ...limits, from).map(({ project, counters, ...row }) => ({
       ...row, project: project.slice(prefix.length), counters: JSON.parse(counters)
     }));
     return {
@@ -771,8 +866,11 @@ function pluginDatabaseViews(main, m, db, ops) {
       get calendar() { return currentCalendar(); },
       sourceStamp: key => m.source.get(prefix + key)?.stamp,
       cursors: () => cursors.all(...limits).map(({ source, stamp }) => [source.slice(prefix.length), stamp]),
-      commitSource: (key, stamp, records, at) => ops.commitSource(key, stamp, records, at, prefix, currentCalendar(), currentSource().platform),
-      details: (from = 0) => details.all(from, ...limits).map(row => JSON.parse(row.record)),
+      commitSource: (key, stamp, records, at) => {
+        const changed = ops.commitSource(key, stamp, records, at, prefix, currentCalendar(), currentSource().platform);
+        if (changed) bumpDevice(guid);
+      },
+      details: (from = 0) => (from > 0 ? detailsRecent.all(from, ...limits) : details.all(from, ...limits)).map(row => JSON.parse(row.record)),
       buckets: (kind, from = '') => rowValues(kind, from),
       channelDetails: (cwd, sessions) => ops.channelDetails(normalizeComparePath(cwd, currentSource().platform), sessions, prefix)
     };
@@ -795,12 +893,14 @@ function pluginDatabaseViews(main, m, db, ops) {
     });
     sources.delete(guid);
     pruned.delete(guid);
+    bumpDevice(guid);
     return true;
   }
 
   function importHistory(guid, filename, platform, dailyFile = path.join(path.dirname(filename), DAILY_DATABASE)) {
     if (!lstatSync(filename, { throwIfNoEntry: false })?.isFile()) return false;
     if (db.setting(`imported:${guid}`)) return true;
+    if (sources.has(guid) || activeFullImports.has(guid)) return false;
     const old = openReadonlyDatabase(filename, 5000);
     let daily, unapplied;
     try {
@@ -823,12 +923,17 @@ function pluginDatabaseViews(main, m, db, ops) {
         unapplied = old.prepare('SELECT buckets FROM pending WHERE id>? ORDER BY id').iterate(applied);
       }
       const prefix = keyPrefix(guid);
+      const limits = range(guid);
       const metadata = { platform, timeZone: calendarFor(setting('timeZone', db.calendar.timeZone)).timeZone };
       const detailsRows = old.prepare('SELECT id, day, at, record FROM details');
       const seenRows = old.prepare('SELECT id, day FROM seen');
       const bucketRows = (daily ?? old).prepare('SELECT kind, day, at, project, provider, model, counters FROM buckets');
       const cursorRows = old.prepare('SELECT source, stamp, scanned_at FROM scan_progress');
       ops.runChangeTransaction(() => {
+        retireBuckets.run(...limits);
+        retireSeen.run(...limits);
+        retireDetails.run(...limits);
+        retireCursors.run(...limits);
         for (const { id, day } of seenRows.iterate()) m.remember.run(prefix + id, day);
         for (const { id, day, at, record } of detailsRows.iterate()) {
           m.addDetail.run(prefix + id, day, at, record);
@@ -853,6 +958,7 @@ function pluginDatabaseViews(main, m, db, ops) {
         return true;
       }, { fullSync: true });
       sources.set(guid, metadata);
+      bumpDevice(guid);
       return true;
     } finally { daily?.close(); old.close(); }
   }
@@ -883,9 +989,576 @@ function pluginDatabaseViews(main, m, db, ops) {
     archives.splice(0, archives.length, ...next);
   }
 
+  const cursorWithTime = main.prepare('SELECT stamp, scanned_at FROM scan_progress WHERE source = ?');
+  const dayDetailCountQuery = main.prepare('SELECT COUNT(*) AS n FROM details WHERE id>=? AND id<? AND day=?');
+  const daySeenIdsQuery = main.prepare("SELECT id FROM seen WHERE day=? AND id>=? AND id<?");
+  const deviceSeenCountQuery = main.prepare("SELECT COUNT(*) AS n FROM seen WHERE id>=? AND id<? AND substr(day,-1)<>'~'");
+  const dayBucketsQuery = main.prepare('SELECT kind, day, at, project, provider, model FROM buckets WHERE kind IN (0, 1) AND day=? AND project>=? AND project<?');
+  const dayBucketCountersQuery = main.prepare('SELECT counters FROM buckets WHERE kind=0 AND day=? AND project>=? AND project<?');
+  const deviceBucketCountersQuery = main.prepare('SELECT counters FROM buckets WHERE kind=0 AND project>=? AND project<?');
+  const deleteDayBuckets = main.prepare('DELETE FROM buckets WHERE kind IN (0, 1) AND day=? AND project>=? AND project<?');
+  // Delete only primary seen rows on a replaced day so ~ alias rows left on oldDay by timezone reprojection survive.
+  const deleteDaySeen = main.prepare('DELETE FROM seen WHERE day=? AND id>=? AND id<?');
+
+  function dayTokens(guid, day) {
+    if (!validInstallationId(guid) || typeof day !== 'string') return 0;
+    let total = 0;
+    for (const row of dayBucketCountersQuery.iterate(day, ...range(guid))) {
+      try { total += usageCounterTokens(JSON.parse(row.counters)); } catch {}
+    }
+    return total;
+  }
+
+  function deviceTokens(guid) {
+    if (!validInstallationId(guid)) return 0;
+    let total = 0;
+    for (const row of deviceBucketCountersQuery.iterate(...range(guid))) {
+      try { total += usageCounterTokens(JSON.parse(row.counters)); } catch {}
+    }
+    return total;
+  }
+
+  function missingDetailIds(guid, ids) {
+    if (!validInstallationId(guid) || !Array.isArray(ids) || !ids.length) return [];
+    const prefix = keyPrefix(guid);
+    const missing = [];
+    for (const id of ids) {
+      if (typeof id !== 'string' || !id.startsWith(prefix)) continue;
+      if (!m.detail.get(id)) {
+        const seen = m.seen.get(id);
+        if (!seen || !seen.day.endsWith('~')) missing.push(id);
+      }
+    }
+    return missing;
+  }
+
+  function markSynced(guid) {
+    if (guid === db.deviceGuid) return;
+    const synced = db.setting('syncedDevices', []);
+    if (!synced.includes(guid)) db.saveSetting('syncedDevices', [...synced, guid]);
+  }
+
+  // Devices first learned from another machine's database rather than scanned here.
+  function isSyncedDevice(guid) {
+    return db.setting('syncedDevices', []).includes(guid);
+  }
+
+  function markDirectDevice(guid) {
+    const synced = db.setting('syncedDevices', []);
+    if (!synced.includes(guid)) return false;
+    ops.runChangeTransaction(() => {
+      db.saveSetting('syncedDevices', synced.filter(id => id !== guid));
+      return true;
+    });
+    return true;
+  }
+
+  function ensureSourceRegistered(guid, metadata) {
+    if (!validInstallationId(guid)) throw new Error('Invalid source device GUID');
+    if (sources.has(guid)) return sources.get(guid);
+    const platform = ['linux', 'darwin', 'win32'].includes(metadata?.platform) ? metadata.platform : process.platform;
+    let timeZone;
+    try { timeZone = calendarFor(metadata?.timeZone || db.calendar.timeZone).timeZone; }
+    catch { timeZone = db.calendar.timeZone; }
+    const next = { platform, timeZone };
+    ops.runChangeTransaction(() => {
+      db.saveSetting('sources', { ...Object.fromEntries(sources), [guid]: next });
+      if (!metadata?.direct) markSynced(guid);
+      return true;
+    });
+    sources.set(guid, next);
+    bumpDevice(guid);
+    return next;
+  }
+
+  function syncManifest(options) {
+    if (options?.includeDays === false && !options?.guids) {
+      if (db.setting('version') !== DATABASE_VERSION) return null;
+      if (db.setting('syncCursor', null) !== null) return null;
+      for (const cachedGuid of [...manifestDigestCache.keys()]) {
+        if (!sources.has(cachedGuid)) manifestDigestCache.delete(cachedGuid);
+      }
+      const stale = [];
+      for (const guid of sources.keys()) {
+        if (!validInstallationId(guid)) continue;
+        const ver = deviceVersions.get(guid) ?? 0;
+        if (manifestDigestCache.get(guid)?.version !== ver) stale.push(guid);
+      }
+      if (stale.length) {
+        const fresh = readConnectionSyncManifest(main, { guids: stale, includeDays: false });
+        if (!fresh) return null;
+        for (const guid of stale) {
+          const entry = fresh.devices[guid];
+          if (entry) manifestDigestCache.set(guid, { version: deviceVersions.get(guid) ?? 0, entry });
+        }
+      }
+      const devices = {};
+      let latestAt = 0;
+      for (const guid of sources.keys()) {
+        const cached = manifestDigestCache.get(guid)?.entry;
+        if (!cached) continue;
+        const publishedAt = db.setting('published:' + guid, 0) || 0;
+        const accountId = db.setting('account:' + guid, null);
+        devices[guid] = (cached.publishedAt === publishedAt && cached.accountId === accountId)
+          ? cached
+          : { ...cached, publishedAt, accountId };
+        if (cached.latestAt > latestAt) latestAt = cached.latestAt;
+      }
+      const owner = db.setting('primaryId');
+      const generation = db.setting('generation');
+      const revision = db.setting('revision', 0);
+      return {
+        owner: validInstallationId(owner) ? owner : null,
+        generation: typeof generation === 'string' && generation ? generation : null,
+        revision: Number.isSafeInteger(revision) ? revision : 0,
+        latestAt,
+        devices
+      };
+    }
+    return readConnectionSyncManifest(main, options);
+  }
+
+  function dayDetailCount(guid, day) {
+    if (!validInstallationId(guid) || typeof day !== 'string') return 0;
+    const limits = range(guid);
+    return dayDetailCountQuery.get(...limits, day)?.n ?? 0;
+  }
+
+  function validBucketRow(row, prefix, expectedDay = null) {
+    if (!Array.isArray(row) || row.length !== 7) return false;
+    const [kind, rowDay, at, project, provider, model, counters] = row;
+    if ((kind !== 0 && kind !== 1) || typeof rowDay !== 'string' || !rowDay ||
+        (expectedDay !== null && rowDay !== expectedDay) ||
+        !Number.isSafeInteger(at) || at < 0 ||
+        typeof project !== 'string' || !project.startsWith(prefix) ||
+        typeof provider !== 'string' || typeof model !== 'string' ||
+        typeof counters !== 'string') return false;
+    try {
+      const parsed = JSON.parse(counters);
+      return Array.isArray(parsed) && parsed.length === 8 && parsed.every(n => typeof n === 'number' && Number.isFinite(n) && n >= 0);
+    } catch { return false; }
+  }
+
+  function applySyncedMetadata(guid, metadata, maxMergedAt = 0) {
+    const prevPub = db.setting('published:' + guid, 0);
+    const metaPub = Number.isSafeInteger(metadata?.publishedAt) ? metadata.publishedAt : 0;
+    const nextPub = Math.max(prevPub, metaPub, Number.isSafeInteger(maxMergedAt) ? maxMergedAt : 0, 1);
+    let updated = false;
+    if (nextPub > prevPub) {
+      db.saveSetting('published:' + guid, nextPub);
+      updated = true;
+    }
+    if (Number.isSafeInteger(metadata?.accountId) && metadata.accountId > 0) {
+      const prevAccount = db.setting('account:' + guid);
+      if (prevAccount !== metadata.accountId && (!prevAccount || metaPub >= prevPub)) {
+        db.saveSetting('account:' + guid, metadata.accountId);
+        updated = true;
+      }
+    }
+    return updated;
+  }
+
+  // Imported rows go through the change log like scanned rows, so peers receive a delta instead of a
+  // full rebuild. Leftovers of an interrupted import are retired first, on peers too.
+  function beginDeviceFullImport(guid) {
+    if (!validInstallationId(guid)) throw new Error('Invalid source device GUID');
+    if (sources.has(guid) || activeFullImports.has(guid)) return false;
+    const limits = range(guid);
+    ops.runChangeTransaction(change => {
+      const removed = retireBuckets.run(...limits).changes + retireSeen.run(...limits).changes +
+        retireDetails.run(...limits).changes + retireCursors.run(...limits).changes;
+      if (!removed) return false;
+      change.retires.push(guid);
+      return true;
+    });
+    activeFullImports.add(guid);
+    return true;
+  }
+
+  function cancelDeviceFullImport(guid) {
+    activeFullImports.delete(guid);
+  }
+
+  function applyDeviceFullBatch(guid, table, rows, platform) {
+    if (!validInstallationId(guid) || !Array.isArray(rows) || !rows.length) return 0;
+    if (sources.has(guid)) return 0;
+    const prefix = keyPrefix(guid);
+    const resolvedPlatform = ['linux', 'darwin', 'win32'].includes(platform) ? platform : process.platform;
+    let count = 0;
+    ops.runChangeTransaction(change => {
+      for (const row of rows) {
+        if (!Array.isArray(row)) continue;
+        if (table === 'buckets') {
+          if (!validBucketRow(row, prefix)) continue;
+          m.saveBucket.run(...row);
+          change.buckets.push(row);
+          count++;
+        } else if (table === 'seen') {
+          if (row.length !== 2 || typeof row[0] !== 'string' || !row[0].startsWith(prefix) || typeof row[1] !== 'string' || !row[1]) continue;
+          m.remember.run(...row);
+          change.seen.push(row);
+          count++;
+        } else if (table === 'details') {
+          if (row.length !== 4 || typeof row[0] !== 'string' || !row[0].startsWith(prefix) ||
+              typeof row[1] !== 'string' || !row[1] || !validTime(row[2]) || typeof row[3] !== 'string') continue;
+          let record;
+          try { record = JSON.parse(row[3]); } catch { continue; }
+          if (!record || typeof record !== 'object') continue;
+          m.addDetail.run(...row);
+          change.details.push(row);
+          ops.indexDetail(row[0], row[2], record, prefix, resolvedPlatform, change);
+          count++;
+        } else if (table === 'scan_progress') {
+          if (row.length !== 3 || typeof row[0] !== 'string' || !row[0].startsWith(prefix) ||
+              typeof row[1] !== 'string' || !Number.isSafeInteger(row[2])) continue;
+          m.cursor.run(...row);
+          change.scan_progress.push(row);
+          count++;
+        }
+      }
+      return count > 0;
+    });
+    return count;
+  }
+
+  function finishDeviceFullImport(guid, metadata) {
+    activeFullImports.delete(guid);
+    if (!validInstallationId(guid)) throw new Error('Invalid source device GUID');
+    if (sources.has(guid)) return false;
+    const platform = ['linux', 'darwin', 'win32'].includes(metadata?.platform) ? metadata.platform : process.platform;
+    let timeZone;
+    try { timeZone = calendarFor(metadata?.timeZone || db.calendar.timeZone).timeZone; }
+    catch { timeZone = db.calendar.timeZone; }
+    const next = { platform, timeZone };
+    const maxAt = deviceMaxDetailAt.get(...range(guid))?.maxAt ?? 0;
+    ops.runChangeTransaction(() => {
+      db.saveSetting('sources', { ...Object.fromEntries(sources), [guid]: next });
+      if (!metadata?.direct) markSynced(guid);
+      applySyncedMetadata(guid, metadata, maxAt);
+      return true;
+    });
+    sources.set(guid, next);
+    pruned.delete(guid);
+    bumpDevice(guid);
+    return true;
+  }
+
+  function replaceDeviceDay(guid, day, { buckets: bucketRows = [], seen: seenRows = [], details: detailRows = [] } = {}, metadata, { requireRegistered = false } = {}) {
+    if (!validInstallationId(guid) || typeof day !== 'string' || !day) return 0;
+    if (requireRegistered && !sources.has(guid)) return 0;
+    const source = ensureSourceRegistered(guid, metadata);
+    // Reject stale-timezone day replacements if setTimeZone changed the local device timezone concurrently.
+    if (metadata?.timeZone && source.timeZone !== metadata.timeZone) return 0;
+    const sourceCalendar = calendarFor(source.timeZone);
+    const prefix = keyPrefix(guid);
+    const limits = range(guid);
+    const existingBuckets = dayBucketsQuery.all(day, ...limits);
+    const hadExisting = existingBuckets.length > 0 ||
+      Boolean(main.prepare('SELECT 1 FROM seen WHERE day=? AND id>=? AND id<? LIMIT 1').get(day, ...limits));
+    const validSeen = seenRows.filter(row =>
+      Array.isArray(row) && row.length === 2 && typeof row[0] === 'string' && row[0].startsWith(prefix) &&
+      (row[1] === day || row[1] === day + '~')
+    );
+    const validBuckets = bucketRows.filter(row => validBucketRow(row, prefix, day));
+    const validDetails = detailRows.filter(row =>
+      Array.isArray(row) && row.length === 4 && typeof row[0] === 'string' && row[0].startsWith(prefix) &&
+      row[1] === day && validTime(row[2]) && typeof row[3] === 'string'
+    );
+    const totalRows = validBuckets.length + validSeen.length + validDetails.length;
+    if (!totalRows && !hadExisting) return 0;
+    const incomingPrimary = new Set();
+    const incomingAliases = new Set();
+    for (const [id, seenDay] of validSeen) {
+      if (seenDay.endsWith('~')) incomingAliases.add(id);
+      else incomingPrimary.add(id);
+    }
+    if (hadExisting) {
+      // Replacing a day is only safe when every primary request counted locally is also primary in incoming.
+      if (daySeenIdsQuery.all(day, ...limits).some(row => !incomingPrimary.has(row.id))) return 0;
+    }
+    // Never insert a day's buckets or aliases if any incoming primary ID is already a local alias (~)
+    // or already lives as a primary on a different day.
+    for (const id of incomingPrimary) {
+      const existing = m.seen.get(id);
+      if (existing && (existing.day.endsWith('~') || existing.day !== day)) return 0;
+    }
+    for (const id of incomingAliases) {
+      if (incomingPrimary.has(id)) continue;
+      const existing = m.seen.get(id);
+      if (existing && existing.day !== day && !existing.day.endsWith('~')) return 0;
+    }
+    let applied = 0;
+    ops.runChangeTransaction(change => {
+      if (hadExisting) {
+        deleteDayBuckets.run(day, ...limits);
+        deleteDaySeen.run(day, ...limits);
+        // Existing local details belong to seen IDs proven present in incoming, so keep them.
+        change.dayDeletes.push({ guid, day });
+      }
+      for (const row of validSeen) {
+        m.remember.run(...row);
+        change.seen.push(row);
+        applied++;
+      }
+      for (const aliasId of incomingAliases) {
+        if (!incomingPrimary.has(aliasId) && m.detail.get(aliasId)) {
+          deleteDetailById.run(aliasId);
+          change.deleteDetails.push(aliasId);
+        }
+      }
+      const bucketAdjustments = new Map();
+      let maxMergedAt = 0;
+      for (const row of validDetails) {
+        let record;
+        try { record = JSON.parse(row[3]); } catch { continue; }
+        if (!record || typeof record !== 'object' || !validTime(record.completedAt)) continue;
+        if (row[2] > maxMergedAt) maxMergedAt = row[2];
+        const previous = m.detail.get(row[0]);
+        if (previous) {
+          if (previous.record === row[3]) continue;
+          let priorRecord = null;
+          try { priorRecord = JSON.parse(previous.record); } catch {}
+          if (priorRecord && validTime(priorRecord.completedAt) && !shouldReplaceRecord(priorRecord, record)) {
+            // Local detail is richer than incoming: adjust the replaced bucket so rollups stay consistent.
+            addBucket(bucketAdjustments, sourceCalendar, record, -1, prefix);
+            addBucket(bucketAdjustments, sourceCalendar, priorRecord, 1, prefix);
+            continue;
+          }
+        }
+        m.addDetail.run(...row);
+        change.details.push(row);
+        ops.indexDetail(row[0], row[2], record, prefix, source.platform, change);
+        applied++;
+      }
+      // Write buckets and adjustments locally first, then emit only the final surviving bucket state to
+      // change.buckets / change.deleteBuckets so a bucket never appears in both (replicaBatch deletes first).
+      const touchedDims = new Map();
+      for (const row of validBuckets) {
+        m.saveBucket.run(...row);
+        const dims = row.slice(0, 6);
+        touchedDims.set(JSON.stringify(dims), dims);
+        applied++;
+      }
+      for (const { dimensions, counters } of bucketAdjustments.values()) {
+        writeBucket(m, dimensions, counters);
+        touchedDims.set(JSON.stringify(dimensions), dimensions);
+      }
+      for (const dims of touchedDims.values()) {
+        const finalRow = m.bucket.get(...dims);
+        if (finalRow) change.buckets.push([...dims, finalRow.counters]);
+        else if (!hadExisting || dims[1] !== day) change.deleteBuckets.push(dims);
+      }
+      applySyncedMetadata(guid, metadata, maxMergedAt);
+      return true;
+    });
+    pruned.delete(guid);
+    if (applied > 0) bumpDevice(guid);
+    return applied;
+  }
+
+  function mergeDeviceDetails(guid, detailRows, metadata, { requireRegistered = false } = {}) {
+    if (!validInstallationId(guid) || !Array.isArray(detailRows) || !detailRows.length) return { applied: 0 };
+    if (requireRegistered && !sources.has(guid)) return { applied: 0 };
+    const source = ensureSourceRegistered(guid, metadata);
+    const sourceCalendar = calendarFor(source.timeZone);
+    const prefix = keyPrefix(guid);
+    let applied = 0;
+    ops.runChangeTransaction(change => {
+      const bucketsMap = new Map();
+      let changed = false;
+      let maxMergedAt = 0;
+      for (const row of detailRows) {
+        if (!Array.isArray(row)) continue;
+        const [rawId, , , body] = row;
+        if (typeof rawId !== 'string' || !rawId.startsWith(prefix) || typeof body !== 'string') continue;
+        let record;
+        try { record = JSON.parse(body); } catch { continue; }
+        if (!record || !validTime(record.completedAt) || typeof record.id !== 'string' || !record.id ||
+            typeof record.provider !== 'string' || !record.provider) continue;
+        const day = sourceCalendar.day(record.completedAt);
+        const previous = m.detail.get(rawId);
+        if (previous?.record === body) continue;
+        const priorRecord = previous ? JSON.parse(previous.record) : null;
+        if (priorRecord && !shouldReplaceRecord(priorRecord, record)) continue;
+        if (record.completedAt > maxMergedAt) maxMergedAt = record.completedAt;
+        const seen = previous ? null : m.seen.get(rawId);
+        if (seen) {
+          if (!seen.day.endsWith('~')) {
+            m.addDetail.run(rawId, day, record.completedAt, body);
+            change.details.push([rawId, day, record.completedAt, body]);
+            ops.indexDetail(rawId, record.completedAt, record, prefix, source.platform, change);
+            changed = true;
+            applied++;
+          }
+          continue;
+        }
+        if (priorRecord) addBucket(bucketsMap, sourceCalendar, priorRecord, -1, prefix);
+        m.remember.run(rawId, day);
+        change.seen.push([rawId, day]);
+        m.addDetail.run(rawId, day, record.completedAt, body);
+        change.details.push([rawId, day, record.completedAt, body]);
+        ops.indexDetail(rawId, record.completedAt, record, prefix, source.platform, change);
+        addBucket(bucketsMap, sourceCalendar, record, 1, prefix);
+        changed = true;
+        applied++;
+      }
+      for (const { dimensions, counters } of bucketsMap.values()) writeBucket(m, dimensions, counters, change);
+      if (changed) applySyncedMetadata(guid, metadata, maxMergedAt);
+      return changed;
+    });
+    if (applied > 0) bumpDevice(guid);
+    return { applied };
+  }
+
+  function mergeDeviceAliases(guid, aliasRows) {
+    if (!validInstallationId(guid) || !sources.has(guid) || !Array.isArray(aliasRows) || !aliasRows.length) return 0;
+    const prefix = keyPrefix(guid);
+    let applied = 0;
+    ops.runChangeTransaction(change => {
+      let changed = false;
+      for (const row of aliasRows) {
+        if (!Array.isArray(row) || row.length !== 2) continue;
+        const [rawId, aliasDay] = row;
+        if (typeof rawId !== 'string' || !rawId.startsWith(prefix) || typeof aliasDay !== 'string' || !aliasDay.endsWith('~')) continue;
+        if (m.seen.get(rawId)) continue;
+        m.remember.run(rawId, aliasDay);
+        change.seen.push([rawId, aliasDay]);
+        changed = true;
+        applied++;
+      }
+      return changed;
+    });
+    if (applied > 0) bumpDevice(guid);
+    return applied;
+  }
+
+  function syncDeviceMetadata(guid, metadata) {
+    if (!validInstallationId(guid) || !sources.has(guid)) return false;
+    let updated = false;
+    ops.runChangeTransaction(() => {
+      updated = applySyncedMetadata(guid, metadata, 0);
+      return updated;
+    });
+    if (updated) manifestDigestCache.delete(guid);
+    return updated;
+  }
+
+  function mergeDeviceCursors(guid, cursorRows, { isLocal = false, preserveExisting = isLocal } = {}) {
+    if (!validInstallationId(guid) || !sources.has(guid) || !Array.isArray(cursorRows) || !cursorRows.length) return 0;
+    const prefix = keyPrefix(guid);
+    let applied = 0;
+    ops.runChangeTransaction(change => {
+      let changed = false;
+      for (const row of cursorRows) {
+        if (!Array.isArray(row)) continue;
+        const [sourceKey, stamp, scannedAt] = row;
+        if (typeof sourceKey !== 'string' || !sourceKey.startsWith(prefix) || typeof stamp !== 'string') continue;
+        const existing = cursorWithTime.get(sourceKey);
+        const ts = Number.isSafeInteger(scannedAt) ? scannedAt : 0;
+        if (preserveExisting) {
+          if (existing) continue;
+        } else if (existing && existing.scanned_at >= ts) {
+          continue;
+        }
+        m.cursor.run(sourceKey, stamp, ts);
+        change.scan_progress.push([sourceKey, stamp, ts]);
+        changed = true;
+        applied++;
+      }
+      return changed;
+    });
+    return applied;
+  }
+
+  // A remote device counts as a stale copy only when every sampled request is already held by one local
+  // device of the same platform and the remote copy has no more requests than that device.
+  function findDuplicateDevice(remote) {
+    const sampleIds = Array.isArray(remote?.sampleIds) ? remote.sampleIds : [];
+    if (sampleIds.length < 2) return null;
+    const remoteSeen = Number.isSafeInteger(remote?.seen) ? remote.seen
+      : Object.values(remote?.days ?? {}).reduce((sum, d) => sum + (d?.seen ?? 0), 0);
+    for (const [otherGuid, otherSource] of sources) {
+      if (otherGuid === remote.guid) continue;
+      if (remote.platform && otherSource.platform !== remote.platform) continue;
+      if (remoteSeen > (deviceSeenCountQuery.get(...range(otherGuid))?.n ?? 0)) continue;
+      const prefix = keyPrefix(otherGuid);
+      // Request IDs carry session IDs, so a full match means the same machine even if a newer parser
+      // rewrote some fields of those requests.
+      const allHit = sampleIds.every(item => Boolean(m.seen.get(prefix + (Array.isArray(item) ? item[0] : item))));
+      if (allHit) return otherGuid;
+    }
+    return null;
+  }
+
+  function pruneDuplicateDevices(activeGuids = new Set()) {
+    if (sources.size <= 1) return [];
+    const protectedSet = new Set(activeGuids);
+    protectedSet.add(db.deviceGuid);
+    const entries = [];
+    for (const [guid, source] of sources) {
+      if (!validInstallationId(guid) || !source || typeof source.platform !== 'string') continue;
+      const limits = range(guid);
+      const lo = limits[0];
+      const seen = deviceSeenCountQuery.get(...limits)?.n ?? 0;
+      const hasBuckets = Boolean(hasDeviceBucket.get(...limits));
+      const latestAt = deviceMaxDetailAt.get(...limits)?.maxAt ?? 0;
+      const publishedAt = db.setting('published:' + guid, 0) || 0;
+      let sampleIds = [];
+      if (seen >= 2) {
+        const sampleMap = new Map();
+        for (const row of sampleFirstQuery.all(...limits)) sampleMap.set(row.id.slice(lo.length), row.at ?? null);
+        for (const row of sampleLastQuery.all(...limits)) sampleMap.set(row.id.slice(lo.length), row.at ?? null);
+        sampleIds = [...sampleMap.entries()];
+      }
+      entries.push({ guid, platform: source.platform, seen, hasBuckets, latestAt, publishedAt, sampleIds });
+    }
+    const retired = [];
+    for (const entry of entries) {
+      if (protectedSet.has(entry.guid)) continue;
+      if (entry.seen === 0 && !entry.hasBuckets) {
+        if (retireDevice(entry.guid)) retired.push(entry.guid);
+        continue;
+      }
+      const sampleIds = entry.sampleIds;
+      if (sampleIds.length < 2) continue;
+      const entryLimits = range(entry.guid);
+      const suffixStart = entryLimits[0].length + 1;
+      for (const other of entries) {
+        if (other.guid === entry.guid || retired.includes(other.guid)) continue;
+        if (other.platform !== entry.platform) continue;
+        // Never retire a device holding more requests than the one it would collapse into.
+        if (other.seen < entry.seen) continue;
+        const otherPreferred = protectedSet.has(other.guid) ||
+          other.seen > entry.seen ||
+          (other.seen === entry.seen && (
+            other.latestAt > entry.latestAt ||
+            (other.latestAt === entry.latestAt && (
+              other.publishedAt > entry.publishedAt ||
+              (other.publishedAt === entry.publishedAt && other.guid < entry.guid)
+            ))
+          ));
+        if (!otherPreferred) continue;
+        const prefix = keyPrefix(other.guid);
+        const allHit = sampleIds.every(item => Boolean(m.seen.get(prefix + (Array.isArray(item) ? item[0] : item))));
+        // Verify exact full subset in SQL so no unique unrotated historical request is ever retired.
+        if (allHit && !isSeenSubset.get(...entryLimits, prefix, suffixStart)) {
+          if (retireDevice(entry.guid)) retired.push(entry.guid);
+          break;
+        }
+      }
+    }
+    return retired;
+  }
+
   return {
-    register, retireDevice, view, importHistory, retainArchive, pruneDevices, planReprojection,
+    register, retireDevice, view, importHistory, retainArchive, pruneDevices,
+    syncManifest, dayDetailCount, dayTokens, deviceTokens, missingDetailIds, findDuplicateDevice, pruneDuplicateDevices,
+    isSyncedDevice, markDirectDevice,
+    beginDeviceFullImport, cancelDeviceFullImport, applyDeviceFullBatch, finishDeviceFullImport,
+    replaceDeviceDay, mergeDeviceDetails, mergeDeviceAliases, syncDeviceMetadata, mergeDeviceCursors,
     devices: () => [...sources.keys()],
+    deviceVersion: guid => deviceVersions.get(guid) ?? 0,
+    deviceMaxAt: guid => (validInstallationId(guid) ? (deviceMaxDetailAt.get(...range(guid))?.maxAt ?? 0) : 0),
     archiveRelays: guid => db.setting(`archiveRelays:${guid}`, {}),
     archived: () => archives.filter(guid => !db.setting(`imported:${guid}`)).map(guid => db.setting(`archive:${guid}`))
   };
@@ -952,4 +1625,957 @@ export async function readRemoteDeviceCache(root) {
     else if (validRelay(packet) && account === String(packet.accountId)) rememberRelay(relays, packet);
   }
   return { personal, relays };
+}
+
+const TRANSIENT_FS_ERRORS = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+async function retryFsOp(operation, attempts = 15) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (attempt >= attempts || !TRANSIENT_FS_ERRORS.has(error?.code)) throw error;
+      await new Promise(resolve => setTimeout(resolve, Math.min(100, 20 * (attempt + 1))));
+    }
+  }
+}
+
+async function readJsonSafe(filename, fallback) {
+  try {
+    return JSON.parse(await readFile(filename, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+async function writeJsonAtomic(filename, value) {
+  const dir = path.dirname(filename);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const tmp = path.join(dir, `.${path.basename(filename)}.tmp-${randomBytes(6).toString('hex')}`);
+  const payload = JSON.stringify(value, null, 2) + '\n';
+  try {
+    await writeFile(tmp, payload, { mode: 0o600 });
+    await retryFsOp(() => rename(tmp, filename));
+  } catch (error) {
+    await unlink(tmp).catch(() => {});
+    throw error;
+  }
+}
+
+export async function statDatabaseFile(filename) {
+  const missing = error => error?.code === 'ENOENT' ? null : Promise.reject(error);
+  const [info, wal] = await Promise.all([
+    lstat(filename, { bigint: true }).catch(missing),
+    lstat(filename + '-wal', { bigint: true }).catch(missing)
+  ]);
+  if (!info || !info.isFile()) return null;
+  const size = Number(info.size);
+  const walSize = wal?.isFile() ? Number(wal.size) : 0;
+  const mtimeNs = String(info.mtimeNs);
+  const ctimeNs = String(info.ctimeNs);
+  const walMtimeNs = wal?.isFile() ? String(wal.mtimeNs) : '0';
+  return {
+    size,
+    walSize,
+    totalSize: size + walSize,
+    mtimeMs: Number(info.mtimeNs / 1_000_000n),
+    ctimeMs: Number(info.ctimeNs / 1_000_000n),
+    walMtimeMs: wal?.isFile() ? Number(wal.mtimeNs / 1_000_000n) : 0,
+    mtimeNs,
+    ctimeNs,
+    walMtimeNs,
+    ino: String(info.ino)
+  };
+}
+
+function sameFileStats(a, b) {
+  return Boolean(a && b &&
+    a.size === b.size && a.walSize === b.walSize &&
+    a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs &&
+    a.walMtimeMs === b.walMtimeMs &&
+    a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs &&
+    a.walMtimeNs === b.walMtimeNs && a.ino === b.ino);
+}
+
+function inspectDatabaseHeader(filename) {
+  let conn;
+  try {
+    conn = openReadonlyDatabase(filename, 2000);
+    conn.exec('BEGIN');
+    const get = conn.prepare('SELECT value FROM settings WHERE key = ?');
+    const read = (key, fallback = null) => {
+      const row = get.get(key);
+      return row ? JSON.parse(row.value) : fallback;
+    };
+    const version = read('version');
+    const owner = read('primaryId');
+    const generation = read('generation');
+    const revision = read('revision', 0);
+    const syncCursor = read('syncCursor', null);
+    const complete = version === DATABASE_VERSION && validInstallationId(owner) && syncCursor === null;
+    const latestAt = complete ? (conn.prepare('SELECT MAX(at) AS maxAt FROM details').get()?.maxAt ?? 0) : 0;
+    conn.exec('COMMIT');
+    return {
+      complete,
+      owner: validInstallationId(owner) ? owner : null,
+      generation: typeof generation === 'string' && generation ? generation : null,
+      revision: Number.isSafeInteger(revision) ? revision : 0,
+      latestAt: Number.isSafeInteger(latestAt) ? latestAt : 0
+    };
+  } catch {
+    return { complete: false, owner: null, generation: null, revision: 0, latestAt: 0 };
+  } finally {
+    conn?.close();
+  }
+}
+
+export async function refreshSyncStateConfig(root) {
+  const syncDir = path.join(root, 'sync');
+  const syncEntries = await readdir(syncDir, { withFileTypes: true }).catch(() => []);
+  const tmpCutoff = Date.now() - 30_000;
+  for (const entry of syncEntries) {
+    if (!entry.isFile() || !/^\.sync-(?:state|peers)\.json\.tmp-[a-f0-9]+$/i.test(entry.name)) continue;
+    const full = path.join(syncDir, entry.name);
+    const info = await lstat(full).catch(() => null);
+    if (info && info.mtimeMs <= tmpCutoff) await unlink(full).catch(() => {});
+  }
+  const stateFile = syncStatePath(root);
+  const existing = await readJsonSafe(stateFile, null);
+  const prevFiles = existing?.files && typeof existing.files === 'object' ? existing.files : {};
+  const candidates = [];
+  const primaryFile = pluginDatabasePath(root);
+  const primaryStats = await statDatabaseFile(primaryFile);
+  if (primaryStats) candidates.push({ key: 'primary', filename: primaryFile, stats: primaryStats });
+
+  const replicasDir = path.join(root, 'sync', 'replicas');
+  const entries = await readdir(replicasDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.db')) continue;
+    const ownerId = entry.name.slice(0, -3);
+    if (!validInstallationId(ownerId)) continue;
+    const filename = path.join(replicasDir, entry.name);
+    const stats = await statDatabaseFile(filename);
+    if (stats) candidates.push({ key: 'replica:' + ownerId, filename, stats });
+  }
+  candidates.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+
+  const nextFiles = {};
+  let changed = !existing || existing.version !== 1 || Object.keys(prevFiles).length !== candidates.length;
+  for (const { key, filename, stats } of candidates) {
+    const prev = prevFiles[key];
+    // Never cache an incomplete header read: a transient lock must be re-checked on the next refresh.
+    if (prev && sameFileStats(prev, stats) && prev.complete === true) {
+      nextFiles[key] = prev;
+      continue;
+    }
+    const header = inspectDatabaseHeader(filename);
+    nextFiles[key] = { ...stats, ...header };
+    changed = true;
+  }
+  const state = {
+    version: 1,
+    updatedAt: changed ? Date.now() : (Number.isSafeInteger(existing?.updatedAt) ? existing.updatedAt : Date.now()),
+    files: nextFiles
+  };
+  if (changed && Object.keys(nextFiles).length > 0) {
+    await writeJsonAtomic(stateFile, state);
+  } else if (changed && existing) {
+    await writeJsonAtomic(stateFile, state);
+  }
+  return state;
+}
+
+export function syncStateFingerprint(state, { excludeOwner = null, includePrimary = true } = {}) {
+  const sourceFiles = state?.files && typeof state.files === 'object' ? state.files : {};
+  const filtered = {};
+  for (const key of Object.keys(sourceFiles).sort()) {
+    const entry = sourceFiles[key];
+    if (!entry || entry.complete !== true) continue;
+    if (key === 'primary' && !includePrimary) continue;
+    if (excludeOwner && (key === 'replica:' + excludeOwner || entry.owner === excludeOwner)) continue;
+    filtered[key] = {
+      owner: entry.owner ?? null,
+      generation: entry.generation ?? null,
+      revision: entry.revision ?? 0,
+      size: entry.size ?? 0,
+      walSize: entry.walSize ?? 0,
+      totalSize: entry.totalSize ?? 0,
+      mtimeMs: entry.mtimeMs ?? 0,
+      ctimeMs: entry.ctimeMs ?? 0,
+      walMtimeMs: entry.walMtimeMs ?? 0,
+      mtimeNs: entry.mtimeNs ?? '',
+      walMtimeNs: entry.walMtimeNs ?? '',
+      ino: entry.ino ?? '',
+      latestAt: entry.latestAt ?? 0
+    };
+  }
+  return { fingerprint: JSON.stringify(filtered), files: filtered };
+}
+
+export async function readSyncPeersConfig(root) {
+  const loaded = await readJsonSafe(syncPeersPath(root), null);
+  if (loaded?.version === 1 && loaded.peers && typeof loaded.peers === 'object') {
+    return loaded;
+  }
+  return { version: 1, updatedAt: 0, peers: {} };
+}
+
+export async function saveSyncPeersConfig(root, config) {
+  const next = {
+    version: 1,
+    updatedAt: Date.now(),
+    peers: config?.peers && typeof config.peers === 'object' ? config.peers : {}
+  };
+  await writeJsonAtomic(syncPeersPath(root), next);
+  return next;
+}
+
+function requestIdHash(text) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+// Per device, per day: request count, an order-independent hash of the request IDs, detail count, newest
+// request time and rollup rows. Device totals let a peer skip unchanged devices before asking for days.
+export function readConnectionSyncManifest(connection, { guids = null, includeDays = true } = {}) {
+  const get = connection.prepare('SELECT value FROM settings WHERE key = ?');
+  const read = (key, fallback = null) => {
+    const row = get.get(key);
+    return row ? JSON.parse(row.value) : fallback;
+  };
+  if (read('version') !== DATABASE_VERSION) return null;
+  if (read('syncCursor', null) !== null) return null;
+  const owner = read('primaryId');
+  const generation = read('generation');
+  const revision = read('revision', 0);
+  const sourcesMap = read('sources', {});
+  const wanted = Array.isArray(guids) ? new Set(guids) : null;
+  const seenQuery = connection.prepare('SELECT id, day FROM seen WHERE id>=? AND id<?');
+  const detailQuery = includeDays
+    ? connection.prepare('SELECT day, COUNT(*) AS n, MAX(at) AS maxAt FROM details WHERE id>=? AND id<? GROUP BY day')
+    : connection.prepare('SELECT MAX(at) AS maxAt FROM details WHERE id>=? AND id<?');
+  const bucketQuery = includeDays
+    ? connection.prepare('SELECT day, counters FROM buckets WHERE kind=0 AND project>=? AND project<?')
+    : connection.prepare('SELECT counters FROM buckets WHERE kind=0 AND project>=? AND project<?');
+  const sampleFirstQuery = connection.prepare("SELECT s.id, d.at FROM seen AS s LEFT JOIN details AS d ON d.id = s.id WHERE s.id>=? AND s.id<? AND substr(s.day,-1)<>'~' ORDER BY s.id ASC LIMIT 16");
+  const sampleLastQuery = connection.prepare("SELECT s.id, d.at FROM seen AS s LEFT JOIN details AS d ON d.id = s.id WHERE s.id>=? AND s.id<? AND substr(s.day,-1)<>'~' ORDER BY s.id DESC LIMIT 16");
+  const devices = {};
+  let overallLatestAt = 0;
+  for (const [guid, source] of Object.entries(sourcesMap ?? {})) {
+    if (!validInstallationId(guid) || !source || typeof source.platform !== 'string') continue;
+    if (wanted && !wanted.has(guid)) continue;
+    const lo = keyPrefix(guid), hi = guid + '\x20';
+    const days = includeDays ? {} : null;
+    const ensureDay = includeDays ? (d => (days[d] ??= { seen: 0, hash: 0, details: 0, maxAt: 0, buckets: 0, tokens: 0 })) : null;
+    let seenTotal = 0, hashTotal = 0, bucketTotal = 0, tokenTotal = 0;
+    for (const row of seenQuery.iterate(lo, hi)) {
+      if (row.day.endsWith('~')) continue;
+      const h = requestIdHash(row.id);
+      if (includeDays) {
+        const entry = ensureDay(row.day);
+        entry.seen++;
+        entry.hash = (entry.hash + h) >>> 0;
+      }
+      seenTotal++;
+      hashTotal = (hashTotal + h) >>> 0;
+    }
+    let deviceLatestAt = 0;
+    if (includeDays) {
+      for (const row of detailQuery.all(lo, hi)) {
+        const entry = ensureDay(row.day);
+        entry.details = row.n;
+        entry.maxAt = row.maxAt ?? 0;
+        if (entry.maxAt > deviceLatestAt) deviceLatestAt = entry.maxAt;
+      }
+    } else {
+      deviceLatestAt = detailQuery.get(lo, hi)?.maxAt ?? 0;
+    }
+    for (const row of bucketQuery.iterate(lo, hi)) {
+      bucketTotal++;
+      let rowTokens = 0;
+      try { rowTokens = usageCounterTokens(JSON.parse(row.counters)); } catch {}
+      if (includeDays) {
+        const entry = ensureDay(row.day);
+        entry.buckets++;
+        entry.tokens += rowTokens;
+      }
+      tokenTotal += rowTokens;
+    }
+    if (deviceLatestAt > overallLatestAt) overallLatestAt = deviceLatestAt;
+    const sampleMap = new Map();
+    for (const row of sampleFirstQuery.all(lo, hi)) sampleMap.set(row.id.slice(lo.length), row.at ?? null);
+    for (const row of sampleLastQuery.all(lo, hi)) sampleMap.set(row.id.slice(lo.length), row.at ?? null);
+    devices[guid] = {
+      guid,
+      platform: source.platform,
+      timeZone: source.timeZone,
+      publishedAt: read('published:' + guid, 0) || 0,
+      accountId: read('account:' + guid, null),
+      latestAt: deviceLatestAt,
+      seen: seenTotal,
+      hash: hashTotal,
+      buckets: bucketTotal,
+      tokens: tokenTotal,
+      sampleIds: [...sampleMap.entries()],
+      ...(includeDays ? { days } : {})
+    };
+  }
+  return {
+    owner: validInstallationId(owner) ? owner : null,
+    generation: typeof generation === 'string' && generation ? generation : null,
+    revision: Number.isSafeInteger(revision) ? revision : 0,
+    latestAt: overallLatestAt,
+    devices
+  };
+}
+
+export function readDatabaseSyncManifest(filename, options) {
+  let conn;
+  try {
+    conn = openReadonlyDatabase(filename, 5000);
+    conn.exec('BEGIN');
+    const manifest = readConnectionSyncManifest(conn, options);
+    conn.exec('COMMIT');
+    return manifest;
+  } catch {
+    return null;
+  } finally {
+    conn?.close();
+  }
+}
+
+// Strict partial order on two parsed copies of the same request: prevents older parsers from downgrading
+// richer local records and guarantees two machines can never ping-pong updates back and forth.
+function recordRichness(record) {
+  return (record.model ? 8 : 0) +
+    (record.durationMs != null ? 4 : 0) +
+    (record.firstTokenMs != null ? 2 : 0) +
+    (record.cwd ? 1 : 0);
+}
+
+function shouldReplaceRecord(prior, incoming) {
+  if (!prior) return true;
+  if (incoming.dataSource === 'claude_desktop_ledger' && prior.dataSource === 'claude_desktop_audit') return false;
+  if (incoming.dataSource === 'claude_desktop_audit' && prior.dataSource === 'claude_desktop_ledger') return true;
+  const priorTokens = requestTokens(prior);
+  const incomingTokens = requestTokens(incoming);
+  if (incomingTokens !== priorTokens) return incomingTokens > priorTokens;
+  if ((incoming.outputTokens ?? 0) !== (prior.outputTokens ?? 0)) {
+    return (incoming.outputTokens ?? 0) > (prior.outputTokens ?? 0);
+  }
+  const priorSpeed = Number.isFinite(prior.tokensPerSecond) && prior.tokensPerSecond > 0;
+  const incomingSpeed = Number.isFinite(incoming.tokensPerSecond) && incoming.tokensPerSecond > 0;
+  if (priorSpeed !== incomingSpeed) return incomingSpeed;
+  if (priorSpeed && incomingSpeed && Boolean(prior.isEstimatedSpeed) !== Boolean(incoming.isEstimatedSpeed)) {
+    return !incoming.isEstimatedSpeed;
+  }
+  return recordRichness(incoming) > recordRichness(prior);
+}
+
+// Device-level pass over two digests: which remote devices are missing locally (full import) and which differ
+// from local (fetch their days). Only an exact match or our own echoed device is skipped.
+export function selectSyncDevices(localDevices = {}, remoteDevices = {}, { localGuid = null, allowLocal = true, findDuplicateDevice } = {}) {
+  const full = [], days = [];
+  for (const [guid, remote] of Object.entries(remoteDevices ?? {})) {
+    if (!validInstallationId(guid) || !remote || !(remote.seen > 0 || remote.buckets > 0)) continue;
+    const local = localDevices[guid];
+    if (!local) {
+      if (findDuplicateDevice?.(remote)) continue;
+      full.push({
+        guid, mode: 'full',
+        metadata: { platform: remote.platform, timeZone: remote.timeZone, publishedAt: remote.publishedAt || 0, accountId: remote.accountId ?? null }
+      });
+      continue;
+    }
+    // This machine is the source of its own requests; only a rebuilt local database pulls them back.
+    if (guid === localGuid && !allowLocal) continue;
+    const exactMatch = remote.seen === local.seen &&
+      (remote.hash ?? 0) === (local.hash ?? 0) &&
+      remote.buckets === local.buckets &&
+      (remote.tokens ?? 0) === (local.tokens ?? 0) &&
+      remote.latestAt === local.latestAt;
+    if (!exactMatch) days.push(guid);
+  }
+  return { full, days };
+}
+
+export function planDeviceSync(localDevices = {}, remoteDevices = {}, { findDuplicateDevice, now = Date.now() } = {}) {
+  const plans = [];
+  for (const [guid, remote] of Object.entries(remoteDevices ?? {})) {
+    if (!validInstallationId(guid) || !remote) continue;
+    const remoteDays = remote.days && typeof remote.days === 'object' ? remote.days : {};
+    const dayKeys = Object.keys(remoteDays).sort();
+    const hasAnyData = dayKeys.some(d => {
+      const r = remoteDays[d];
+      return r && (r.seen > 0 || r.details > 0 || r.buckets > 0);
+    });
+    if (!hasAnyData) continue;
+    const metadata = {
+      platform: remote.platform,
+      timeZone: remote.timeZone,
+      publishedAt: remote.publishedAt || 0,
+      accountId: remote.accountId ?? null
+    };
+    const local = localDevices[guid];
+    if (!local) {
+      if (findDuplicateDevice?.(remote)) continue;
+      plans.push({ guid, mode: 'full', metadata });
+      continue;
+    }
+    const localDays = local.days && typeof local.days === 'object' ? local.days : {};
+    const replaceDays = [];
+    const detailSlices = [];
+    const sameZone = remote.timeZone === local.timeZone;
+    const remoteDeviceTokensDiff = (remote.tokens ?? 0) !== (local.tokens ?? 0);
+    let calendar;
+    try { calendar = calendarFor(local.timeZone || remote.timeZone); } catch { calendar = calendarFor(); }
+    // Match the local pruning windows so pruned rows are never pulled back in.
+    const retentionFirstDay = calendar.dayAgo(now, RETENTION_DAYS - 1);
+    const detailFirstDay = calendar.dayAgo(now, DETAIL_DAYS - 1);
+    for (const day of dayKeys) {
+      if (day < retentionFirstDay) continue;
+      const r = remoteDays[day];
+      if (!r) continue;
+      const l = localDays[day] ?? { seen: 0, hash: 0, details: 0, maxAt: 0, buckets: 0, tokens: 0 };
+      const localEmpty = l.seen === 0 && l.details === 0 && l.buckets === 0;
+      const remoteHasAny = r.seen > 0 || r.details > 0 || r.buckets > 0;
+      if (!remoteHasAny) continue;
+      if (localEmpty) {
+        if (r.details > 0 && r.details >= r.seen) {
+          detailSlices.push({
+            day, afterAt: 0, expectedDetails: r.details, expectedTokens: r.tokens ?? 0,
+            diffIds: true, sameZone
+          });
+        } else if (sameZone) {
+          replaceDays.push(day);
+        } else if (r.details > 0) {
+          detailSlices.push({
+            day, afterAt: 0, expectedDetails: r.details, expectedTokens: r.tokens ?? 0,
+            diffIds: true, sameZone: false
+          });
+        }
+        continue;
+      }
+      if (day < detailFirstDay) {
+        // Older days keep only rollups locally: replace when the remote day is a superset, never re-add details.
+        if (sameZone && r.seen > l.seen) replaceDays.push(day);
+        continue;
+      }
+      const sameRequests = r.seen === l.seen && (r.hash ?? 0) === (l.hash ?? 0);
+      const dayTokensHigher = (r.tokens ?? 0) > (l.tokens ?? 0);
+      if (sameZone) {
+        if (sameRequests && r.details <= l.details && r.maxAt <= l.maxAt && !dayTokensHigher) continue;
+        if (r.details > 0) {
+          if (!sameRequests || r.details > l.details) {
+            // Diff request IDs first so normal incremental growth transfers only new IDs (O(delta)),
+            // falling back to a full day scan only if day tokens remain below expectedTokens afterward.
+            detailSlices.push({
+              day,
+              afterAt: r.maxAt > l.maxAt && l.maxAt > 0 ? l.maxAt : 0,
+              expectedDetails: r.details,
+              expectedTokens: r.tokens ?? 0,
+              diffIds: true,
+              sameZone: true
+            });
+            if (r.details < r.seen && r.seen > l.seen) replaceDays.push(day);
+          } else {
+            detailSlices.push({
+              day,
+              afterAt: dayTokensHigher ? 0 : l.maxAt,
+              expectedDetails: r.details,
+              expectedTokens: r.tokens ?? 0,
+              diffIds: false,
+              sameZone: true
+            });
+          }
+        } else if (r.seen > l.seen) {
+          replaceDays.push(day);
+        }
+      } else {
+        // Across different timezones, skip days with identical IDs and equal day tokens; only scan differing days
+        // by ID first, and refresh existing details only if device-level token totals still disagree afterward.
+        if (sameRequests && (r.tokens ?? 0) === (l.tokens ?? 0) && r.details <= l.details && r.maxAt <= l.maxAt) continue;
+        if (r.details > 0 && (!sameRequests || r.details > l.details || r.maxAt > l.maxAt || remoteDeviceTokensDiff)) {
+          detailSlices.push({
+            day,
+            afterAt: r.maxAt > l.maxAt && l.maxAt > 0 ? l.maxAt : 0,
+            expectedDetails: r.details,
+            expectedTokens: r.tokens ?? 0,
+            diffIds: true,
+            sameZone: false
+          });
+        }
+      }
+    }
+    if (replaceDays.length || detailSlices.length) {
+      plans.push({
+        guid, mode: 'incremental', replaceDays, detailSlices, metadata,
+        sameZone, remoteTokens: remote.tokens ?? 0, checkMixedZoneTokens: !sameZone && remoteDeviceTokensDiff
+      });
+    }
+  }
+  return plans;
+}
+
+export function exportConnectionDeviceBatch(conn, {
+  guid, kind, day = null, afterAt = 0, ids = null, cursor = null, limit = 500, maxBytes = MAX_SYNC_BATCH_BYTES
+}) {
+  if (!validInstallationId(guid)) throw new Error('Invalid device GUID');
+  const safeLimit = Math.max(1, Math.min(MAX_EXPORT_LIMIT, Math.trunc(Number(limit) || MAX_EXPORT_LIMIT)));
+  const safeMaxBytes = Math.max(4096, Math.min(4 * 1024 * 1024, Math.trunc(Number(maxBytes) || MAX_SYNC_BATCH_BYTES)));
+  const lo = keyPrefix(guid), hi = guid + '\x20';
+  const validBucketCursor = value => Array.isArray(value) && value.length === 6 &&
+    Number.isSafeInteger(value[0]) && typeof value[1] === 'string' && Number.isSafeInteger(value[2]) &&
+    typeof value[3] === 'string' && typeof value[4] === 'string' && typeof value[5] === 'string';
+  const validStringCursor = value => typeof value === 'string';
+  let fetched = [];
+  let rowFn, cursorFn;
+  let hasMoreIds = false, lastIdChunkEnd = null;
+  if (kind === 'full_buckets') {
+    if (cursor !== null && !validBucketCursor(cursor)) throw new Error('Invalid bucket cursor');
+    fetched = cursor === null
+      ? conn.prepare('SELECT kind, day, at, project, provider, model, counters FROM buckets WHERE project>=? AND project<? ORDER BY kind, day, at, project, provider, model LIMIT ?').all(lo, hi, safeLimit)
+      : conn.prepare('SELECT kind, day, at, project, provider, model, counters FROM buckets WHERE project>=? AND project<? AND (kind, day, at, project, provider, model) > (?, ?, ?, ?, ?, ?) ORDER BY kind, day, at, project, provider, model LIMIT ?').all(lo, hi, ...cursor, safeLimit);
+    rowFn = r => [r.kind, r.day, r.at, r.project, r.provider, r.model, r.counters];
+    cursorFn = r => [r.kind, r.day, r.at, r.project, r.provider, r.model];
+  } else if (kind === 'full_seen') {
+    if (cursor !== null && !validStringCursor(cursor)) throw new Error('Invalid sync cursor');
+    fetched = cursor === null
+      ? conn.prepare('SELECT id, day FROM seen WHERE id>=? AND id<? ORDER BY id LIMIT ?').all(lo, hi, safeLimit)
+      : conn.prepare('SELECT id, day FROM seen WHERE id>=? AND id<? AND id>? ORDER BY id LIMIT ?').all(lo, hi, cursor, safeLimit);
+    rowFn = r => [r.id, r.day];
+    cursorFn = r => r.id;
+  } else if (kind === 'full_details') {
+    if (cursor !== null && !validStringCursor(cursor)) throw new Error('Invalid sync cursor');
+    fetched = cursor === null
+      ? conn.prepare('SELECT id, day, at, record FROM details WHERE id>=? AND id<? ORDER BY id LIMIT ?').all(lo, hi, safeLimit)
+      : conn.prepare('SELECT id, day, at, record FROM details WHERE id>=? AND id<? AND id>? ORDER BY id LIMIT ?').all(lo, hi, cursor, safeLimit);
+    rowFn = r => [r.id, r.day, r.at, r.record];
+    cursorFn = r => r.id;
+  } else if (kind === 'scan_progress') {
+    if (cursor !== null && !validStringCursor(cursor)) throw new Error('Invalid sync cursor');
+    fetched = cursor === null
+      ? conn.prepare('SELECT source, stamp, scanned_at FROM scan_progress WHERE source>=? AND source<? ORDER BY source LIMIT ?').all(lo, hi, safeLimit)
+      : conn.prepare('SELECT source, stamp, scanned_at FROM scan_progress WHERE source>=? AND source<? AND source>? ORDER BY source LIMIT ?').all(lo, hi, cursor, safeLimit);
+    rowFn = r => [r.source, r.stamp, r.scanned_at];
+    cursorFn = r => r.source;
+  } else if (kind === 'day_buckets') {
+    if (typeof day !== 'string' || !day) throw new Error('Invalid sync day');
+    if (cursor !== null && !validBucketCursor(cursor)) throw new Error('Invalid bucket cursor');
+    fetched = cursor === null
+      ? conn.prepare('SELECT kind, day, at, project, provider, model, counters FROM buckets WHERE kind IN (0, 1) AND day=? AND project>=? AND project<? ORDER BY kind, day, at, project, provider, model LIMIT ?').all(day, lo, hi, safeLimit)
+      : conn.prepare('SELECT kind, day, at, project, provider, model, counters FROM buckets WHERE kind IN (0, 1) AND day=? AND project>=? AND project<? AND (kind, day, at, project, provider, model) > (?, ?, ?, ?, ?, ?) ORDER BY kind, day, at, project, provider, model LIMIT ?').all(day, lo, hi, ...cursor, safeLimit);
+    rowFn = r => [r.kind, r.day, r.at, r.project, r.provider, r.model, r.counters];
+    cursorFn = r => [r.kind, r.day, r.at, r.project, r.provider, r.model];
+  } else if (kind === 'day_seen') {
+    if (typeof day !== 'string' || !day) throw new Error('Invalid sync day');
+    if (cursor !== null && !validStringCursor(cursor)) throw new Error('Invalid sync cursor');
+    fetched = cursor === null
+      ? conn.prepare('SELECT id, day FROM seen WHERE (day=? OR day=?) AND id>=? AND id<? ORDER BY id LIMIT ?').all(day, day + '~', lo, hi, safeLimit)
+      : conn.prepare('SELECT id, day FROM seen WHERE (day=? OR day=?) AND id>=? AND id<? AND id>? ORDER BY id LIMIT ?').all(day, day + '~', lo, hi, cursor, safeLimit);
+    rowFn = r => [r.id, r.day];
+    cursorFn = r => r.id;
+  } else if (kind === 'day_details') {
+    if (typeof day !== 'string' || !day) throw new Error('Invalid sync day');
+    if (cursor !== null && !validStringCursor(cursor)) throw new Error('Invalid sync cursor');
+    const minAt = Number.isSafeInteger(afterAt) && afterAt > 0 ? afterAt : 0;
+    fetched = cursor === null
+      ? conn.prepare('SELECT id, day, at, record FROM details WHERE day=? AND at>=? AND id>=? AND id<? ORDER BY id LIMIT ?').all(day, minAt, lo, hi, safeLimit)
+      : conn.prepare('SELECT id, day, at, record FROM details WHERE day=? AND at>=? AND id>=? AND id<? AND id>? ORDER BY id LIMIT ?').all(day, minAt, lo, hi, cursor, safeLimit);
+    rowFn = r => [r.id, r.day, r.at, r.record];
+    cursorFn = r => r.id;
+  } else if (kind === 'day_details_by_ids') {
+    if (cursor !== null && !validStringCursor(cursor)) throw new Error('Invalid sync cursor');
+    if (Array.isArray(ids) && ids.length > MAX_EXPORT_IDS) throw new Error('Too many requested IDs');
+    const wanted = Array.isArray(ids)
+      ? [...new Set(ids.filter(id => typeof id === 'string' && id.startsWith(lo) && id < hi))].sort()
+      : [];
+    const remaining = cursor === null ? wanted : wanted.filter(id => id > cursor);
+    const chunk = remaining.slice(0, safeLimit);
+    hasMoreIds = remaining.length > chunk.length;
+    lastIdChunkEnd = chunk.length ? chunk[chunk.length - 1] : cursor;
+    if (chunk.length) {
+      const placeholders = chunk.map(() => '?').join(',');
+      fetched = conn.prepare(`SELECT id, day, at, record FROM details WHERE id IN (${placeholders}) ORDER BY id`).all(...chunk);
+    }
+    rowFn = r => [r.id, r.day, r.at, r.record];
+    cursorFn = r => r.id;
+  } else {
+    throw new Error('Unknown sync export kind');
+  }
+  const rows = [];
+  let bytes = 0, last = null, truncated = false;
+  for (const item of fetched) {
+    const tuple = rowFn(item);
+    const size = JSON.stringify(tuple).length;
+    if (rows.length && bytes + size > safeMaxBytes) {
+      truncated = true;
+      break;
+    }
+    rows.push(tuple);
+    bytes += size;
+    last = item;
+  }
+  if (kind === 'day_details_by_ids') {
+    const nextCursor = truncated ? (last ? cursorFn(last) : cursor) : lastIdChunkEnd;
+    return { rows, nextCursor, done: !truncated && !hasMoreIds };
+  }
+  return { rows, nextCursor: last ? cursorFn(last) : cursor, done: !truncated && fetched.length < safeLimit };
+}
+
+export function exportDatabaseDeviceBatch(filename, options) {
+  const conn = openReadonlyDatabase(filename, 5000);
+  try {
+    conn.exec('BEGIN');
+    const get = conn.prepare('SELECT value FROM settings WHERE key = ?');
+    const version = JSON.parse(get.get('version')?.value ?? 'null');
+    const syncCursor = JSON.parse(get.get('syncCursor')?.value ?? 'null');
+    if (version !== DATABASE_VERSION || syncCursor !== null) {
+      throw new Error('Source database temporarily unavailable');
+    }
+    const result = exportConnectionDeviceBatch(conn, options);
+    conn.exec('COMMIT');
+    return result;
+  } finally {
+    try { if (conn.isTransaction) conn.exec('COMMIT'); } catch {}
+    conn.close();
+  }
+}
+
+export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, generation, batchSize = 500, maxDurationMs = 0 } = {}) {
+  let changed = false, devicesMerged = 0, rowsApplied = 0, partial = false;
+  const startedAt = maxDurationMs > 0 ? performance.now() : 0;
+  const overBudget = () => maxDurationMs > 0 && (devicesMerged > 0 || rowsApplied > 0) && (performance.now() - startedAt) >= maxDurationMs;
+
+  async function readAllBatches(request) {
+    const all = [];
+    let cursor = null;
+    while (true) {
+      const { rows, nextCursor, done } = await fetchBatch({ ...request, cursor, limit: batchSize });
+      if (rows?.length) all.push(...rows);
+      if (done) break;
+      cursor = nextCursor;
+    }
+    return all;
+  }
+
+  for (const plan of plans) {
+    if (overBudget()) {
+      partial = true;
+      break;
+    }
+    if (plan.mode === 'full') {
+      if (!db.beginDeviceFullImport(plan.guid, generation)) continue;
+      try {
+        for (const [kind, table] of [
+          ['full_buckets', 'buckets'],
+          ['full_seen', 'seen'],
+          ['full_details', 'details'],
+          ['scan_progress', 'scan_progress']
+        ]) {
+          let cursor = null;
+          while (true) {
+            const { rows, nextCursor, done } = await fetchBatch({ guid: plan.guid, kind, cursor, limit: batchSize });
+            if (rows?.length) {
+              rowsApplied += db.applyDeviceFullBatch(plan.guid, table, rows, plan.metadata.platform, generation);
+            }
+            if (done) break;
+            cursor = nextCursor;
+          }
+        }
+        if (db.finishDeviceFullImport(plan.guid, plan.metadata, generation)) {
+          changed = true;
+          devicesMerged++;
+        }
+      } finally {
+        db.cancelDeviceFullImport(plan.guid);
+      }
+      continue;
+    }
+
+    let deviceChanged = false;
+    let retiredMidPlan = false;
+    let planPartial = false;
+    const replacedDays = new Set();
+    const fetchDayDetails = async (day, afterAt) => {
+      let appliedTotal = 0;
+      let cursor = null;
+      while (true) {
+        const { rows, nextCursor, done } = await fetchBatch({
+          guid: plan.guid, kind: 'day_details', day, afterAt, cursor, limit: batchSize
+        });
+        if (rows?.length) {
+          if (!db.view(plan.guid)) { retiredMidPlan = true; return appliedTotal; }
+          const { applied } = db.mergeDeviceDetails(plan.guid, rows, plan.metadata, generation, { requireRegistered: true });
+          appliedTotal += applied;
+        }
+        if (done) break;
+        cursor = nextCursor;
+      }
+      return appliedTotal;
+    };
+    for (const day of plan.replaceDays ?? []) {
+      if (overBudget()) { planPartial = true; break; }
+      if (!db.view(plan.guid)) { retiredMidPlan = true; break; }
+      const [buckets, seen, details] = await Promise.all([
+        readAllBatches({ guid: plan.guid, kind: 'day_buckets', day }),
+        readAllBatches({ guid: plan.guid, kind: 'day_seen', day }),
+        readAllBatches({ guid: plan.guid, kind: 'day_details', day, afterAt: 0 })
+      ]);
+      if (!db.view(plan.guid)) { retiredMidPlan = true; break; }
+      const count = db.replaceDeviceDay(plan.guid, day, { buckets, seen, details }, plan.metadata, generation, { requireRegistered: true });
+      if (count > 0) {
+        rowsApplied += count;
+        deviceChanged = true;
+        replacedDays.add(day);
+      }
+    }
+    const mixedZoneDaysToCheck = [];
+    for (const slice of plan.detailSlices ?? []) {
+      if (planPartial || overBudget()) { planPartial = true; break; }
+      if (retiredMidPlan || !db.view(plan.guid)) { retiredMidPlan = true; break; }
+      if (replacedDays.has(slice.day)) continue;
+      let sliceApplied = 0;
+      if (slice.diffIds) {
+        const seenRows = await readAllBatches({ guid: plan.guid, kind: 'day_seen', day: slice.day });
+        if (!db.view(plan.guid)) { retiredMidPlan = true; break; }
+        const remoteIds = [];
+        const aliasRows = [];
+        for (const row of seenRows) {
+          if (!Array.isArray(row) || typeof row[0] !== 'string') continue;
+          if (String(row[1] ?? '').endsWith('~')) aliasRows.push(row);
+          else remoteIds.push(row[0]);
+        }
+        if (aliasRows.length) {
+          sliceApplied += db.mergeDeviceAliases(plan.guid, aliasRows, generation);
+        }
+        const missing = db.missingDetailIds(plan.guid, remoteIds);
+        if (missing.length) {
+          const idChunkSize = Math.max(1, Math.min(batchSize, MAX_EXPORT_LIMIT));
+          for (let offset = 0; offset < missing.length; offset += idChunkSize) {
+            const chunk = missing.slice(offset, offset + idChunkSize);
+            let cursor = null;
+            while (true) {
+              const { rows, nextCursor, done } = await fetchBatch({
+                guid: plan.guid, kind: 'day_details_by_ids', day: slice.day, ids: chunk, cursor, limit: idChunkSize
+              });
+              if (rows?.length) {
+                if (!db.view(plan.guid)) { retiredMidPlan = true; break; }
+                const { applied } = db.mergeDeviceDetails(plan.guid, rows, plan.metadata, generation, { requireRegistered: true });
+                sliceApplied += applied;
+              }
+              if (done) break;
+              cursor = nextCursor;
+            }
+            if (retiredMidPlan) break;
+          }
+        }
+        if (retiredMidPlan) break;
+        if (slice.afterAt > 0) {
+          sliceApplied += await fetchDayDetails(slice.day, slice.afterAt);
+          if (retiredMidPlan) break;
+        }
+        // Only fall back to scanning all details of the day if same-zone day tokens still lag behind
+        // after merging missing IDs (an in-place streaming completion or audit upgrade on an earlier ID).
+        if (slice.sameZone !== false && (slice.expectedTokens ?? 0) > 0 &&
+            db.dayTokens(plan.guid, slice.day) < slice.expectedTokens) {
+          sliceApplied += await fetchDayDetails(slice.day, 0);
+        } else if (slice.sameZone === false) {
+          mixedZoneDaysToCheck.push(slice.day);
+        }
+      } else {
+        sliceApplied += await fetchDayDetails(slice.day, slice.afterAt);
+        if (!retiredMidPlan && slice.afterAt > 0 && db.dayDetailCount(plan.guid, slice.day) < slice.expectedDetails) {
+          sliceApplied += await fetchDayDetails(slice.day, 0);
+        }
+      }
+      if (sliceApplied > 0) {
+        rowsApplied += sliceApplied;
+        deviceChanged = true;
+      }
+    }
+    // Across different timezones, only scan full details for in-place token upgrades if device-level
+    // totals still disagree AFTER all missing IDs have been merged.
+    if (!retiredMidPlan && !planPartial && plan.checkMixedZoneTokens && mixedZoneDaysToCheck.length &&
+        db.view(plan.guid) && db.deviceTokens(plan.guid) !== plan.remoteTokens) {
+      for (const day of mixedZoneDaysToCheck) {
+        if (overBudget()) { planPartial = true; break; }
+        if (retiredMidPlan || !db.view(plan.guid)) { retiredMidPlan = true; break; }
+        const applied = await fetchDayDetails(day, 0);
+        if (applied > 0) {
+          rowsApplied += applied;
+          deviceChanged = true;
+        }
+      }
+    }
+    if (!retiredMidPlan && deviceChanged && db.view(plan.guid)) {
+      if (!planPartial) {
+        const cursors = await readAllBatches({ guid: plan.guid, kind: 'scan_progress' });
+        if (cursors.length && db.view(plan.guid)) {
+          const preserveExisting = plan.guid === localGuid || !db.isSyncedDevice(plan.guid);
+          db.mergeDeviceCursors(plan.guid, cursors, { preserveExisting }, generation);
+        }
+      }
+      changed = true;
+      devicesMerged++;
+    }
+    if (planPartial) {
+      partial = true;
+      break;
+    }
+  }
+  return { changed, devicesMerged, rowsApplied, partial };
+}
+
+// Merges into one database run one at a time: two concurrent imports of the same device would interleave
+// rows from different snapshots and leave rollups out of step with requests.
+const mergeQueues = new WeakMap();
+export function serializedMerge(db, operation) {
+  const job = (mergeQueues.get(db) ?? Promise.resolve()).then(operation);
+  mergeQueues.set(db, job.catch(() => {}));
+  return job;
+}
+
+export async function whenMergesIdle(db) {
+  while (true) {
+    const pending = mergeQueues.get(db);
+    if (!pending) return;
+    await pending;
+    if (mergeQueues.get(db) === pending) return;
+  }
+}
+
+// One source (a peer's primary or replica): compare device digests, fetch days only for devices that may
+// hold more, plan per day, then apply. Shared by local replica files and remote SSH peers.
+export function syncFromSource(db, source, options = {}) {
+  return serializedMerge(db, () => syncFromSourceNow(db, source, options));
+}
+
+async function syncFromSourceNow(db, source, {
+  fetchDeviceDays, fetchBatch, beginSnapshot = null, endSnapshot = null,
+  localGuid = null, allowLocal = true, directGuids = null, generation, batchSize = 500, maxDurationMs = 0, now = Date.now()
+} = {}) {
+  const startedAt = maxDurationMs > 0 ? performance.now() : 0;
+  const findDuplicateDevice = remote => db.findDuplicateDevice(remote);
+  const localDigest = db.syncManifest({ includeDays: false });
+  const localDevices = localDigest?.devices ?? {};
+  const remoteDevices = source?.devices ?? {};
+  let metadataChanged = false;
+  for (const [guid, remote] of Object.entries(remoteDevices)) {
+    const local = localDevices[guid];
+    if (!local || (guid === localGuid && !allowLocal)) continue;
+    if (Number.isSafeInteger(remote?.accountId) && remote.accountId > 0 && remote.accountId !== local.accountId &&
+        (!local.accountId || (remote.publishedAt ?? 0) >= (local.publishedAt ?? 0))) {
+      if (db.syncDeviceMetadata(guid, { publishedAt: remote.publishedAt || 0, accountId: remote.accountId }, generation)) {
+        metadataChanged = true;
+      }
+    }
+  }
+  const { full, days } = selectSyncDevices(localDevices, remoteDevices, { localGuid, allowLocal, findDuplicateDevice });
+  if (!full.length && !days.length) {
+    return { changed: metadataChanged, devicesMerged: 0, rowsApplied: 0, devicesChecked: 0, partial: false };
+  }
+  const snap = beginSnapshot ? await beginSnapshot() : null;
+  const snapshotId = typeof snap === 'string' ? snap : (snap?.snapshotId ?? null);
+  const snapshotDevices = snap && typeof snap === 'object' ? (snap.devices ?? null) : null;
+  try {
+    const plans = [];
+    const daysToCheck = [...days];
+    const daySet = new Set(daysToCheck);
+    for (const plan of full) {
+      if (db.view(plan.guid)) {
+        // Device became registered while awaiting beginSnapshot; merge incrementally instead of dropping it.
+        if (!daySet.has(plan.guid)) {
+          daysToCheck.push(plan.guid);
+          daySet.add(plan.guid);
+        }
+        continue;
+      }
+      if (snapshotDevices) {
+        const fresh = snapshotDevices[plan.guid];
+        if (!fresh || !(fresh.seen > 0 || fresh.buckets > 0)) continue;
+        plans.push({
+          ...plan,
+          metadata: {
+            platform: fresh.platform,
+            timeZone: fresh.timeZone,
+            publishedAt: fresh.publishedAt || 0,
+            accountId: fresh.accountId ?? null
+          }
+        });
+      } else {
+        plans.push(plan);
+      }
+    }
+    let partialDays = false;
+    for (const guid of daysToCheck) {
+      if (maxDurationMs > 0 && plans.length > 0 && (performance.now() - startedAt) >= maxDurationMs) {
+        partialDays = true;
+        break;
+      }
+      const remoteDevice = await fetchDeviceDays(guid, snapshotId);
+      if (!remoteDevice?.days) continue;
+      const localDevice = db.syncManifest({ guids: [guid] })?.devices?.[guid];
+      // If the device was retired while awaiting the snapshot/days fetch, skip instead of resurrecting it.
+      if (!localDevice) continue;
+      plans.push(...planDeviceSync({ [guid]: localDevice }, { [guid]: remoteDevice }, { findDuplicateDevice, now }));
+    }
+    if (!plans.length) return { changed: metadataChanged, devicesMerged: 0, rowsApplied: 0, devicesChecked: daysToCheck.length, partial: partialDays };
+    if (directGuids?.size) {
+      for (const plan of plans) {
+        if (directGuids.has(plan.guid) && plan.metadata) plan.metadata = { ...plan.metadata, direct: true };
+      }
+    }
+    const remainingMs = maxDurationMs > 0 ? Math.max(1, maxDurationMs - (performance.now() - startedAt)) : 0;
+    const batchFn = snapshotId !== null ? request => fetchBatch({ ...request, snapshotId }) : fetchBatch;
+    const result = await applyDeviceSyncPlans(db, plans, batchFn, { localGuid, generation, batchSize, maxDurationMs: remainingMs });
+    return {
+      ...result,
+      changed: result.changed || metadataChanged,
+      devicesChecked: daysToCheck.length,
+      partial: Boolean(result.partial || partialDays)
+    };
+  } finally {
+    if (snapshotId !== null && endSnapshot) await endSnapshot(snapshotId).catch(() => {});
+  }
+}
+
+const yieldEventLoop = () => new Promise(resolve => setImmediate(resolve));
+
+export function mergeFromDatabaseFile(db, filename, { localGuid, allowLocal = true, directGuids = null, generation, batchSize = 500, maxDurationMs = 0, now } = {}) {
+  // Open the source database inside serializedMerge so no file handle or read lock is held while waiting in queue.
+  return serializedMerge(db, async () => {
+    let conn;
+    try {
+      conn = openReadonlyDatabase(filename, 5000);
+      conn.exec('BEGIN');
+    } catch {
+      conn?.close();
+      throw new Error('Source database temporarily unavailable');
+    }
+    try {
+      const source = readConnectionSyncManifest(conn, { includeDays: false });
+      if (!source) throw new Error('Source database temporarily unavailable');
+      return await syncFromSourceNow(db, source, {
+        fetchDeviceDays: async guid => {
+          await yieldEventLoop();
+          const manifest = readConnectionSyncManifest(conn, { guids: [guid] });
+          if (!manifest) throw new Error('Source database temporarily unavailable');
+          return manifest.devices?.[guid] ?? null;
+        },
+        fetchBatch: async request => {
+          await yieldEventLoop();
+          return exportConnectionDeviceBatch(conn, request);
+        },
+        localGuid, allowLocal, directGuids, generation, batchSize, maxDurationMs, now
+      });
+    } finally {
+      try { if (conn.isTransaction) conn.exec('COMMIT'); } catch {}
+      conn.close();
+    }
+  });
 }

@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.6.11] - 2026-12-09
+
+### Added
+
+- Added bidirectional timestamp-based incremental SQLite sync across connected SSH hosts (`sync-state.json` and `sync-peers.json`), skipping unchanged databases and merging only missing days and requests with rollback and offline-peer protection.
+- Updated leaderboard pose thresholds and enlarged leaderboard top period stats and tab fonts.
+
+### Changed
+
+- Simplified statistics time-zone switching (`setTimeZone`) to update only the display/reporting time zone instead of rewriting stored rows across every device in SQLite; personal stats and leaderboard packets now project on the fly with per-device caching.
+
+### Fixed
+
+- Fixed a 100% CPU freeze and panel timeout caused by recreating `Intl.DateTimeFormat` instances per record, scanning 30 days of raw request details on every 3-second publish round, and scheduling the next timer before the current round finished.
+- Eliminated multi-device sync stutters caused by re-projecting unchanged cross-timezone devices every 3 seconds, running full-table duplicate device scans after every incremental merge, rebuilding discarded per-day manifest maps, and blocking the event loop during large local replica merges; added per-tick sync time budgets so large transfers catch up smoothly across 3-second ticks.
+
 ## [1.6.10] - 2026-12-08
 
 ### Changed
