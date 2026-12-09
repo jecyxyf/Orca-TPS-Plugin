@@ -115,16 +115,45 @@ const add = (map, key, amount) => map.set(key, (map.get(key) ?? 0) + amount);
 const MAX_SAMPLE_PAYLOAD_BYTES = 420 * 1024;
 
 export function makeLeaderboardPacket(db, accountId, publishedAt) {
-  const hourTotals = new Map(), daily = new Map(), samples = [];
-  const firstHour = hourStart(publishedAt) - 720 * HOUR_MS;
+  const calendar = db.calendar;
+  const currentHour = hourStart(publishedAt);
+  const firstHour = currentHour - 720 * HOUR_MS;
   const recentFrom = publishedAt - SPEED_SAMPLE_WINDOW_MS;
+  const hourTotals = new Map(), daily = new Map(), samples = [];
   let sampleBytes = 2;
-  for (const row of db.details(firstHour)) {
+  let usedBuckets = false;
+
+  if (typeof db.buckets === 'function' && isHourStart(calendar.hour(publishedAt))) {
+    const oldestDay = calendar.day(firstHour);
+    const bucketRows = db.buckets(1, oldestDay);
+    let integral = true;
+    for (const row of bucketRows) {
+      if (row.at < firstHour || row.at >= currentHour) continue;
+      if (!isHourStart(row.at)) {
+        integral = false;
+        break;
+      }
+      const tokens = usageCounterTokens(row.counters);
+      if (!Number.isSafeInteger(tokens) || tokens < 0) continue;
+      add(hourTotals, row.at, tokens);
+      add(daily, row.day, tokens);
+    }
+    if (integral) usedBuckets = true;
+    else {
+      hourTotals.clear();
+      daily.clear();
+    }
+  }
+
+  const detailFrom = usedBuckets ? Math.min(recentFrom, currentHour) : firstHour;
+  for (const row of db.details(detailFrom)) {
     if (row.completedAt > publishedAt) continue;
-    const tokens = requestTokens(row), hour = hourStart(row.completedAt);
+    const tokens = requestTokens(row);
     if (!Number.isSafeInteger(tokens) || tokens < 0) continue;
-    add(hourTotals, hour, tokens);
-    add(daily, db.calendar.day(row.completedAt), tokens);
+    if (!usedBuckets || row.completedAt >= currentHour) {
+      add(hourTotals, hourStart(row.completedAt), tokens);
+      add(daily, calendar.day(row.completedAt), tokens);
+    }
     if (row.completedAt >= recentFrom && samples.length < MAX_RECENT_REQUESTS) {
       const id = createHash('sha256').update(JSON.stringify([row.provider, row.sessionId, row.id])).digest('hex').slice(0, 24);
       const sample = [id, row.completedAt, tokens, row.tokensPerSecond > 0 ? row.tokensPerSecond : null,
@@ -137,7 +166,7 @@ export function makeLeaderboardPacket(db, accountId, publishedAt) {
     }
   }
   const hours = [...hourTotals].sort((a, b) => a[0] - b[0]);
-  return { deviceGuid: db.deviceGuid, accountId, publishedAt, timeZone: db.calendar.timeZone, hours, daily: [...daily].sort(), samples };
+  return { deviceGuid: db.deviceGuid, accountId, publishedAt, timeZone: calendar.timeZone, hours, daily: [...daily].sort(), samples };
 }
 
 export function leaderboardPacketFromPersonal(packet, accountId) {

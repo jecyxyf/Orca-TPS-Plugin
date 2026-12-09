@@ -2545,26 +2545,30 @@ test('an interrupted delta push resumes cleanly via attemptedRevision without fa
 });
 
 test('live restore of an older same-generation snapshot rotates generation, and a device retired before fetchDeviceDays is never resurrected', async t => {
-  const base = await directory(t);
-  const root = path.join(base, 'live');
-  const owner = randomUUID();
-  const db = openPluginDatabase(root, { owner, timeZone: 'UTC', now: () => now });
-  const olderSnap = path.join(base, 'older.db');
-  try {
-    db.register(db.deviceGuid, 'linux', 'UTC');
-    db.view(db.deviceGuid).commitSource('s1', 'v1', [syncRecord('r1', now - 6000)], now);
-    const gen1 = db.setting('generation');
-    // Save older snapshot of G1.
-    const snap = new DatabaseSync(pluginDatabasePath(root), { readOnly: true });
-    try { snap.prepare('VACUUM INTO ?').run(olderSnap); } finally { snap.close(); }
-    // Advance live DB by 3 revisions.
-    for (let i = 0; i < 3; i++) db.view(db.deviceGuid).commitSource('s' + (i + 2), 'v1', [syncRecord('r' + (i + 2), now - 5000 + i)], now);
-    // Replace live DB file with older snapshot (new inode, same generation G1, lower revision).
-    for (const suf of ['', '-wal', '-shm']) await rm(pluginDatabasePath(root) + suf, { force: true });
-    await copyFile(olderSnap, pluginDatabasePath(root));
-    db.ensureCurrent();
-    assert.notEqual(db.setting('generation'), gen1, 'live rollback rotated generation instead of masking it behind revisionFloor');
-  } finally { db.close(); }
+  await t.test('live restore of an older same-generation snapshot rotates generation', {
+    skip: process.platform === 'win32' && 'Windows can prevent unlinking an open SQLite file'
+  }, async st => {
+    const base = await directory(st);
+    const root = path.join(base, 'live');
+    const owner = randomUUID();
+    const db = openPluginDatabase(root, { owner, timeZone: 'UTC', now: () => now });
+    const olderSnap = path.join(base, 'older.db');
+    try {
+      db.register(db.deviceGuid, 'linux', 'UTC');
+      db.view(db.deviceGuid).commitSource('s1', 'v1', [syncRecord('r1', now - 6000)], now);
+      const gen1 = db.setting('generation');
+      // Save older snapshot of G1.
+      const snap = new DatabaseSync(pluginDatabasePath(root), { readOnly: true });
+      try { snap.prepare('VACUUM INTO ?').run(olderSnap); } finally { snap.close(); }
+      // Advance live DB by 3 revisions.
+      for (let i = 0; i < 3; i++) db.view(db.deviceGuid).commitSource('s' + (i + 2), 'v1', [syncRecord('r' + (i + 2), now - 5000 + i)], now);
+      // Replace live DB file with older snapshot (new inode, same generation G1, lower revision).
+      for (const suf of ['', '-wal', '-shm']) await rm(pluginDatabasePath(root) + suf, { force: true });
+      await copyFile(olderSnap, pluginDatabasePath(root));
+      db.ensureCurrent();
+      assert.notEqual(db.setting('generation'), gen1, 'live rollback rotated generation instead of masking it behind revisionFloor');
+    } finally { db.close(); }
+  });
 
   // Device retired while syncFromSourceNow is awaiting fetchDeviceDays must NOT be resurrected via mode: full.
   const pair = openSyncPair(await directory(t));
@@ -2778,4 +2782,73 @@ test('syncFull aborts mid-transfer on concurrent generation rotation, and remove
     assert.equal(peersAfter[miniGuid], undefined, 'cleaned host removed from sync-peers.json');
     assert.ok(peersAfter[offlineGuid]?.pushedRevision > 0, 'offline host push history preserved for rollback detection');
   } finally { await p1.close(); }
+});
+
+test('calendarFor caches formatters and makeLeaderboardPacket uses hourly buckets without scanning 30d details', async t => {
+  assert.strictEqual(calendarFor('Asia/Shanghai'), calendarFor('Asia/Shanghai'));
+  assert.strictEqual(calendarFor(), calendarFor(undefined));
+  assert.throws(() => calendarFor(''), RangeError);
+
+  const root = await directory(t);
+  const db = openPluginDatabase(root, { owner: randomUUID(), timeZone: 'Asia/Shanghai' });
+  try {
+    const guid = db.deviceGuid;
+    db.register(guid, 'linux');
+    const view = db.view(guid);
+    assert.strictEqual(view.calendar, view.calendar);
+
+    const publishedAt = Date.parse('2026-12-09T02:30:00Z'); // 10:30+08:00
+    const records = [
+      // Just before 720h cutoff (must be excluded)
+      { ...request(111, Date.parse('2026-11-09T01:59:59Z')), id: 'r-before-720h' },
+      // Exactly at 720h cutoff mid-day (must be included)
+      { ...request(222, Date.parse('2026-11-09T02:00:00Z')), id: 'r-at-720h' },
+      // Mid-month completed hour
+      { ...request(333, Date.parse('2026-11-25T16:15:00Z')), id: 'r-mid' },
+      // Within 25h speed sample window, completed hour
+      { ...request(444, Date.parse('2026-12-08T17:10:00Z')), id: 'r-recent-done' },
+      // Current hour before publishedAt (must be included)
+      { ...request(555, Date.parse('2026-12-09T02:15:00Z')), id: 'r-cur-ok' },
+      // Current hour AFTER publishedAt (must be excluded when publishedAt is 02:30Z)
+      { ...request(666, Date.parse('2026-12-09T02:45:00Z')), id: 'r-cur-future' }
+    ];
+    view.commitSource('fixture', 's1', records, Date.parse('2026-12-09T03:00:00Z'));
+
+    let fastDetailFrom = null;
+    const trackedView = {
+      deviceGuid: view.deviceGuid,
+      get calendar() { return view.calendar; },
+      buckets: (kind, from) => view.buckets(kind, from),
+      details: from => { fastDetailFrom = from; return view.details(from); }
+    };
+    const fastPacket = makeLeaderboardPacket(trackedView, 99, publishedAt);
+    const detailsOnlyPacket = makeLeaderboardPacket({
+      deviceGuid: view.deviceGuid,
+      calendar: view.calendar,
+      details: from => view.details(from)
+    }, 99, publishedAt);
+
+    assert.deepEqual(fastPacket, detailsOnlyPacket);
+    assert.equal(fastDetailFrom, publishedAt - 25 * 3_600_000, 'fast path must only query 25h details');
+    assert.equal(fastPacket.hours.find(([at]) => at === Date.parse('2026-11-09T01:00:00Z')), undefined);
+    assert.equal(fastPacket.hours.find(([at]) => at === Date.parse('2026-12-09T02:00:00Z'))?.[1], 555 + 600);
+
+    // Half-hour timezone (Asia/Kolkata) must cleanly fall back to full details scan and stay exact.
+    const kolkataView = inStatisticsTimeZone(view, calendarFor('Asia/Kolkata'));
+    assert.ok(kolkataView);
+    let kolkataDetailFrom = null;
+    const kolkataPacket = makeLeaderboardPacket({
+      deviceGuid: kolkataView.deviceGuid,
+      calendar: kolkataView.calendar,
+      buckets: (kind, from) => kolkataView.buckets(kind, from),
+      details: from => { kolkataDetailFrom = from; return kolkataView.details(from); }
+    }, 99, publishedAt);
+    const kolkataReference = makeLeaderboardPacket({
+      deviceGuid: kolkataView.deviceGuid,
+      calendar: kolkataView.calendar,
+      details: from => kolkataView.details(from)
+    }, 99, publishedAt);
+    assert.deepEqual(kolkataPacket, kolkataReference);
+    assert.equal(kolkataDetailFrom, Date.parse('2026-11-09T02:00:00Z'));
+  } finally { db.close(); }
 });

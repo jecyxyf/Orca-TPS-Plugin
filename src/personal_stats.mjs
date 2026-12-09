@@ -10,24 +10,51 @@ const dayMs = 24 * HOUR_MS;
 
 export const RETENTION_DAYS = 370;
 
+const CALENDAR_CACHE = new Map();
+const MAX_CALENDAR_CACHE = 64;
+
 export function calendarFor(timeZone) {
+  const key = timeZone === undefined ? null : typeof timeZone === 'string' ? timeZone : undefined;
+  if (key !== undefined) {
+    const cached = CALENDAR_CACHE.get(key);
+    if (cached) return cached;
+  }
   const formatter = new Intl.DateTimeFormat('en-CA', {
     timeZone, year: 'numeric', month: '2-digit', day: '2-digit', minute: '2-digit', second: '2-digit'
   });
-  return {
-    timeZone: formatter.resolvedOptions().timeZone,
+  const resolved = formatter.resolvedOptions().timeZone;
+  const existing = CALENDAR_CACHE.get(resolved);
+  if (existing) {
+    if (key !== undefined && key !== resolved && CALENDAR_CACHE.size < MAX_CALENDAR_CACHE) CALENDAR_CACHE.set(key, existing);
+    return existing;
+  }
+  const calendar = Object.freeze({
+    timeZone: resolved,
     day(at) {
-      const { year, month, day } = Object.fromEntries(formatter.formatToParts(at).map(({ type, value }) => [type, value]));
+      let year = '', month = '', day = '';
+      for (const part of formatter.formatToParts(at)) {
+        if (part.type === 'year') year = part.value;
+        else if (part.type === 'month') month = part.value;
+        else if (part.type === 'day') day = part.value;
+      }
       return `${year}-${month}-${day}`;
     },
     dayAgo(at, days) {
       return new Date(Date.parse(this.day(at) + 'T00:00:00Z') - days * dayMs).toISOString().slice(0, 10);
     },
     hour(at) {
-      const { minute, second } = Object.fromEntries(formatter.formatToParts(at).map(({ type, value }) => [type, value]));
-      return at - Number(minute) * 60_000 - Number(second) * 1000 - at % 1000;
+      let minute = 0, second = 0;
+      for (const part of formatter.formatToParts(at)) {
+        if (part.type === 'minute') minute = Number(part.value);
+        else if (part.type === 'second') second = Number(part.value);
+      }
+      return at - minute * 60_000 - second * 1000 - at % 1000;
     }
-  };
+  });
+  if (CALENDAR_CACHE.size >= MAX_CALENDAR_CACHE) CALENDAR_CACHE.clear();
+  CALENDAR_CACHE.set(resolved, calendar);
+  if (key !== undefined && key !== resolved) CALENDAR_CACHE.set(key, calendar);
+  return calendar;
 }
 
 export function makePersonalPacket(db, publishedAt) {

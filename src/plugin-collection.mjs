@@ -546,48 +546,54 @@ export async function createPluginCollection(orca, {
   function publishRound() {
     clearTimeout(roundTimer);
     if (signal.aborted) return;
-    roundTimer = setTimeout(publishRound, reporter.intervals.personalMs);
-    roundTimer.unref?.();
-    if (local.scannedGeneration !== db.generation) return;
-    const now = clock();
-    const accountId = reporter.accountId;
-    // Record who owns this machine, so peers that merge our database know whose usage it is.
-    if (accountId && db.setting('account:' + local.guid) !== accountId) {
-      try { db.saveSetting('account:' + local.guid, accountId, undefined, { sync: true }); } catch {}
+    try {
+      if (local.scannedGeneration !== db.generation) return;
+      const now = clock();
+      const accountId = reporter.accountId;
+      // Record who owns this machine, so peers that merge our database know whose usage it is.
+      if (accountId && db.setting('account:' + local.guid) !== accountId) {
+        try { db.saveSetting('account:' + local.guid, accountId, undefined, { sync: true }); } catch {}
+      }
+      const sources = [];
+      const reports = [];
+      for (const guid of db.devices()) {
+        const publishedAt = db.setting('published:' + guid, 0);
+        if (!publishedAt) continue;
+        const view = inStatisticsTimeZone(db.view(guid), db.calendar);
+        if (!view) continue;
+        sources.push(makePersonalPacket(view, publishedAt));
+        if (!accountId) continue;
+        const oldAccount = db.setting('account:' + guid);
+        if (guid !== local.guid && oldAccount && oldAccount !== accountId) continue;
+        // A device known only from another machine's database is relayed only when it names this account.
+        if (guid !== local.guid && oldAccount !== accountId && db.isSyncedDevice(guid)) continue;
+        reports.push(makeLeaderboardPacket(view, accountId, publishedAt));
+      }
+      for (const archive of db.archived()) {
+        if (!archive || archive.timeZone !== db.calendar.timeZone) continue;
+        sources.push(archive);
+        if (!accountId) continue;
+        const relays = db.archiveRelays(archive.deviceGuid);
+        const previous = relays[accountId];
+        if (!archive.ranking && Object.keys(relays).length && !previous) continue;
+        const matchingRelay = previous?.publishedAt === archive.publishedAt && previous.timeZone === archive.timeZone ? previous : null;
+        const report = archive.ranking ?? matchingRelay ?? leaderboardPacketFromPersonal(archive, accountId);
+        if (!report || report.accountId && report.accountId !== accountId) continue;
+        reports.push({ ...report, accountId });
+      }
+      const value = mergePersonalPackets(sources, db.calendar.timeZone, now);
+      if (JSON.stringify(value) !== JSON.stringify(summary)) {
+        summary = value;
+        onChange(value);
+      }
+      if (accountId) track(reporter.upload(reports));
+    } finally {
+      if (!signal.aborted) {
+        clearTimeout(roundTimer);
+        roundTimer = setTimeout(publishRound, reporter.intervals.personalMs);
+        roundTimer.unref?.();
+      }
     }
-    const sources = [];
-    const reports = [];
-    for (const guid of db.devices()) {
-      const publishedAt = db.setting('published:' + guid, 0);
-      if (!publishedAt) continue;
-      const view = inStatisticsTimeZone(db.view(guid), db.calendar);
-      if (!view) continue;
-      sources.push(makePersonalPacket(view, publishedAt));
-      if (!accountId) continue;
-      const oldAccount = db.setting('account:' + guid);
-      if (guid !== local.guid && oldAccount && oldAccount !== accountId) continue;
-      // A device known only from another machine's database is relayed only when it names this account.
-      if (guid !== local.guid && oldAccount !== accountId && db.isSyncedDevice(guid)) continue;
-      reports.push(makeLeaderboardPacket(view, accountId, publishedAt));
-    }
-    for (const archive of db.archived()) {
-      if (!archive || archive.timeZone !== db.calendar.timeZone) continue;
-      sources.push(archive);
-      if (!accountId) continue;
-      const relays = db.archiveRelays(archive.deviceGuid);
-      const previous = relays[accountId];
-      if (!archive.ranking && Object.keys(relays).length && !previous) continue;
-      const matchingRelay = previous?.publishedAt === archive.publishedAt && previous.timeZone === archive.timeZone ? previous : null;
-      const report = archive.ranking ?? matchingRelay ?? leaderboardPacketFromPersonal(archive, accountId);
-      if (!report || report.accountId && report.accountId !== accountId) continue;
-      reports.push({ ...report, accountId });
-    }
-    const value = mergePersonalPackets(sources, db.calendar.timeZone, now);
-    if (JSON.stringify(value) !== JSON.stringify(summary)) {
-      summary = value;
-      onChange(value);
-    }
-    if (accountId) track(reporter.upload(reports));
   }
 
   const replicas = createReplicaSync({
