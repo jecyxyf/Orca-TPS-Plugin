@@ -36,6 +36,7 @@ function splitDeltaBatches(changes, maxRows = MAX_DELTA_BATCH_ROWS, maxBytes = M
 
 export function createReplicaSync({
   db, targets, enabled = () => true, onError = () => {}, every = 3000, batchSize = DEFAULT_BATCH_ROWS,
+  maxDurationMs = 0,
   send = (collector, method, data) => collector.request(method, data),
   onRemoteSyncState, onSynced, canReplace, lastPushedRevision, beforePush
 }) {
@@ -54,7 +55,7 @@ export function createReplicaSync({
   }
 
   async function syncFull(id, collector, owner, mode, {
-    generation, startCursor = null, reset = false, overrideBaseRevision = null, replace = false
+    generation, startCursor = null, reset = false, overrideBaseRevision = null, replace = false, deadline = 0
   }) {
     checkSync(generation);
     const snapshot = db.openSyncSnapshot(generation);
@@ -84,6 +85,7 @@ export function createReplicaSync({
       try {
         const startIndex = effectiveCursor?.done ? SYNC_TABLES.length
           : effectiveCursor?.table ? Math.max(0, SYNC_TABLES.indexOf(effectiveCursor.table)) : 0;
+        let batchesSent = 0;
         for (let index = startIndex; index < SYNC_TABLES.length; index++) {
           const table = SYNC_TABLES[index];
           let cursor = index === startIndex && effectiveCursor?.table === table ? effectiveCursor.cursor ?? null : null;
@@ -102,8 +104,16 @@ export function createReplicaSync({
                 key, table, data: compress(rows),
                 ...(mode === 'create' ? { nextCursor: resumeCursor } : {})
               });
+              batchesSent++;
             } else if (mode === 'create' && done && index + 1 < SYNC_TABLES.length) {
               await send(collector, 'replicaBatch', { key, table, data: compress([]), nextCursor: resumeCursor });
+              batchesSent++;
+            }
+            const moreWork = !done || index + 1 < SYNC_TABLES.length || resumeDelta.length > 0;
+            if (mode === 'create' && deadline > 0 && batchesSent > 0 && moreWork && performance.now() >= deadline) {
+              // Pause create cleanly: remote retains syncBase and syncCursor so the next tick resumes in place.
+              await send(collector, 'replicaEnd', { key, abort: true }).catch(() => {});
+              return { partial: true, revision: -1, dbGeneration };
             }
             if (done) break;
             cursor = nextCursor;
@@ -141,10 +151,11 @@ export function createReplicaSync({
     }
   }
 
-  async function syncDelta(id, collector, owner, dbGeneration, baseRevision, changes, generation) {
+  async function syncDelta(id, collector, owner, dbGeneration, baseRevision, changes, generation, deadline = 0) {
     if (!changes.length) return null;
     checkSync(generation);
     if (db.setting('generation') !== dbGeneration) return null;
+    const batches = splitDeltaBatches(changes, batchSize);
     const targetRevision = changes.at(-1).revision;
     if (beforePush) await beforePush({ id, dbGeneration, revision: targetRevision });
     checkSync(generation);
@@ -152,25 +163,31 @@ export function createReplicaSync({
     const key = transferId();
     await send(collector, 'replicaBegin', { key, owner, dbGeneration, mode: 'delta', baseRevision });
     try {
-      for (const batch of splitDeltaBatches(changes, batchSize)) {
+      let committedRevision = baseRevision;
+      let sent = 0;
+      for (const batch of batches) {
         checkSync(generation);
         if (db.setting('generation') !== dbGeneration) {
           await send(collector, 'replicaEnd', { key, abort: true }).catch(() => {});
           return null;
         }
         await send(collector, 'replicaBatch', { key, delta: true, data: compress(batch) });
+        committedRevision = batch.at(-1).revision;
+        sent++;
+        if (deadline > 0 && sent < batches.length && performance.now() >= deadline) break;
       }
       checkSync(generation);
       if (db.setting('generation') !== dbGeneration) {
         await send(collector, 'replicaEnd', { key, abort: true }).catch(() => {});
         return null;
       }
-      const finished = await send(collector, 'replicaEnd', { key, revision: targetRevision });
+      const finished = await send(collector, 'replicaEnd', { key, revision: committedRevision });
       return {
-        revision: finished?.revision ?? targetRevision,
+        revision: finished?.revision ?? committedRevision,
         dbGeneration,
         syncState: finished?.syncState ?? null,
-        writtenFile: finished?.writtenFile ?? null
+        writtenFile: finished?.writtenFile ?? null,
+        partial: sent < batches.length
       };
     } catch (error) {
       await send(collector, 'replicaEnd', { key, abort: true }).catch(() => {});
@@ -195,6 +212,7 @@ export function createReplicaSync({
   async function syncTarget({ id, collector }) {
     const state = stateFor(id);
     const generation = db.generation;
+    const deadline = maxDurationMs > 0 ? performance.now() + maxDurationMs : 0;
     try {
       checkSync(generation);
       const owner = db.setting('primaryId');
@@ -233,9 +251,10 @@ export function createReplicaSync({
       const replacesBackup = remote.exists && remote.syncCursor === null && (!generationMatches || remoteAhead);
       const backupKey = replacesBackup ? `${remote.generation ?? 'none'}:${remote.revision}` : null;
       if (remote?.syncState && onRemoteSyncState) {
-        await onRemoteSyncState({ id, collector }, remote.syncState, generation, { includeOwn: replacesBackup, backupKey });
+        const pullResult = await onRemoteSyncState({ id, collector }, remote.syncState, generation, { includeOwn: replacesBackup, backupKey });
         checkSync(generation);
         if (db.setting('generation') !== dbGeneration) return;
+        if (pullResult?.partial || (deadline > 0 && performance.now() >= deadline)) return;
       }
       if (replacesBackup && canReplace && !(await canReplace({ id, backupKey }))) return;
       if (db.setting('generation') !== dbGeneration) return;
@@ -254,9 +273,10 @@ export function createReplicaSync({
           generation,
           startCursor: canResume ? remote.syncCursor : null,
           reset: !canResume,
-          overrideBaseRevision: canResume ? remote.syncBase : null
+          overrideBaseRevision: canResume ? remote.syncBase : null,
+          deadline
         });
-        if (!result) return;
+        if (!result || result.partial) return;
         syncedRevision = result.revision;
         pushedGeneration = result.dbGeneration ?? dbGeneration;
         if (!result.alreadyReady) lastResult = result;
@@ -282,10 +302,10 @@ export function createReplicaSync({
       checkSync(generation);
       if (db.setting('generation') !== pushedGeneration) return;
       const latestRevision = db.setting('revision', 0);
-      if (syncedRevision < latestRevision) {
+      if (syncedRevision < latestRevision && !(deadline > 0 && lastResult && performance.now() >= deadline)) {
         const changes = db.changesSince(syncedRevision);
         if (changes !== null) {
-          const result = await syncDelta(id, collector, owner, pushedGeneration, syncedRevision, changes, generation);
+          const result = await syncDelta(id, collector, owner, pushedGeneration, syncedRevision, changes, generation, deadline);
           if (!result) return;
           syncedRevision = result.revision;
           lastResult = result;
@@ -299,8 +319,8 @@ export function createReplicaSync({
           checkSync(generation);
           if (db.setting('generation') !== pushedGeneration) return;
           const tail = db.changesSince(stagedRevision);
-          if (tail?.length) {
-            const deltaRes = await syncDelta(id, collector, owner, pushedGeneration, stagedRevision, tail, generation);
+          if (tail?.length && !(deadline > 0 && performance.now() >= deadline)) {
+            const deltaRes = await syncDelta(id, collector, owner, pushedGeneration, stagedRevision, tail, generation, deadline);
             if (!deltaRes) return;
             syncedRevision = deltaRes.revision;
             lastResult = deltaRes;

@@ -13,7 +13,10 @@ import {
 import { HarnessParser, enrichChannelRecords } from './harness_parser.mjs';
 import { harnessFamily } from './harnesses.mjs';
 import { createLeaderboardReporter } from './leaderboard-reporter.mjs';
-import { HOUR_MS, leaderboardPacketFromPersonal, makeLeaderboardPacket, validInstallationId } from './leaderboard_stats.mjs';
+import {
+  HOUR_MS, hourStart, leaderboardPacketFromPersonal, makeLeaderboardPacket,
+  SPEED_SAMPLE_WINDOW_MS, validInstallationId
+} from './leaderboard_stats.mjs';
 import { sourceMessage } from './locales.mjs';
 import { calendarFor, inStatisticsTimeZone, makePersonalPacket, mergePersonalPackets, RETENTION_DAYS } from './personal_stats.mjs';
 import { createConnectedSshLookup } from './remote-channel.mjs';
@@ -46,8 +49,11 @@ export async function createPluginCollection(orca, {
   fetcher = fetch, lookup = createConnectedSshLookup(orca), openRemote = openRemoteCollector,
   removeRemote = removeRemoteTpsDirectory,
   copy = transferFile, parser = new HarnessParser(), scanEvery = 1000, replicaEvery = 3000,
-  replicaBatchSize, replicaSend, onChange = () => {}, onServerVersion = () => {}, onPeersChanged = () => {}
+  replicaBatchSize, replicaBudgetMs, replicaSend, onChange = () => {}, onServerVersion = () => {}, onPeersChanged = () => {}
 }) {
+  const syncBudgetMs = Number.isFinite(replicaBudgetMs) && replicaBudgetMs >= 0
+    ? replicaBudgetMs
+    : (replicaEvery > 0 ? Math.max(500, Math.floor(replicaEvery * 0.5)) : 0);
   await cleanupLegacyManager(root);
   let owner = await orca.storage.get(PRIMARY_KEY);
   if (!validInstallationId(owner)) {
@@ -150,32 +156,58 @@ export async function createPluginCollection(orca, {
     const syncedSources = new Set(
       saved?.localGeneration === localGen && Array.isArray(saved.syncedSources) ? saved.syncedSources : []
     );
+    const beforeDevices = new Set(db.devices());
+    const tickStart = syncBudgetMs > 0 ? performance.now() : 0;
     let mergedAny = false;
+    let partialAny = false;
     for (const sourceId of Object.keys(files)) {
       if (signal.aborted) return false;
+      if (syncBudgetMs > 0 && mergedAny && (performance.now() - tickStart) >= syncBudgetMs) {
+        partialAny = true;
+        break;
+      }
+      const remainingMs = syncBudgetMs > 0 ? Math.max(1, syncBudgetMs - (performance.now() - tickStart)) : 0;
       const rOwner = sourceId.slice('replica:'.length);
       const filename = replicaDatabasePath(root, rOwner);
       const result = await mergeFromDatabaseFile(db, filename, {
         localGuid: local.guid, allowLocal: !syncedSources.has(sourceId),
-        directGuids: new Set([local.guid, ...byDevice.keys()]), generation, batchSize: replicaBatchSize || 500
+        directGuids: new Set([local.guid, ...byDevice.keys()]), generation,
+        batchSize: replicaBatchSize || 500, maxDurationMs: remainingMs
       });
       if (result.changed) mergedAny = true;
+      if (result.partial) {
+        partialAny = true;
+        break;
+      }
       syncedSources.add(sourceId);
     }
     if (signal.aborted) return false;
-    await savePeerSyncRecord('local-replicas', {
-      localGeneration: localGen,
-      fingerprint,
-      syncedAt: clock(),
-      files,
-      syncedSources: [...syncedSources]
-    });
-    if (mergedAny) {
-      await serializedMerge(db, () => {
-        if (signal.aborted) return;
-        db.ensureCurrent(generation);
-        db.pruneDuplicateDevices(new Set([local.guid, ...byDevice.keys()]), generation);
+    if (!partialAny) {
+      await savePeerSyncRecord('local-replicas', {
+        localGeneration: localGen,
+        fingerprint,
+        syncedAt: clock(),
+        files,
+        syncedSources: [...syncedSources]
       });
+    } else if (syncedSources.size > (saved?.localGeneration === localGen && Array.isArray(saved.syncedSources) ? saved.syncedSources.length : 0)) {
+      const sameGen = saved?.localGeneration === localGen;
+      await savePeerSyncRecord('local-replicas', {
+        localGeneration: localGen,
+        fingerprint: sameGen ? (saved.fingerprint ?? '') : '',
+        syncedAt: sameGen ? (saved.syncedAt ?? 0) : 0,
+        files: sameGen ? (saved.files ?? {}) : {},
+        syncedSources: [...syncedSources]
+      });
+    }
+    if (mergedAny) {
+      if (db.devices().some(guid => !beforeDevices.has(guid))) {
+        await serializedMerge(db, () => {
+          if (signal.aborted) return;
+          db.ensureCurrent(generation);
+          db.pruneDuplicateDevices(new Set([local.guid, ...byDevice.keys()]), generation);
+        });
+      }
       await refreshLocalSyncState().catch(() => {});
       publishRound();
     }
@@ -233,11 +265,19 @@ export async function createPluginCollection(orca, {
       if (!includeOwn && sameGeneration && saved.fingerprint === peerFingerprint) {
         return { changed: false, skipped: true };
       }
+      const beforeDevices = new Set(db.devices());
+      const tickStart = syncBudgetMs > 0 ? performance.now() : 0;
       let mergedAny = false;
+      let partialAny = false;
       let mergedBackupKey = sameGeneration ? (saved.ownBackupKey ?? null) : null;
       for (const source of manifest.sources ?? []) {
         signal.throwIfAborted();
         db.ensureCurrent(generation);
+        if (syncBudgetMs > 0 && mergedAny && (performance.now() - tickStart) >= syncBudgetMs) {
+          partialAny = true;
+          break;
+        }
+        const remainingMs = syncBudgetMs > 0 ? Math.max(1, syncBudgetMs - (performance.now() - tickStart)) : 0;
         const allowLocalForSource = source.sourceId === ownKey || !syncedSources.has(source.sourceId);
         const result = await syncFromSource(db, source, {
           beginSnapshot: async () => {
@@ -269,9 +309,13 @@ export async function createPluginCollection(orca, {
           },
           localGuid: local.guid, allowLocal: allowLocalForSource,
           directGuids: new Set([local.guid, peerGuid, ...byDevice.keys()]), generation,
-          batchSize: replicaBatchSize || 500, now: clock()
+          batchSize: replicaBatchSize || 500, maxDurationMs: remainingMs, now: clock()
         });
         if (result.changed) mergedAny = true;
+        if (result.partial) {
+          partialAny = true;
+          break;
+        }
         if (source.sourceId === ownKey) {
           mergedBackupKey = `${source.generation ?? 'none'}:${source.revision}`;
         } else {
@@ -281,28 +325,46 @@ export async function createPluginCollection(orca, {
       // Re-read latest saved record and carry push metadata ONLY if it belongs to this localGeneration.
       const latestSaved = peersConfig.peers[peerGuid];
       const stillSameGen = latestSaved?.localGeneration === localGen;
-      await savePeerSyncRecord(peerGuid, {
-        localGeneration: localGen,
-        fingerprint: peerFingerprint,
-        syncedAt: clock(),
-        files: peerFiles,
-        syncedSources: [...syncedSources],
-        ...(mergedBackupKey ? { ownBackupKey: mergedBackupKey } : {}),
-        ...(stillSameGen && latestSaved?.writtenFile ? { writtenFile: latestSaved.writtenFile } : {}),
-        ...(stillSameGen && latestSaved?.pushedRevision !== undefined ? { pushedRevision: latestSaved.pushedRevision } : {}),
-        ...(stillSameGen && latestSaved?.attemptedRevision !== undefined ? { attemptedRevision: latestSaved.attemptedRevision } : {}),
-        ...(stillSameGen && latestSaved?.pushedAt !== undefined ? { pushedAt: latestSaved.pushedAt } : {})
-      });
-      if (mergedAny) {
-        await serializedMerge(db, () => {
-          if (signal.aborted) return;
-          db.ensureCurrent(generation);
-          db.pruneDuplicateDevices(new Set([local.guid, peerGuid, ...byDevice.keys()]), generation);
+      if (!partialAny) {
+        await savePeerSyncRecord(peerGuid, {
+          localGeneration: localGen,
+          fingerprint: peerFingerprint,
+          syncedAt: clock(),
+          files: peerFiles,
+          syncedSources: [...syncedSources],
+          ...(mergedBackupKey ? { ownBackupKey: mergedBackupKey } : {}),
+          ...(stillSameGen && latestSaved?.writtenFile ? { writtenFile: latestSaved.writtenFile } : {}),
+          ...(stillSameGen && latestSaved?.pushedRevision !== undefined ? { pushedRevision: latestSaved.pushedRevision } : {}),
+          ...(stillSameGen && latestSaved?.attemptedRevision !== undefined ? { attemptedRevision: latestSaved.attemptedRevision } : {}),
+          ...(stillSameGen && latestSaved?.pushedAt !== undefined ? { pushedAt: latestSaved.pushedAt } : {})
         });
+      } else if (mergedBackupKey !== (stillSameGen ? (latestSaved.ownBackupKey ?? null) : null) ||
+                 syncedSources.size > (stillSameGen && Array.isArray(latestSaved.syncedSources) ? latestSaved.syncedSources.length : 0)) {
+        await savePeerSyncRecord(peerGuid, {
+          localGeneration: localGen,
+          fingerprint: stillSameGen ? (latestSaved.fingerprint ?? '') : '',
+          syncedAt: stillSameGen ? (latestSaved.syncedAt ?? 0) : 0,
+          files: stillSameGen ? (latestSaved.files ?? {}) : {},
+          syncedSources: [...syncedSources],
+          ...(mergedBackupKey ? { ownBackupKey: mergedBackupKey } : {}),
+          ...(stillSameGen && latestSaved?.writtenFile ? { writtenFile: latestSaved.writtenFile } : {}),
+          ...(stillSameGen && latestSaved?.pushedRevision !== undefined ? { pushedRevision: latestSaved.pushedRevision } : {}),
+          ...(stillSameGen && latestSaved?.attemptedRevision !== undefined ? { attemptedRevision: latestSaved.attemptedRevision } : {}),
+          ...(stillSameGen && latestSaved?.pushedAt !== undefined ? { pushedAt: latestSaved.pushedAt } : {})
+        });
+      }
+      if (mergedAny) {
+        if (db.devices().some(guid => !beforeDevices.has(guid))) {
+          await serializedMerge(db, () => {
+            if (signal.aborted) return;
+            db.ensureCurrent(generation);
+            db.pruneDuplicateDevices(new Set([local.guid, peerGuid, ...byDevice.keys()]), generation);
+          });
+        }
         await refreshLocalSyncState().catch(() => {});
         publishRound();
       }
-      return { changed: mergedAny, skipped: false };
+      return { changed: mergedAny, skipped: false, partial: partialAny };
     })();
     const entry = { job, includeOwn: requestOwn };
     peerPullJobs.set(peerGuid, entry);
@@ -543,6 +605,10 @@ export async function createPluginCollection(orca, {
     }
   }
 
+  let packetCacheGeneration = null;
+  let packetCacheTimeZone = null;
+  const packetCache = new Map();
+
   function publishRound() {
     clearTimeout(roundTimer);
     if (signal.aborted) return;
@@ -554,20 +620,85 @@ export async function createPluginCollection(orca, {
       if (accountId && db.setting('account:' + local.guid) !== accountId) {
         try { db.saveSetting('account:' + local.guid, accountId, undefined, { sync: true }); } catch {}
       }
+      const targetCalendar = db.calendar;
+      if (packetCacheGeneration !== db.generation || packetCacheTimeZone !== targetCalendar.timeZone) {
+        packetCache.clear();
+        packetCacheGeneration = db.generation;
+        packetCacheTimeZone = targetCalendar.timeZone;
+      }
+      const activeGuids = db.devices();
+      const activeSet = new Set(activeGuids);
+      for (const cachedGuid of packetCache.keys()) {
+        if (!activeSet.has(cachedGuid)) packetCache.delete(cachedGuid);
+      }
       const sources = [];
       const reports = [];
-      for (const guid of db.devices()) {
+      for (const guid of activeGuids) {
         const publishedAt = db.setting('published:' + guid, 0);
         if (!publishedAt) continue;
-        const view = inStatisticsTimeZone(db.view(guid), db.calendar);
-        if (!view) continue;
-        sources.push(makePersonalPacket(view, publishedAt));
+        const version = db.deviceVersion(guid);
+        const devHour = hourStart(publishedAt);
+        const devOldest = targetCalendar.dayAgo(publishedAt, RETENTION_DAYS - 1);
+        let entry = packetCache.get(guid);
+        let rawView, projView;
+        if (!entry || entry.version !== version || entry.hour !== devHour || entry.oldest !== devOldest) {
+          rawView = db.view(guid);
+          if (!rawView) continue;
+          projView = inStatisticsTimeZone(rawView, targetCalendar);
+          const personal = projView ? makePersonalPacket(projView, publishedAt) : null;
+          entry = {
+            version, hour: devHour, oldest: devOldest, personal,
+            leaderboardAccountId: null, leaderboard: null, leaderboardMaxAt: 0, minSampleAt: Infinity
+          };
+          packetCache.set(guid, entry);
+        }
+        const personal = entry.personal
+          ? (entry.personal.publishedAt === publishedAt ? entry.personal : { ...entry.personal, publishedAt })
+          : null;
+        if (personal) sources.push(personal);
         if (!accountId) continue;
         const oldAccount = db.setting('account:' + guid);
         if (guid !== local.guid && oldAccount && oldAccount !== accountId) continue;
         // A device known only from another machine's database is relayed only when it names this account.
         if (guid !== local.guid && oldAccount !== accountId && db.isSyncedDevice(guid)) continue;
-        reports.push(makeLeaderboardPacket(view, accountId, publishedAt));
+        const recentCutoff = publishedAt - SPEED_SAMPLE_WINDOW_MS;
+        const leaderboardHit = entry.leaderboard &&
+          entry.leaderboardAccountId === accountId &&
+          entry.leaderboard.publishedAt >= entry.leaderboardMaxAt &&
+          publishedAt >= entry.leaderboardMaxAt &&
+          entry.minSampleAt >= recentCutoff;
+        if (leaderboardHit) {
+          reports.push(entry.leaderboard.publishedAt === publishedAt
+            ? entry.leaderboard
+            : { ...entry.leaderboard, publishedAt });
+        } else {
+          if (!rawView) rawView = db.view(guid);
+          if (!rawView) continue;
+          let packet;
+          if (projView && entry.personal) {
+            const sharedHours = entry.personal.hours;
+            const sharedView = {
+              deviceGuid: projView.deviceGuid,
+              calendar: targetCalendar,
+              buckets: (kind, from = '') => kind === 1
+                ? (from ? sharedHours.filter(row => row.day >= from) : sharedHours)
+                : projView.buckets(kind, from),
+              details: from => projView.details(from)
+            };
+            packet = makeLeaderboardPacket(sharedView, accountId, publishedAt, targetCalendar);
+          } else {
+            packet = makeLeaderboardPacket(rawView, accountId, publishedAt, targetCalendar);
+          }
+          let minSampleAt = Infinity;
+          for (const sample of packet.samples) {
+            if (sample[1] < minSampleAt) minSampleAt = sample[1];
+          }
+          entry.leaderboardAccountId = accountId;
+          entry.leaderboard = packet;
+          entry.leaderboardMaxAt = db.deviceMaxAt(guid);
+          entry.minSampleAt = minSampleAt;
+          reports.push(packet);
+        }
       }
       for (const archive of db.archived()) {
         if (!archive || archive.timeZone !== db.calendar.timeZone) continue;
@@ -597,7 +728,7 @@ export async function createPluginCollection(orca, {
   }
 
   const replicas = createReplicaSync({
-    db, every: replicaEvery,
+    db, every: replicaEvery, maxDurationMs: syncBudgetMs,
     enabled: () => replicaSyncEnabled,
     ...(replicaBatchSize ? { batchSize: replicaBatchSize } : {}),
     ...(replicaSend ? { send: replicaSend } : {}),
@@ -620,7 +751,7 @@ export async function createPluginCollection(orca, {
     },
     onRemoteSyncState: async ({ id, collector }, syncState, generation, options) => {
       try {
-        await pullRemoteSync(id, collector, generation, syncState, options);
+        return await pullRemoteSync(id, collector, generation, syncState, options);
       } catch (error) {
         if (error instanceof PluginDatabaseReinitialized || signal.aborted) throw error;
         if (!/Unknown collection request/i.test(error?.message ?? '')) log('remote sync pull', error);
@@ -830,6 +961,7 @@ export async function createPluginCollection(orca, {
         db.ensureCurrent();
         if (chosen.timeZone === db.calendar.timeZone) return { ok: true, timeZone: db.calendar.timeZone };
         if (!db.setTimeZone(chosen.timeZone)) return { ok: false, timeZone: db.calendar.timeZone };
+        packetCache.clear();
         track(refreshLocalSyncState().catch(() => {}));
         publishRound();
         return { ok: true, timeZone: db.calendar.timeZone };
@@ -851,6 +983,7 @@ export async function createPluginCollection(orca, {
     onUploadState(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     async close() {
       abort.abort();
+      packetCache.clear();
       clearInterval(scanning);
       clearInterval(configuration);
       clearTimeout(roundTimer);

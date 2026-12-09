@@ -134,7 +134,7 @@ test('projecting personal statistics keeps exact totals and declines unprovable 
     assert.equal(inStatisticsTimeZone(view, calendarFor('Asia/Shanghai')).buckets(0).length, view.buckets(0).length);
   } finally { db.close(); }
 
-  // Switching to a half-hour timezone re-buckets existing data so the device stays intact after 32-day detail pruning.
+  // Switching to a half-hour timezone updates the reporting calendar without rewriting stored device rows.
   const halfRoot = await directory(t);
   const halfDb = openPluginDatabase(halfRoot, { owner: randomUUID(), timeZone: 'UTC' });
   try {
@@ -142,17 +142,18 @@ test('projecting personal statistics keeps exact totals and declines unprovable 
     halfDb.register(guid, 'linux');
     const view = halfDb.view(guid);
     const startDay = Date.parse('2026-12-01T00:00:00Z');
-    const recAt = Date.parse('2026-12-01T06:45:00Z');
+    const recAt = Date.parse('2026-12-01T18:45:00Z'); // 2026-12-02 00:15 in Asia/Kolkata
     view.commitSource('s1', 'v1', [{ ...request(200, recAt), id: 'half-1', cwd: null, sessionId: null }], startDay + 86_400_000);
     assert.equal(halfDb.setTimeZone('Asia/Kolkata'), true);
-    assert.equal(halfDb.view(guid).calendar.timeZone, calendarFor('Asia/Kolkata').timeZone);
-    assert.equal(halfDb.view(guid).buckets(1)[0].at, Date.parse('2026-12-01T06:30:00Z'));
-    // 45 days later, details are pruned while buckets remain valid in Asia/Kolkata.
-    halfDb.finishScan(startDay + 45 * 86_400_000);
-    assert.equal(halfDb.view(guid).details().length, 0);
+    assert.equal(halfDb.calendar.timeZone, calendarFor('Asia/Kolkata').timeZone);
+    assert.equal(halfDb.view(guid).calendar.timeZone, 'UTC', 'stored device timezone remains untouched');
+    assert.equal(halfDb.view(guid).buckets(1)[0].at, Date.parse('2026-12-01T18:00:00Z'));
     const projected = inStatisticsTimeZone(halfDb.view(guid), halfDb.calendar);
     assert.ok(projected);
-    assert.equal(projected.buckets(1).length, 1);
+    assert.equal(projected.buckets(1)[0].at, Date.parse('2026-12-01T18:30:00Z'));
+    const report = makeLeaderboardPacket(halfDb.view(guid), 1, startDay + 86_400_000, halfDb.calendar);
+    assert.equal(report.timeZone, calendarFor('Asia/Kolkata').timeZone);
+    assert.deepEqual(report.daily, [['2026-12-02', 800]]);
   } finally { halfDb.close(); }
 });
 
@@ -2082,7 +2083,7 @@ test('an initially empty replicas folder never disables recovering local history
   } finally { await p1.close(); }
 });
 
-test('setTimeZone reprojects seen.day and details.day, and cross-timezone old pruned days never double-count', async t => {
+test('setTimeZone leaves stored device rows untouched while projecting reports, and cross-timezone old pruned days never double-count', async t => {
   const base = await directory(t);
   const rootA = path.join(base, 'a'), rootB = path.join(base, 'b');
   const shared = randomUUID();
@@ -2097,14 +2098,18 @@ test('setTimeZone reprojects seen.day and details.day, and cross-timezone old pr
     dbA.register(shared, 'linux', 'UTC');
     dbA.view(shared).commitSource('s1', 'v1', [syncRecord('tz-recent', recentMidnight, 200)], testNow);
     assert.equal(dbA.setTimeZone('Asia/Shanghai'), true);
+    assert.equal(dbA.calendar.timeZone, 'Asia/Shanghai');
     const rawA = new DatabaseSync(pluginDatabasePath(rootA), { readOnly: true });
     try {
       const prefix = shared + '\x1f';
       const det = rawA.prepare('SELECT day FROM details WHERE id>=? AND id<?').get(prefix, shared + '\x20');
       const seen = rawA.prepare('SELECT day FROM seen WHERE id>=? AND id<?').get(prefix, shared + '\x20');
-      assert.equal(det.day, '2026-12-07', 'details.day updated on setTimeZone');
-      assert.equal(seen.day, '2026-12-07', 'seen.day updated on setTimeZone');
+      assert.equal(det.day, '2026-12-06', 'details.day stays in original device timezone without rewriting DB');
+      assert.equal(seen.day, '2026-12-06', 'seen.day stays in original device timezone without rewriting DB');
     } finally { rawA.close(); }
+    const reportA = makeLeaderboardPacket(dbA.view(shared), 1, testNow, dbA.calendar);
+    assert.equal(reportA.timeZone, 'Asia/Shanghai');
+    assert.deepEqual(reportA.daily, [['2026-12-07', 800]]);
 
     // Cross-timezone old pruned day (>32d) with 0 details must not double-count across adjacent days.
     const oldDev = randomUUID();
@@ -2850,5 +2855,91 @@ test('calendarFor caches formatters and makeLeaderboardPacket uses hourly bucket
     }, 99, publishedAt);
     assert.deepEqual(kolkataPacket, kolkataReference);
     assert.equal(kolkataDetailFrom, Date.parse('2026-11-09T02:00:00Z'));
+
+    // Cross-timezone makeLeaderboardPacket projects directly into targetCalendar without mutating stored DB timezone.
+    const laGuid = randomUUID();
+    db.register(laGuid, 'darwin', 'America/Los_Angeles');
+    const laView = db.view(laGuid);
+    const laRecords = [
+      { ...request(150, Date.parse('2026-12-08T17:15:00Z')), id: 'la-1' }, // Dec 8 in LA, Dec 9 in Shanghai
+      { ...request(250, Date.parse('2026-12-09T02:10:00Z')), id: 'la-2' }  // Dec 8 in LA, Dec 9 in Shanghai
+    ];
+    const verBefore = db.deviceVersion(guid);
+    const laVerBefore = db.deviceVersion(laGuid);
+    laView.commitSource('la-src', 'v1', laRecords, publishedAt);
+    assert.equal(db.deviceVersion(guid), verBefore, 'unrelated device version stays unchanged');
+    assert.equal(db.deviceVersion(laGuid), laVerBefore + 1, 'written device version increments');
+    const laDirectPacket = makeLeaderboardPacket(laView, 99, publishedAt, calendarFor('Asia/Shanghai'));
+    const laRefPacket = makeLeaderboardPacket({
+      deviceGuid: laView.deviceGuid,
+      calendar: calendarFor('Asia/Shanghai'),
+      details: from => laView.details(from)
+    }, 99, publishedAt);
+    assert.deepEqual(laDirectPacket, laRefPacket);
+    assert.deepEqual(laDirectPacket.daily, [['2026-12-09', 150 + 600 + 250 + 600]]);
   } finally { db.close(); }
+});
+
+test('per-tick sync budget splits large local merges and replica creates across ticks until caught up', async t => {
+  const base = await directory(t);
+  const srcDir = path.join(base, 'src'), dstDir = path.join(base, 'dst'), remoteDir = path.join(base, 'remote');
+  const srcOwner = randomUUID(), dstOwner = randomUUID();
+  const srcDb = openPluginDatabase(srcDir, { owner: srcOwner, timeZone: 'UTC', now: () => now });
+  const dstDb = openPluginDatabase(dstDir, { owner: dstOwner, timeZone: 'UTC', now: () => now });
+  try {
+    // Seed 3 distinct devices into srcDb.
+    const devGuids = [srcDb.deviceGuid, randomUUID(), randomUUID()];
+    for (let i = 0; i < devGuids.length; i++) {
+      srcDb.register(devGuids[i], 'linux', 'UTC');
+      srcDb.view(devGuids[i]).commitSource('s', 'v1', Array.from({ length: 15 }, (_, j) =>
+        syncRecord(`d${i}-r${j}`, now - 10_000 + j * 10, 100 + i * 10)
+      ), now);
+      srcDb.saveSetting('published:' + devGuids[i], now);
+    }
+
+    // 1. mergeFromDatabaseFile with tiny 0.001ms budget splits 3 devices across multiple partial ticks and catches up.
+    const srcFile = pluginDatabasePath(srcDir);
+    const rounds = [];
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const res = await mergeFromDatabaseFile(dstDb, srcFile, { localGuid: dstDb.deviceGuid, maxDurationMs: 0.001, now });
+      rounds.push(res);
+      if (!res.partial) break;
+    }
+    assert.ok(rounds.length >= 2, 'tiny per-tick budget must split multi-device merge across ticks');
+    assert.equal(rounds[0].partial, true, 'first tick returns partial=true');
+    assert.equal(rounds.at(-1).partial, false, 'final tick finishes with partial=false');
+    for (const g of devGuids) {
+      assert.equal(dstDb.view(g)?.buckets(0).reduce((s, b) => s + b.counters[0], 0), 15);
+    }
+
+    // 2. createReplicaSync with tiny budget splits initial create across ticks via syncCursor resume.
+    const collector = createInProcessCollector(remoteDir);
+    const begins = [];
+    const sync = createReplicaSync({
+      db: srcDb, every: 0, batchSize: 10, maxDurationMs: 0.001,
+      targets: () => [{ id: 'p', collector }],
+      send: async (col, method, data) => {
+        if (method === 'replicaBegin') begins.push(data.mode);
+        return col.request(method, data);
+      }
+    });
+    try {
+      for (let step = 0; step < 30; step++) {
+        sync.tick();
+        await delay(40);
+        const rev = await replicaRevision(replicaDatabasePath(remoteDir, srcOwner));
+        if (rev && rev.revision === srcDb.setting('revision', 0)) break;
+      }
+      const finalRep = await replicaRevision(replicaDatabasePath(remoteDir, srcOwner));
+      assert.ok(begins.filter(m => m === 'create').length >= 2, 'create mode resumed across multiple ticks');
+      assert.ok(finalRep, 'replica completed with syncCursor cleared');
+      assert.equal(finalRep.revision, srcDb.setting('revision', 0));
+    } finally {
+      await sync.close();
+      await collector.close();
+    }
+  } finally {
+    srcDb.close();
+    dstDb.close();
+  }
 });

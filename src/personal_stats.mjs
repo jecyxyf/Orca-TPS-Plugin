@@ -28,27 +28,64 @@ export function calendarFor(timeZone) {
     if (key !== undefined && key !== resolved && CALENDAR_CACHE.size < MAX_CALENDAR_CACHE) CALENDAR_CACHE.set(key, existing);
     return existing;
   }
+  const dayCache = new Map();
+  const hourCache = new Map();
+  const intactCache = new Map();
+  const MAX_TS_CACHE = 16_384;
   const calendar = Object.freeze({
     timeZone: resolved,
     day(at) {
+      const hourAligned = Number.isSafeInteger(at) && at % HOUR_MS === 0;
+      if (hourAligned) {
+        const hit = dayCache.get(at);
+        if (hit !== undefined) return hit;
+      }
       let year = '', month = '', day = '';
       for (const part of formatter.formatToParts(at)) {
         if (part.type === 'year') year = part.value;
         else if (part.type === 'month') month = part.value;
         else if (part.type === 'day') day = part.value;
       }
-      return `${year}-${month}-${day}`;
+      const value = `${year}-${month}-${day}`;
+      if (hourAligned) {
+        if (dayCache.size >= MAX_TS_CACHE) dayCache.clear();
+        dayCache.set(at, value);
+      }
+      return value;
     },
     dayAgo(at, days) {
       return new Date(Date.parse(this.day(at) + 'T00:00:00Z') - days * dayMs).toISOString().slice(0, 10);
     },
     hour(at) {
+      const hourAligned = Number.isSafeInteger(at) && at % HOUR_MS === 0;
+      if (hourAligned) {
+        const hit = hourCache.get(at);
+        if (hit !== undefined) return hit;
+      }
       let minute = 0, second = 0;
       for (const part of formatter.formatToParts(at)) {
         if (part.type === 'minute') minute = Number(part.value);
         else if (part.type === 'second') second = Number(part.value);
       }
-      return at - minute * 60_000 - second * 1000 - at % 1000;
+      const value = at - minute * 60_000 - second * 1000 - at % 1000;
+      if (hourAligned) {
+        if (hourCache.size >= MAX_TS_CACHE) hourCache.clear();
+        hourCache.set(at, value);
+      }
+      return value;
+    },
+    intactHour(at) {
+      const hourAligned = Number.isSafeInteger(at) && at % HOUR_MS === 0;
+      if (hourAligned) {
+        const hit = intactCache.get(at);
+        if (hit !== undefined) return hit;
+      }
+      const value = this.hour(at) === this.hour(at + HOUR_MS - 1);
+      if (hourAligned) {
+        if (intactCache.size >= MAX_TS_CACHE) intactCache.clear();
+        intactCache.set(at, value);
+      }
+      return value;
     }
   });
   if (CALENDAR_CACHE.size >= MAX_CALENDAR_CACHE) CALENDAR_CACHE.clear();
@@ -79,26 +116,37 @@ export function makePersonalPacket(db, publishedAt) {
 export function inStatisticsTimeZone(source, calendar) {
   if (source.calendar.timeZone === calendar.timeZone) return source;
   const hours = new Map(), days = new Map(), split = new Map();
-  const dimensions = ({ project, provider, model }) => [project, provider, model];
-  function add(map, row, at) {
-    const key = JSON.stringify([row.day, at, ...dimensions(row)]);
-    if (!map.has(key)) map.set(key, { ...row, at, counters: emptyUsageCounters() });
-    const target = map.get(key).counters;
-    for (let i = 0; i < target.length; i++) target[i] += row.counters[i];
+  const atInfo = new Map();
+  function add(map, day, at, project, provider, model, counters) {
+    const key = `${day}\x1f${at}\x1f${provider}\x1f${model}\x1f${project}`;
+    let entry = map.get(key);
+    if (!entry) {
+      entry = { day, at, project, provider, model, counters: emptyUsageCounters() };
+      map.set(key, entry);
+    }
+    const target = entry.counters;
+    for (let i = 0; i < target.length; i++) target[i] += counters[i];
   }
-  function rebucket(row, start) {
-    const hour = calendar.hour(start);
-    const projected = { ...row, day: calendar.day(start) };
-    add(hours, projected, hour);
-    add(days, projected, 0);
+  function rebucket(day, hour, project, provider, model, counters) {
+    add(hours, day, hour, project, provider, model, counters);
+    add(days, day, 0, project, provider, model, counters);
   }
 
   let firstSplit = Infinity;
   for (const row of source.buckets(1)) {
-    if (calendar.hour(row.at) === calendar.hour(row.at + HOUR_MS - 1)) rebucket(row, row.at);
-    else {
-      split.set(JSON.stringify([row.at, ...dimensions(row)]), { row, counted: emptyUsageCounters() });
-      firstSplit = Math.min(firstSplit, row.at);
+    let info = atInfo.get(row.at);
+    if (!info) {
+      const intact = typeof calendar.intactHour === 'function'
+        ? calendar.intactHour(row.at)
+        : calendar.hour(row.at) === calendar.hour(row.at + HOUR_MS - 1);
+      info = intact ? { intact: true, hour: calendar.hour(row.at), day: calendar.day(row.at) } : { intact: false };
+      atInfo.set(row.at, info);
+    }
+    if (info.intact) {
+      rebucket(info.day, info.hour, row.project, row.provider, row.model, row.counters);
+    } else {
+      split.set(`${row.at}\x1f${row.provider}\x1f${row.model}\x1f${row.project}`, { row, counted: emptyUsageCounters() });
+      if (row.at < firstSplit) firstSplit = row.at;
     }
   }
   if (split.size) {
@@ -106,15 +154,25 @@ export function inStatisticsTimeZone(source, calendar) {
       const project = record.cwd ?? record.project ?? '';
       const model = record.model ?? '';
       const hour = source.calendar.hour(record.completedAt);
-      const data = split.get(JSON.stringify([hour, project, record.provider, model]));
+      const data = split.get(`${hour}\x1f${record.provider}\x1f${model}\x1f${project}`);
       if (!data) continue;
       countUsageRecord(data.counted, record);
-      rebucket({ project, provider: record.provider, model, counters: countUsageRecord(emptyUsageCounters(), record) }, record.completedAt);
+      const counters = countUsageRecord(emptyUsageCounters(), record);
+      rebucket(calendar.day(record.completedAt), calendar.hour(record.completedAt), project, record.provider, model, counters);
     }
     if ([...split.values()].some(({ row, counted }) => row.counters.some((expected, i) =>
       Math.abs(expected - counted[i]) > Number.EPSILON * Math.max(1, Math.abs(expected)) * 32))) return;
   }
-  return { ...source, calendar, buckets: (kind, from = '') => [...(kind === 0 ? days : hours).values()].filter(row => row.day >= from) };
+  const dayRows = [...days.values()];
+  const hourRows = [...hours.values()];
+  return {
+    ...source,
+    calendar,
+    buckets: (kind, from = '') => {
+      const list = kind === 0 ? dayRows : hourRows;
+      return from ? list.filter(row => row.day >= from) : list;
+    }
+  };
 }
 
 function group(rows) {

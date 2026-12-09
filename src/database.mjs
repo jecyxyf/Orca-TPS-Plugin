@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { HOUR_MS, USAGE_COUNTER, countUsageRecord, emptyUsageCounters, requestTokens, usageCounterTokens, validInstallationId } from './leaderboard_stats.mjs';
-import { calendarFor, inStatisticsTimeZone, RETENTION_DAYS } from './personal_stats.mjs';
+import { calendarFor, RETENTION_DAYS } from './personal_stats.mjs';
 import { harnessFamily as channelProvider, normalizeComparePath } from './harnesses.mjs';
 import { openReadonlyDatabase, withTransaction } from './sqlite.mjs';
 
@@ -259,6 +259,8 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
     archived: () => current().archived(),
     archiveRelays: guid => current().archiveRelays(guid),
     devices: () => current().devices(),
+    deviceVersion: guid => current().deviceVersion(guid),
+    deviceMaxAt: guid => current().deviceMaxAt(guid),
     syncManifest: options => current().syncManifest(options),
     isSyncedDevice: guid => current().isSyncedDevice(guid),
     markDirectDevice(guid, expectedGeneration) {
@@ -577,14 +579,10 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
   function setTimeZone(timeZone) {
     const next = calendarFor(timeZone);
     if (next.timeZone === calendar.timeZone) return false;
-    const plan = views.planReprojection(next);
-    if (!plan) return false;
-    runChangeTransaction(change => {
-      plan.apply(change);
+    runChangeTransaction(() => {
       saveSetting('timeZone', next.timeZone);
       return true;
     });
-    plan.commit();
     calendar = next;
     return true;
   }
@@ -598,6 +596,7 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
   function commitSource(source, stamp, records, at = now(), prefix = '', sourceCalendar = calendar, platform) {
     const firstDay = sourceCalendar.dayAgo(at, RETENTION_DAYS - 1);
     const today = sourceCalendar.day(at);
+    let dataChanged = false;
     runChangeTransaction(change => {
       const buckets = new Map();
       let changed = false;
@@ -627,6 +626,7 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
             m.remember.run(other, day + '~');
             change.seen.push([other, day + '~']);
             changed = true;
+            dataChanged = true;
           }
         }
         const body = JSON.stringify(record);
@@ -640,6 +640,7 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
           if (!seen.day.endsWith('~')) {
             saveDetail(id, day, record, body, prefix, platform, change);
             changed = true;
+            dataChanged = true;
           }
           continue;
         }
@@ -649,6 +650,7 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
         saveDetail(id, day, record, body, prefix, platform, change);
         addBucket(buckets, sourceCalendar, record, 1, prefix);
         changed = true;
+        dataChanged = true;
       }
       for (const { dimensions, counters } of buckets.values()) writeBucket(m, dimensions, counters, change);
       const sourceKey = prefix + source;
@@ -666,6 +668,7 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
       }
       return changed;
     });
+    return dataChanged;
   }
 
   function channelDetails(cwd, sessions, prefix = '') {
@@ -772,8 +775,9 @@ function pluginDatabaseViews(main, m, db, ops) {
   const archives = db.setting('archivedDevices', []);
   const range = guid => [keyPrefix(guid), guid + '\x20'];
   const details = main.prepare('SELECT record FROM details WHERE at >= ? AND id >= ? AND id < ? ORDER BY at DESC, id');
+  const detailsRecent = main.prepare('SELECT record FROM details WHERE at >= ? AND +id >= ? AND +id < ? ORDER BY at DESC, id');
   const buckets = main.prepare(`SELECT day, at, project, provider, model, counters FROM buckets
-    WHERE kind=? AND day>=? AND project>=? AND project<? ORDER BY day, at, project, provider, model`);
+    WHERE kind=? AND project>=? AND project<? AND +day>=?`);
   const cursors = main.prepare('SELECT source, stamp FROM scan_progress WHERE source>=? AND source<?');
   // Older details stay only while they are among the newest requests of a folder or session.
   const pruneDetails = main.prepare(PRUNE_DETAILS_SQL);
@@ -785,76 +789,22 @@ function pluginDatabaseViews(main, m, db, ops) {
   const retireDetails = main.prepare('DELETE FROM details WHERE id>=? AND id<?');
   const retireCursors = main.prepare('DELETE FROM scan_progress WHERE source>=? AND source<?');
   const deleteSetting = main.prepare('DELETE FROM settings WHERE key = ?');
-  const deviceBuckets = main.prepare('SELECT kind, day, at, project, provider, model FROM buckets WHERE project>=? AND project<?');
-  const deviceDetailsAll = main.prepare('SELECT id, day, at, record FROM details WHERE id>=? AND id<?');
+  const hasDeviceBucket = main.prepare('SELECT 1 FROM buckets WHERE kind IN (0, 1) AND project>=? AND project<? LIMIT 1');
   const deviceMaxDetailAt = main.prepare('SELECT MAX(at) AS maxAt FROM details WHERE id>=? AND id<?');
+  const sampleFirstQuery = main.prepare("SELECT s.id, d.at FROM seen AS s LEFT JOIN details AS d ON d.id = s.id WHERE s.id>=? AND s.id<? AND substr(s.day,-1)<>'~' ORDER BY s.id ASC LIMIT 16");
+  const sampleLastQuery = main.prepare("SELECT s.id, d.at FROM seen AS s LEFT JOIN details AS d ON d.id = s.id WHERE s.id>=? AND s.id<? AND substr(s.day,-1)<>'~' ORDER BY s.id DESC LIMIT 16");
   const deleteDetailById = main.prepare('DELETE FROM details WHERE id = ?');
   const isSeenSubset = main.prepare(`SELECT 1 FROM seen AS s1
     WHERE s1.id >= ? AND s1.id < ? AND substr(s1.day, -1) <> '~'
     AND NOT EXISTS (SELECT 1 FROM seen AS s2 WHERE s2.id = ? || substr(s1.id, ?)) LIMIT 1`);
   const activeFullImports = new Set();
   const pruned = new Map();
-
-  function planReprojection(nextCalendar) {
-    const updates = [];
-    for (const [guid, source] of sources) {
-      if (source.timeZone === nextCalendar.timeZone) continue;
-      const projected = inStatisticsTimeZone(view(guid), nextCalendar);
-      if (!projected) return null;
-      updates.push({
-        guid,
-        nextSource: { ...source, timeZone: nextCalendar.timeZone },
-        days: projected.buckets(0),
-        hours: projected.buckets(1)
-      });
-    }
-    return {
-      apply(change) {
-        if (!updates.length) return;
-        const nextSources = Object.fromEntries(sources);
-        for (const { guid, nextSource, days, hours } of updates) {
-          const limits = range(guid);
-          const prefix = keyPrefix(guid);
-          for (const row of deviceBuckets.all(...limits)) {
-            const dims = [row.kind, row.day, row.at, row.project, row.provider, row.model];
-            m.deleteBucket.run(...dims);
-            change.deleteBuckets.push(dims);
-          }
-          for (const [kind, rows] of [[0, days], [1, hours]]) {
-            for (const row of rows) {
-              const encoded = JSON.stringify(row.counters);
-              const project = prefix + row.project;
-              m.saveBucket.run(kind, row.day, row.at, project, row.provider, row.model, encoded);
-              change.buckets.push([kind, row.day, row.at, project, row.provider, row.model, encoded]);
-            }
-          }
-          // Keep details.day and seen.day aligned with the reprojected time zone so day-level sync stays exact.
-          for (const row of deviceDetailsAll.all(...limits)) {
-            const nextDay = nextCalendar.day(row.at);
-            if (row.day === nextDay) continue;
-            let parsed = null;
-            try { parsed = JSON.parse(row.record); } catch {}
-            m.addDetail.run(row.id, nextDay, row.at, row.record);
-            change.details.push([row.id, nextDay, row.at, row.record]);
-            if (parsed) ops.indexDetail(row.id, row.at, parsed, prefix, nextSource.platform, change);
-            const seen = m.seen.get(row.id);
-            if (seen && !seen.day.endsWith('~') && seen.day !== nextDay) {
-              m.remember.run(row.id, nextDay);
-              change.seen.push([row.id, nextDay]);
-            }
-          }
-          nextSources[guid] = nextSource;
-        }
-        db.saveSetting('sources', nextSources);
-      },
-      commit() {
-        for (const { guid, nextSource } of updates) {
-          sources.set(guid, nextSource);
-          pruned.delete(guid);
-        }
-      }
-    };
-  }
+  const deviceVersions = new Map();
+  const manifestDigestCache = new Map();
+  const bumpDevice = guid => {
+    deviceVersions.set(guid, (deviceVersions.get(guid) ?? 0) + 1);
+    manifestDigestCache.delete(guid);
+  };
 
   function pruneDevices(at) {
     for (const [guid, source] of sources) {
@@ -865,17 +815,20 @@ function pluginDatabaseViews(main, m, db, ops) {
       const firstDay = calendar.dayAgo(at, RETENTION_DAYS - 1);
       const detailDay = calendar.dayAgo(at, DETAIL_DAYS - 1);
       const cursorCutoff = Date.parse(firstDay + 'T00:00:00Z') - DAY_MS;
+      let removedCount = 0;
       ops.runChangeTransaction(change => {
         const count = pruneBuckets.run(0, firstDay, ...limits).changes + pruneBuckets.run(1, firstDay, ...limits).changes +
           pruneSeen.run(firstDay, ...limits).changes +
           pruneDetails.run(...limits, detailDay, firstDay).changes +
           pruneCursors.run(cursorCutoff, ...limits).changes;
         if (count) {
+          removedCount = count;
           change.prunes.push({ guid, firstDay, detailDay, cursorCutoff });
           return true;
         }
         return false;
       });
+      if (removedCount > 0) bumpDevice(guid);
       pruned.set(guid, today);
     }
   }
@@ -895,6 +848,7 @@ function pluginDatabaseViews(main, m, db, ops) {
       return true;
     });
     sources.set(guid, next);
+    bumpDevice(guid);
   }
 
   function view(guid) {
@@ -904,7 +858,7 @@ function pluginDatabaseViews(main, m, db, ops) {
     const limits = range(guid);
     const currentSource = () => sources.get(guid) ?? source;
     const currentCalendar = () => calendarFor(currentSource().timeZone);
-    const rowValues = (kind, from) => buckets.all(kind, from, ...limits).map(({ project, counters, ...row }) => ({
+    const rowValues = (kind, from) => buckets.all(kind, ...limits, from).map(({ project, counters, ...row }) => ({
       ...row, project: project.slice(prefix.length), counters: JSON.parse(counters)
     }));
     return {
@@ -912,8 +866,11 @@ function pluginDatabaseViews(main, m, db, ops) {
       get calendar() { return currentCalendar(); },
       sourceStamp: key => m.source.get(prefix + key)?.stamp,
       cursors: () => cursors.all(...limits).map(({ source, stamp }) => [source.slice(prefix.length), stamp]),
-      commitSource: (key, stamp, records, at) => ops.commitSource(key, stamp, records, at, prefix, currentCalendar(), currentSource().platform),
-      details: (from = 0) => details.all(from, ...limits).map(row => JSON.parse(row.record)),
+      commitSource: (key, stamp, records, at) => {
+        const changed = ops.commitSource(key, stamp, records, at, prefix, currentCalendar(), currentSource().platform);
+        if (changed) bumpDevice(guid);
+      },
+      details: (from = 0) => (from > 0 ? detailsRecent.all(from, ...limits) : details.all(from, ...limits)).map(row => JSON.parse(row.record)),
       buckets: (kind, from = '') => rowValues(kind, from),
       channelDetails: (cwd, sessions) => ops.channelDetails(normalizeComparePath(cwd, currentSource().platform), sessions, prefix)
     };
@@ -936,6 +893,7 @@ function pluginDatabaseViews(main, m, db, ops) {
     });
     sources.delete(guid);
     pruned.delete(guid);
+    bumpDevice(guid);
     return true;
   }
 
@@ -1000,6 +958,7 @@ function pluginDatabaseViews(main, m, db, ops) {
         return true;
       }, { fullSync: true });
       sources.set(guid, metadata);
+      bumpDevice(guid);
       return true;
     } finally { daily?.close(); old.close(); }
   }
@@ -1108,10 +1067,54 @@ function pluginDatabaseViews(main, m, db, ops) {
       return true;
     });
     sources.set(guid, next);
+    bumpDevice(guid);
     return next;
   }
 
   function syncManifest(options) {
+    if (options?.includeDays === false && !options?.guids) {
+      if (db.setting('version') !== DATABASE_VERSION) return null;
+      if (db.setting('syncCursor', null) !== null) return null;
+      for (const cachedGuid of [...manifestDigestCache.keys()]) {
+        if (!sources.has(cachedGuid)) manifestDigestCache.delete(cachedGuid);
+      }
+      const stale = [];
+      for (const guid of sources.keys()) {
+        if (!validInstallationId(guid)) continue;
+        const ver = deviceVersions.get(guid) ?? 0;
+        if (manifestDigestCache.get(guid)?.version !== ver) stale.push(guid);
+      }
+      if (stale.length) {
+        const fresh = readConnectionSyncManifest(main, { guids: stale, includeDays: false });
+        if (!fresh) return null;
+        for (const guid of stale) {
+          const entry = fresh.devices[guid];
+          if (entry) manifestDigestCache.set(guid, { version: deviceVersions.get(guid) ?? 0, entry });
+        }
+      }
+      const devices = {};
+      let latestAt = 0;
+      for (const guid of sources.keys()) {
+        const cached = manifestDigestCache.get(guid)?.entry;
+        if (!cached) continue;
+        const publishedAt = db.setting('published:' + guid, 0) || 0;
+        const accountId = db.setting('account:' + guid, null);
+        devices[guid] = (cached.publishedAt === publishedAt && cached.accountId === accountId)
+          ? cached
+          : { ...cached, publishedAt, accountId };
+        if (cached.latestAt > latestAt) latestAt = cached.latestAt;
+      }
+      const owner = db.setting('primaryId');
+      const generation = db.setting('generation');
+      const revision = db.setting('revision', 0);
+      return {
+        owner: validInstallationId(owner) ? owner : null,
+        generation: typeof generation === 'string' && generation ? generation : null,
+        revision: Number.isSafeInteger(revision) ? revision : 0,
+        latestAt,
+        devices
+      };
+    }
     return readConnectionSyncManifest(main, options);
   }
 
@@ -1236,6 +1239,7 @@ function pluginDatabaseViews(main, m, db, ops) {
     });
     sources.set(guid, next);
     pruned.delete(guid);
+    bumpDevice(guid);
     return true;
   }
 
@@ -1348,6 +1352,7 @@ function pluginDatabaseViews(main, m, db, ops) {
       return true;
     });
     pruned.delete(guid);
+    if (applied > 0) bumpDevice(guid);
     return applied;
   }
 
@@ -1401,6 +1406,7 @@ function pluginDatabaseViews(main, m, db, ops) {
       if (changed) applySyncedMetadata(guid, metadata, maxMergedAt);
       return changed;
     });
+    if (applied > 0) bumpDevice(guid);
     return { applied };
   }
 
@@ -1422,6 +1428,7 @@ function pluginDatabaseViews(main, m, db, ops) {
       }
       return changed;
     });
+    if (applied > 0) bumpDevice(guid);
     return applied;
   }
 
@@ -1432,6 +1439,7 @@ function pluginDatabaseViews(main, m, db, ops) {
       updated = applySyncedMetadata(guid, metadata, 0);
       return updated;
     });
+    if (updated) manifestDigestCache.delete(guid);
     return updated;
   }
 
@@ -1486,17 +1494,32 @@ function pluginDatabaseViews(main, m, db, ops) {
     if (sources.size <= 1) return [];
     const protectedSet = new Set(activeGuids);
     protectedSet.add(db.deviceGuid);
-    const manifest = syncManifest({ includeDays: false });
-    if (!manifest) return [];
-    const entries = Object.values(manifest.devices);
+    const entries = [];
+    for (const [guid, source] of sources) {
+      if (!validInstallationId(guid) || !source || typeof source.platform !== 'string') continue;
+      const limits = range(guid);
+      const lo = limits[0];
+      const seen = deviceSeenCountQuery.get(...limits)?.n ?? 0;
+      const hasBuckets = Boolean(hasDeviceBucket.get(...limits));
+      const latestAt = deviceMaxDetailAt.get(...limits)?.maxAt ?? 0;
+      const publishedAt = db.setting('published:' + guid, 0) || 0;
+      let sampleIds = [];
+      if (seen >= 2) {
+        const sampleMap = new Map();
+        for (const row of sampleFirstQuery.all(...limits)) sampleMap.set(row.id.slice(lo.length), row.at ?? null);
+        for (const row of sampleLastQuery.all(...limits)) sampleMap.set(row.id.slice(lo.length), row.at ?? null);
+        sampleIds = [...sampleMap.entries()];
+      }
+      entries.push({ guid, platform: source.platform, seen, hasBuckets, latestAt, publishedAt, sampleIds });
+    }
     const retired = [];
     for (const entry of entries) {
       if (protectedSet.has(entry.guid)) continue;
-      if (entry.seen === 0 && entry.buckets === 0) {
+      if (entry.seen === 0 && !entry.hasBuckets) {
         if (retireDevice(entry.guid)) retired.push(entry.guid);
         continue;
       }
-      const sampleIds = entry.sampleIds ?? [];
+      const sampleIds = entry.sampleIds;
       if (sampleIds.length < 2) continue;
       const entryLimits = range(entry.guid);
       const suffixStart = entryLimits[0].length + 1;
@@ -1528,12 +1551,14 @@ function pluginDatabaseViews(main, m, db, ops) {
   }
 
   return {
-    register, retireDevice, view, importHistory, retainArchive, pruneDevices, planReprojection,
+    register, retireDevice, view, importHistory, retainArchive, pruneDevices,
     syncManifest, dayDetailCount, dayTokens, deviceTokens, missingDetailIds, findDuplicateDevice, pruneDuplicateDevices,
     isSyncedDevice, markDirectDevice,
     beginDeviceFullImport, cancelDeviceFullImport, applyDeviceFullBatch, finishDeviceFullImport,
     replaceDeviceDay, mergeDeviceDetails, mergeDeviceAliases, syncDeviceMetadata, mergeDeviceCursors,
     devices: () => [...sources.keys()],
+    deviceVersion: guid => deviceVersions.get(guid) ?? 0,
+    deviceMaxAt: guid => (validInstallationId(guid) ? (deviceMaxDetailAt.get(...range(guid))?.maxAt ?? 0) : 0),
     archiveRelays: guid => db.setting(`archiveRelays:${guid}`, {}),
     archived: () => archives.filter(guid => !db.setting(`imported:${guid}`)).map(guid => db.setting(`archive:${guid}`))
   };
@@ -1830,8 +1855,12 @@ export function readConnectionSyncManifest(connection, { guids = null, includeDa
   const sourcesMap = read('sources', {});
   const wanted = Array.isArray(guids) ? new Set(guids) : null;
   const seenQuery = connection.prepare('SELECT id, day FROM seen WHERE id>=? AND id<?');
-  const detailQuery = connection.prepare('SELECT day, COUNT(*) AS n, MAX(at) AS maxAt FROM details WHERE id>=? AND id<? GROUP BY day');
-  const bucketQuery = connection.prepare('SELECT day, counters FROM buckets WHERE kind=0 AND project>=? AND project<?');
+  const detailQuery = includeDays
+    ? connection.prepare('SELECT day, COUNT(*) AS n, MAX(at) AS maxAt FROM details WHERE id>=? AND id<? GROUP BY day')
+    : connection.prepare('SELECT MAX(at) AS maxAt FROM details WHERE id>=? AND id<?');
+  const bucketQuery = includeDays
+    ? connection.prepare('SELECT day, counters FROM buckets WHERE kind=0 AND project>=? AND project<?')
+    : connection.prepare('SELECT counters FROM buckets WHERE kind=0 AND project>=? AND project<?');
   const sampleFirstQuery = connection.prepare("SELECT s.id, d.at FROM seen AS s LEFT JOIN details AS d ON d.id = s.id WHERE s.id>=? AND s.id<? AND substr(s.day,-1)<>'~' ORDER BY s.id ASC LIMIT 16");
   const sampleLastQuery = connection.prepare("SELECT s.id, d.at FROM seen AS s LEFT JOIN details AS d ON d.id = s.id WHERE s.id>=? AND s.id<? AND substr(s.day,-1)<>'~' ORDER BY s.id DESC LIMIT 16");
   const devices = {};
@@ -1840,32 +1869,40 @@ export function readConnectionSyncManifest(connection, { guids = null, includeDa
     if (!validInstallationId(guid) || !source || typeof source.platform !== 'string') continue;
     if (wanted && !wanted.has(guid)) continue;
     const lo = keyPrefix(guid), hi = guid + '\x20';
-    const days = {};
-    const ensureDay = d => (days[d] ??= { seen: 0, hash: 0, details: 0, maxAt: 0, buckets: 0, tokens: 0 });
+    const days = includeDays ? {} : null;
+    const ensureDay = includeDays ? (d => (days[d] ??= { seen: 0, hash: 0, details: 0, maxAt: 0, buckets: 0, tokens: 0 })) : null;
     let seenTotal = 0, hashTotal = 0, bucketTotal = 0, tokenTotal = 0;
     for (const row of seenQuery.iterate(lo, hi)) {
       if (row.day.endsWith('~')) continue;
-      const entry = ensureDay(row.day);
       const h = requestIdHash(row.id);
-      entry.seen++;
-      entry.hash = (entry.hash + h) >>> 0;
+      if (includeDays) {
+        const entry = ensureDay(row.day);
+        entry.seen++;
+        entry.hash = (entry.hash + h) >>> 0;
+      }
       seenTotal++;
       hashTotal = (hashTotal + h) >>> 0;
     }
     let deviceLatestAt = 0;
-    for (const row of detailQuery.all(lo, hi)) {
-      const entry = ensureDay(row.day);
-      entry.details = row.n;
-      entry.maxAt = row.maxAt ?? 0;
-      if (entry.maxAt > deviceLatestAt) deviceLatestAt = entry.maxAt;
+    if (includeDays) {
+      for (const row of detailQuery.all(lo, hi)) {
+        const entry = ensureDay(row.day);
+        entry.details = row.n;
+        entry.maxAt = row.maxAt ?? 0;
+        if (entry.maxAt > deviceLatestAt) deviceLatestAt = entry.maxAt;
+      }
+    } else {
+      deviceLatestAt = detailQuery.get(lo, hi)?.maxAt ?? 0;
     }
     for (const row of bucketQuery.iterate(lo, hi)) {
-      const entry = ensureDay(row.day);
-      entry.buckets++;
       bucketTotal++;
       let rowTokens = 0;
       try { rowTokens = usageCounterTokens(JSON.parse(row.counters)); } catch {}
-      entry.tokens += rowTokens;
+      if (includeDays) {
+        const entry = ensureDay(row.day);
+        entry.buckets++;
+        entry.tokens += rowTokens;
+      }
       tokenTotal += rowTokens;
     }
     if (deviceLatestAt > overallLatestAt) overallLatestAt = deviceLatestAt;
@@ -2209,8 +2246,10 @@ export function exportDatabaseDeviceBatch(filename, options) {
   }
 }
 
-export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, generation, batchSize = 500 } = {}) {
-  let changed = false, devicesMerged = 0, rowsApplied = 0;
+export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, generation, batchSize = 500, maxDurationMs = 0 } = {}) {
+  let changed = false, devicesMerged = 0, rowsApplied = 0, partial = false;
+  const startedAt = maxDurationMs > 0 ? performance.now() : 0;
+  const overBudget = () => maxDurationMs > 0 && (devicesMerged > 0 || rowsApplied > 0) && (performance.now() - startedAt) >= maxDurationMs;
 
   async function readAllBatches(request) {
     const all = [];
@@ -2225,6 +2264,10 @@ export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, g
   }
 
   for (const plan of plans) {
+    if (overBudget()) {
+      partial = true;
+      break;
+    }
     if (plan.mode === 'full') {
       if (!db.beginDeviceFullImport(plan.guid, generation)) continue;
       try {
@@ -2256,6 +2299,7 @@ export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, g
 
     let deviceChanged = false;
     let retiredMidPlan = false;
+    let planPartial = false;
     const replacedDays = new Set();
     const fetchDayDetails = async (day, afterAt) => {
       let appliedTotal = 0;
@@ -2275,6 +2319,7 @@ export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, g
       return appliedTotal;
     };
     for (const day of plan.replaceDays ?? []) {
+      if (overBudget()) { planPartial = true; break; }
       if (!db.view(plan.guid)) { retiredMidPlan = true; break; }
       const [buckets, seen, details] = await Promise.all([
         readAllBatches({ guid: plan.guid, kind: 'day_buckets', day }),
@@ -2291,6 +2336,7 @@ export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, g
     }
     const mixedZoneDaysToCheck = [];
     for (const slice of plan.detailSlices ?? []) {
+      if (planPartial || overBudget()) { planPartial = true; break; }
       if (retiredMidPlan || !db.view(plan.guid)) { retiredMidPlan = true; break; }
       if (replacedDays.has(slice.day)) continue;
       let sliceApplied = 0;
@@ -2354,9 +2400,10 @@ export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, g
     }
     // Across different timezones, only scan full details for in-place token upgrades if device-level
     // totals still disagree AFTER all missing IDs have been merged.
-    if (!retiredMidPlan && plan.checkMixedZoneTokens && mixedZoneDaysToCheck.length &&
+    if (!retiredMidPlan && !planPartial && plan.checkMixedZoneTokens && mixedZoneDaysToCheck.length &&
         db.view(plan.guid) && db.deviceTokens(plan.guid) !== plan.remoteTokens) {
       for (const day of mixedZoneDaysToCheck) {
+        if (overBudget()) { planPartial = true; break; }
         if (retiredMidPlan || !db.view(plan.guid)) { retiredMidPlan = true; break; }
         const applied = await fetchDayDetails(day, 0);
         if (applied > 0) {
@@ -2366,16 +2413,22 @@ export async function applyDeviceSyncPlans(db, plans, fetchBatch, { localGuid, g
       }
     }
     if (!retiredMidPlan && deviceChanged && db.view(plan.guid)) {
-      const cursors = await readAllBatches({ guid: plan.guid, kind: 'scan_progress' });
-      if (cursors.length && db.view(plan.guid)) {
-        const preserveExisting = plan.guid === localGuid || !db.isSyncedDevice(plan.guid);
-        db.mergeDeviceCursors(plan.guid, cursors, { preserveExisting }, generation);
+      if (!planPartial) {
+        const cursors = await readAllBatches({ guid: plan.guid, kind: 'scan_progress' });
+        if (cursors.length && db.view(plan.guid)) {
+          const preserveExisting = plan.guid === localGuid || !db.isSyncedDevice(plan.guid);
+          db.mergeDeviceCursors(plan.guid, cursors, { preserveExisting }, generation);
+        }
       }
       changed = true;
       devicesMerged++;
     }
+    if (planPartial) {
+      partial = true;
+      break;
+    }
   }
-  return { changed, devicesMerged, rowsApplied };
+  return { changed, devicesMerged, rowsApplied, partial };
 }
 
 // Merges into one database run one at a time: two concurrent imports of the same device would interleave
@@ -2404,8 +2457,9 @@ export function syncFromSource(db, source, options = {}) {
 
 async function syncFromSourceNow(db, source, {
   fetchDeviceDays, fetchBatch, beginSnapshot = null, endSnapshot = null,
-  localGuid = null, allowLocal = true, directGuids = null, generation, batchSize = 500, now = Date.now()
+  localGuid = null, allowLocal = true, directGuids = null, generation, batchSize = 500, maxDurationMs = 0, now = Date.now()
 } = {}) {
+  const startedAt = maxDurationMs > 0 ? performance.now() : 0;
   const findDuplicateDevice = remote => db.findDuplicateDevice(remote);
   const localDigest = db.syncManifest({ includeDays: false });
   const localDevices = localDigest?.devices ?? {};
@@ -2423,7 +2477,7 @@ async function syncFromSourceNow(db, source, {
   }
   const { full, days } = selectSyncDevices(localDevices, remoteDevices, { localGuid, allowLocal, findDuplicateDevice });
   if (!full.length && !days.length) {
-    return { changed: metadataChanged, devicesMerged: 0, rowsApplied: 0, devicesChecked: 0 };
+    return { changed: metadataChanged, devicesMerged: 0, rowsApplied: 0, devicesChecked: 0, partial: false };
   }
   const snap = beginSnapshot ? await beginSnapshot() : null;
   const snapshotId = typeof snap === 'string' ? snap : (snap?.snapshotId ?? null);
@@ -2457,7 +2511,12 @@ async function syncFromSourceNow(db, source, {
         plans.push(plan);
       }
     }
+    let partialDays = false;
     for (const guid of daysToCheck) {
+      if (maxDurationMs > 0 && plans.length > 0 && (performance.now() - startedAt) >= maxDurationMs) {
+        partialDays = true;
+        break;
+      }
       const remoteDevice = await fetchDeviceDays(guid, snapshotId);
       if (!remoteDevice?.days) continue;
       const localDevice = db.syncManifest({ guids: [guid] })?.devices?.[guid];
@@ -2465,21 +2524,29 @@ async function syncFromSourceNow(db, source, {
       if (!localDevice) continue;
       plans.push(...planDeviceSync({ [guid]: localDevice }, { [guid]: remoteDevice }, { findDuplicateDevice, now }));
     }
-    if (!plans.length) return { changed: metadataChanged, devicesMerged: 0, rowsApplied: 0, devicesChecked: daysToCheck.length };
+    if (!plans.length) return { changed: metadataChanged, devicesMerged: 0, rowsApplied: 0, devicesChecked: daysToCheck.length, partial: partialDays };
     if (directGuids?.size) {
       for (const plan of plans) {
         if (directGuids.has(plan.guid) && plan.metadata) plan.metadata = { ...plan.metadata, direct: true };
       }
     }
+    const remainingMs = maxDurationMs > 0 ? Math.max(1, maxDurationMs - (performance.now() - startedAt)) : 0;
     const batchFn = snapshotId !== null ? request => fetchBatch({ ...request, snapshotId }) : fetchBatch;
-    const result = await applyDeviceSyncPlans(db, plans, batchFn, { localGuid, generation, batchSize });
-    return { ...result, changed: result.changed || metadataChanged, devicesChecked: daysToCheck.length };
+    const result = await applyDeviceSyncPlans(db, plans, batchFn, { localGuid, generation, batchSize, maxDurationMs: remainingMs });
+    return {
+      ...result,
+      changed: result.changed || metadataChanged,
+      devicesChecked: daysToCheck.length,
+      partial: Boolean(result.partial || partialDays)
+    };
   } finally {
     if (snapshotId !== null && endSnapshot) await endSnapshot(snapshotId).catch(() => {});
   }
 }
 
-export function mergeFromDatabaseFile(db, filename, { localGuid, allowLocal = true, directGuids = null, generation, batchSize = 500, now } = {}) {
+const yieldEventLoop = () => new Promise(resolve => setImmediate(resolve));
+
+export function mergeFromDatabaseFile(db, filename, { localGuid, allowLocal = true, directGuids = null, generation, batchSize = 500, maxDurationMs = 0, now } = {}) {
   // Open the source database inside serializedMerge so no file handle or read lock is held while waiting in queue.
   return serializedMerge(db, async () => {
     let conn;
@@ -2494,13 +2561,17 @@ export function mergeFromDatabaseFile(db, filename, { localGuid, allowLocal = tr
       const source = readConnectionSyncManifest(conn, { includeDays: false });
       if (!source) throw new Error('Source database temporarily unavailable');
       return await syncFromSourceNow(db, source, {
-        fetchDeviceDays: guid => {
+        fetchDeviceDays: async guid => {
+          await yieldEventLoop();
           const manifest = readConnectionSyncManifest(conn, { guids: [guid] });
           if (!manifest) throw new Error('Source database temporarily unavailable');
           return manifest.devices?.[guid] ?? null;
         },
-        fetchBatch: request => exportConnectionDeviceBatch(conn, request),
-        localGuid, allowLocal, directGuids, generation, batchSize, now
+        fetchBatch: async request => {
+          await yieldEventLoop();
+          return exportConnectionDeviceBatch(conn, request);
+        },
+        localGuid, allowLocal, directGuids, generation, batchSize, maxDurationMs, now
       });
     } finally {
       try { if (conn.isTransaction) conn.exec('COMMIT'); } catch {}

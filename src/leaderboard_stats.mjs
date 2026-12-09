@@ -114,8 +114,9 @@ const add = (map, key, amount) => map.set(key, (map.get(key) ?? 0) + amount);
 
 const MAX_SAMPLE_PAYLOAD_BYTES = 420 * 1024;
 
-export function makeLeaderboardPacket(db, accountId, publishedAt) {
-  const calendar = db.calendar;
+export function makeLeaderboardPacket(db, accountId, publishedAt, targetCalendar = db.calendar) {
+  const calendar = targetCalendar ?? db.calendar;
+  const sameZone = db.calendar?.timeZone === calendar.timeZone;
   const currentHour = hourStart(publishedAt);
   const firstHour = currentHour - 720 * HOUR_MS;
   const recentFrom = publishedAt - SPEED_SAMPLE_WINDOW_MS;
@@ -124,19 +125,19 @@ export function makeLeaderboardPacket(db, accountId, publishedAt) {
   let usedBuckets = false;
 
   if (typeof db.buckets === 'function' && isHourStart(calendar.hour(publishedAt))) {
-    const oldestDay = calendar.day(firstHour);
+    const oldestDay = sameZone ? calendar.day(firstHour) : calendar.dayAgo(firstHour, 2);
     const bucketRows = db.buckets(1, oldestDay);
     let integral = true;
     for (const row of bucketRows) {
       if (row.at < firstHour || row.at >= currentHour) continue;
-      if (!isHourStart(row.at)) {
+      if (!isHourStart(row.at) || (!sameZone && calendar.hour(row.at) !== row.at)) {
         integral = false;
         break;
       }
       const tokens = usageCounterTokens(row.counters);
       if (!Number.isSafeInteger(tokens) || tokens < 0) continue;
       add(hourTotals, row.at, tokens);
-      add(daily, row.day, tokens);
+      add(daily, sameZone ? row.day : calendar.day(row.at), tokens);
     }
     if (integral) usedBuckets = true;
     else {
