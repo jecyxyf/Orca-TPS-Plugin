@@ -115,7 +115,7 @@ export function createTpsController(orca, {
   }
 
   const publish = createControllerPublisher(orca, {
-    state, t, locale: () => locales?.code, isStopped: () => stopped, noteFreshRecords
+    state, t, isStopped: () => stopped, noteFreshRecords
   });
 
   function rememberOpenTargets(context, current) {
@@ -324,37 +324,16 @@ export function createTpsController(orca, {
   return { start, stop, refresh, checkActive, state, refreshLocale: () => publish(true) };
 }
 
-function createControllerPublisher(orca, { state, t, locale, isStopped, noteFreshRecords }) {
-  let lastSnapshot, lastStatus, sequence = 0, statusQueue = Promise.resolve();
+function createControllerPublisher(orca, { state, t, isStopped, noteFreshRecords }) {
+  let lastSnapshot;
   return function publish(force = false) {
     if (isStopped()) return Promise.resolve();
     const snapshot = state(), signature = JSON.stringify(snapshot);
-    if (!force && signature === lastSnapshot) return statusQueue;
+    if (!force && signature === lastSnapshot) return Promise.resolve();
     lastSnapshot = signature;
-    const published = ++sequence;
     try { orca.panels.post('tps.changed', snapshot); }
     catch { orca.log(t('notice.panel-push-failed')); }
     noteFreshRecords(snapshot.records);
-
-    const [latest] = snapshot.records;
-    const speed = formatSpeedDisplay(latest, locale()), cache = formatHitRatePercent(latest?.cacheHitRate, locale());
-    const text = t('status.speed-and-cache', speed, cache);
-    const tooltip = cleanText([
-      snapshot.activeSession
-        ? t('status.session-title', t(snapshot.activeSession.provider === 'channel' ? 'current-channel' : 'current-conversation'), snapshot.activeSession.title)
-        : snapshot.emptyMessage,
-      t('status.latest-speed-note'),
-      t(snapshot.loading ? 'status.refreshing' : snapshot.warnings.length ? 'status.partial-data' : 'status.click-refresh')
-    ].join('\n'), 256);
-    const status = JSON.stringify({ text, tooltip });
-    // Serialize writes so an older asynchronous update cannot win after a switch.
-    statusQueue = statusQueue.then(async () => {
-      if (isStopped() || published !== sequence || status === lastStatus) return;
-      try {
-        await orca.host.call('statusBar.update', { id: 'speed', text, tooltip, tone: 'success', visible: true });
-        lastStatus = status;
-      } catch { orca.log(t('notice.status-unavailable')); }
-    });
-    return statusQueue;
+    return Promise.resolve();
   };
 }

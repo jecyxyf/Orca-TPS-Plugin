@@ -54,7 +54,7 @@ TPS Plugin 在 Orca 右侧栏显示 AI 请求的 Token 用量和生成速度。�
 - 跟随当前 Orca 频道，最多显示最近 100 次请求，并展示对应 Harness 图标、子代理/代理标识与更新时间。
 - 查看模型、输出量（Tokens）、生成速度（tokens/s）、请求耗时、首字延迟（有记录时）和缓存命中率。
 - 收到新请求时触发极光边框流光与彩虹星尘粒子动画，可见卡片的 Harness 图标还会随机做出小动作。
-- Orca 底部状态栏实时显示最新速度和缓存命中率（估算速度带 `≈` 标记），标题栏支持一键跳转并 Star 仓库。
+- 标题栏支持一键跳转并 Star 仓库；基于日志估算的生成速度带 `≈` 标记。
 
 <p align="center">
   <img src="./assets/readme/zh-CN/current-data.jpg" width="270" alt="中文当前数据页，展示 Codex、Claude、Hermes、OpenCode 和 Pi 的请求卡片">
@@ -66,7 +66,7 @@ TPS Plugin 在 Orca 右侧栏显示 AI 请求的 Token 用量和生成速度。�
 - 汇总显示总用量（含缓存读写）、请求数和今日最大单次速度；新数据到来时触发数字滚动增长、行闪光和 `+Δ` 增量提示。
 - **模型数据**顶部配备彩色分段占比条，支持按**用量**或**均速**排序切换，对齐显示各模型图标、用量、请求数与平均速度。
 - 365 天**活跃星图**支持下落唤醒入场动画与星点闪烁效果；开启 **SSH数据采集同步** 后自动合并本机与 SSH 主机用量。
-- 右上角提供 **SSH数据采集同步** 开关（默认关闭），统一控制是否通过 SSH 采集已连接主机的 Token 数据并分批压缩同步到远程独立副本路径；关闭时不发起任何 SSH 连接。
+- 右上角提供 **SSH数据采集同步** 开关（默认关闭），统一控制是否通过 SSH 采集已连接主机的 Token 数据并分批压缩同步到远程独立副本路径；**SSH 采集与同步仅支持免密密钥连接**（不支持交互式输密码），关闭时不发起任何 SSH 连接。
 
 <p align="center">
   <img src="./assets/readme/zh-CN/personal-stats.jpg" width="270" alt="中文个人统计页，展示用量汇总、模型占比条、模型均速和活跃星图">
@@ -117,7 +117,7 @@ TPS Plugin 在 Orca 右侧栏显示 AI 请求的 Token 用量和生成速度。�
 
 - 本机插件每秒采集本机用量写入 `~/.orca/tpsplugin/sync/tpslugin.db`，面板缓存存放在 `~/.orca/tpsplugin/panel-cache.sqlite`（不写入 Orca 私有配置目录）。
 - 写入前会检查本地主库是否还在指定路径。文件缺失时，插件会自动建库并重新采集仍可读取的用量记录，无需重启 Orca。
-- 个人统计页右侧的 **SSH数据采集同步** 开关默认关闭。关闭时不发起任何 SSH 连接（仅会在本地自动合并本机 `~/.orca/tpsplugin/sync/replicas/` 中已有的完整副本）；开启后才通过临时 SSH Node.js 进程采集已连接主机的 Token 数据写入本地主库（模块载入内存后立即删除临时文件，随 Orca 关闭自动退出），同时每 3 秒执行双向多机数据库同步：各主机在 `~/.orca/tpsplugin/sync/sync-state.json` 与 `~/.orca/tpsplugin/sync/sync-peers.json` 中记录库文件大小、修改时间和最新时间戳，未变化时直接跳过，发现变化时按设备和时间戳只拉取缺失时段并按请求编号去重合并，再把本地主库分批压缩增量推送到远程 `~/.orca/tpsplugin/sync/replicas/<主库ID>.db`（与对方主库隔离，支持断线续传、增量更新、中断保护以及 `replicaHosts` 名单过滤）。关闭开关会立即断开全部 SSH 采集进程。
+- 个人统计页右侧的 **SSH数据采集同步** 开关默认关闭。关闭时不发起任何 SSH 连接（仅会在本地自动合并本机 `~/.orca/tpsplugin/sync/replicas/` 中已有的完整副本）；开启后才通过临时 SSH Node.js 进程采集已连接主机的 Token 数据写入本地主库（后台使用 OpenSSH 静默模式 `BatchMode=yes` 与主机校验 `StrictHostKeyChecking=yes`，**仅支持免密密钥连接，不支持弹窗输密码**；模块载入内存后立即删除临时文件，随 Orca 关闭自动退出），同时每 3 秒执行双向多机数据库同步：各主机在 `~/.orca/tpsplugin/sync/sync-state.json` 与 `~/.orca/tpsplugin/sync/sync-peers.json` 中记录库文件大小、修改时间和最新时间戳，未变化时直接跳过，发现变化时按设备和时间戳只拉取缺失时段并按请求编号去重合并，再把本地主库分批压缩增量推送到远程 `~/.orca/tpsplugin/sync/replicas/<主库ID>.db`（与对方主库隔离，支持断线续传、增量更新、中断保护以及 `replicaHosts` 名单过滤）。关闭开关会立即断开全部 SSH 采集进程。
 - 从旧版管家（1.6.5–1.6.8.1）升级时，首次启动会自动导入本地旧库历史（开启 SSH数据采集同步 后导入远程旧库）并清理旧版管家程序文件，不改动原有 `database` 目录。
 - **隐私与网络说明**：默认可选天梯榜服务地址为 `https://itps8.com`。[服务端说明](./server/README.md) 在你主动登录或打开天梯榜前，插件不会向 `https://itps8.com` 发送任何请求，且远程 SSH 主机永远不会连接天梯榜或接收你的登录令牌。登录后的设备仅上报逐次请求的时间、Token 数、生成速度、模型名、工具名、统计时区与设备 ID，绝不上传提示词、代码、文件路径或原始会话内容。服务端只在内存中计算用量和速度排名，仅把 GitHub 账号 ID、用户名、登录态与封禁状态保存在服务器状态文件 `leaderboard.bin` 中。
 - **数据清理命令**：插件提供 **Remove Local TPS Data**（清除本机 `~/.orca/tpsplugin`、插件存储与本地天梯榜登录令牌）和 **Remove TPS Data from SSH Hosts**（自动关闭 SSH 同步并清理已连接 SSH 主机上的 `~/.orca/tpsplugin`）两条命令，方便彻底卸载清理。
@@ -127,12 +127,12 @@ TPS Plugin 在 Orca 右侧栏显示 AI 请求的 Token 用量和生成速度。�
 > [!IMPORTANT]
 > **升级说明**
 >
-> - **从 1.6.4 及更早版本升级**：1.6.5 起调整了插件结构并迁移了天梯榜服务器，请先在 Orca 中卸载旧版，再安装 **1.6.10**。
+> - **从 1.6.4 及更早版本升级**：1.6.5 起调整了插件结构并迁移了天梯榜服务器，请先在 Orca 中卸载旧版，再安装 **1.6.12**。
 > - **从 1.6.5–1.6.8.1 升级**：插件 ID 已统一为 `tps-plugin`，可直接原地升级，自动导入旧版管家历史并清理旧管家程序，保留原有旧库目录。
 
-- **环境要求**　Windows 或 Linux 上使用 Orca 1.4.260 或更新版本。采集 SSH 工作区用量时，远程主机需安装支持 SQLite 和 zstd 的 Node.js 22.15 或更新版本。
+- **环境要求**　Windows 或 Linux 上使用 Orca 1.4.260 或更新版本。采集 SSH 工作区用量时，远程主机需安装支持 SQLite 和 zstd 的 Node.js 22.15 或更新版本，且**仅支持 SSH 免密密钥连接**（需通过 `~/.ssh/config` 或本机默认密钥完成免密登录并信任主机指纹，不支持交互式密码登录）。
 - **插件目录安装**　在 **Orca → 设置 → 插件** 中搜索 **TPS**，选择 **jecyxyf** 发布的插件，安装并确认权限。[查看插件条目](https://api.onorca.dev/plugins/jecyxyf/orca-tps-plugin)
-- **从 GitHub Release 安装 1.6.10**　下载并解压[1.6.10 源码 ZIP](https://github.com/jecyxyf/Orca-TPS-Plugin/archive/refs/tags/v1.6.10.zip)（或在本地切到 `v1.6.10` 标签）。在 Orca 的 **设置 → 插件 → 开发目录** 中添加包含 `orca-plugin.json` 的目录，然后启用插件。
-- **打开插件与 SSH 数据采集同步**　在 Orca 右侧栏打开 **TPS Plugin**。SSH数据采集同步 默认关闭（零 SSH 连接），需要统计和同步 SSH 主机时可在**个人统计**页右上角手动开启；如需只向部分主机同步副本，可在插件设置 **Token database replica hosts** 中填入主机名称或 SSH ID（英文逗号分隔）。
+- **从 GitHub Release 安装 1.6.12**　下载并解压[1.6.12 源码 ZIP](https://github.com/jecyxyf/Orca-TPS-Plugin/archive/refs/tags/v1.6.12.zip)（或在本地切到 `v1.6.12` 标签）。在 Orca 的 **设置 → 插件 → 开发目录** 中添加包含 `orca-plugin.json` 的目录，然后启用插件。
+- **打开插件与 SSH 数据采集同步**　在 Orca 右侧栏打开 **TPS Plugin**。SSH数据采集同步 默认关闭（零 SSH 连接），需要统计和同步 SSH 主机时可在**个人统计**页右上角手动开启（仅支持免密密钥登录的 SSH 主机）；如需只向部分主机同步副本，可在插件设置 **Token database replica hosts** 中填入主机名称或 SSH ID（英文逗号分隔）。
 
 [MIT 许可](./LICENSE) · [第三方许可声明](./THIRD_PARTY_NOTICES.md)

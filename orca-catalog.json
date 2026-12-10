@@ -11,7 +11,7 @@
         "url": "https://github.com/jecyxyf/Orca-TPS-Plugin.git",
         "ref": "release"
       },
-      "description": "Track request speed in Orca, store usage in local SQLite, optionally collect and sync SSH hosts, and optionally join the live leaderboard at itps8.com.",
+      "description": "Track request speed in Orca, store usage in local SQLite, optionally collect and sync SSH hosts (passwordless key-based SSH only), and optionally join the live leaderboard at itps8.com.",
       "categories": [
         "productivity"
       ],

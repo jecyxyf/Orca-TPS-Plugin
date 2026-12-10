@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Removed the bottom Orca status bar item (`statusBarItems` and `statusBar.update` calls) and cleaned up unused status-bar locale keys.
+- Clarified in the READMEs, plugin manifest, and catalog description that optional SSH collection and sync support passwordless key-based SSH only (`BatchMode=yes`, `StrictHostKeyChecking=yes`).
+
 ## [1.6.11] - 2026-12-09
 
 ### Added

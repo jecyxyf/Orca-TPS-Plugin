@@ -248,7 +248,7 @@ export function leaderboardSnapshotForMode({ calendar, ...hourly }, mode) {
 }
 
 export function createTokensRankings(bans = new Map()) {
-  let version = 0, snapshot, lastHourCutoff;
+  let version = 0, snapshot, lastHourCutoff, lastMidnight;
   const accounts = new Map();
   const accountsWithRecent = new Set();
   const leaders = boardLimits.map(() => []);
@@ -299,6 +299,7 @@ export function createTokensRankings(bans = new Map()) {
 
   function updateAccounts(entries, at, cutoff, midnight) {
     const hourlyFrom = cutoff - dayMs;
+    const windowRolled = cutoff !== lastHourCutoff || midnight !== lastMidnight;
     expireSpeeds(hourlyFrom, 0);
     if (cutoff !== lastHourCutoff) {
       for (const row of leaders[calendarSpeedIndex]) {
@@ -309,6 +310,7 @@ export function createTokensRankings(bans = new Map()) {
       }
       lastHourCutoff = cutoff;
     }
+    lastMidnight = midnight;
     expireSpeeds(midnight, 1);
     const touched = new Map();
     const earliest = cutoff - RANKING_HOURS.at(-1) * HOUR_MS;
@@ -465,24 +467,41 @@ export function createTokensRankings(bans = new Map()) {
       }
       row.speeds = speeds;
     }
+    if (windowRolled) {
+      for (const row of accounts.values()) {
+        if (touched.has(row)) continue;
+        for (const [deviceGuid, device] of row.devices) {
+          if (device.publishedAt < earliest) row.devices.delete(deviceGuid);
+        }
+        const scores = usageScores(row.devices, cutoff, midnight);
+        for (let i = 0; i < scores.length; i++) if (scores[i] !== row.scores[i]) dirty[i] = true;
+        row.scores = scores;
+      }
+    }
     for (const row of [...accountsWithRecent]) {
       if (touched.has(row)) continue;
       if (!accounts.has(row.id)) {
         accountsWithRecent.delete(row);
         continue;
       }
-      let hasRecent = false;
+      const recentSamples = [];
+      const seenRecent = new Set();
       for (const device of row.devices.values()) {
         if (!device.recentSamples) continue;
         const live = device.recentSamples.filter(sample => sample[1] > recentFrom && sample[1] <= at);
         if (live.length) {
           device.recentSamples = live;
-          hasRecent = true;
+          for (const sample of live) {
+            if (seenRecent.has(sample[0])) continue;
+            seenRecent.add(sample[0]);
+            recentSamples.push(sample);
+          }
         } else {
           device.recentSamples = undefined;
         }
       }
-      if (!hasRecent) accountsWithRecent.delete(row);
+      row.recent = recentStats(recentSamples, at);
+      if (!recentSamples.length) accountsWithRecent.delete(row);
     }
     if (touched.size || dirty.includes(true)) updateLeaders();
   }

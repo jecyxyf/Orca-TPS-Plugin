@@ -193,7 +193,7 @@ test('flushes a partial receiver batch at the configured 100 ms', t => {
   assert.equal([...openPacketBuffer(shared).take()].length, 1);
 });
 
-test('keeps the last successful scores across rounds, with original curve dates', () => {
+test('keeps scores across quiet rounds within a window and expires offline accounts when windows roll over', () => {
   const rankings = createTokensRankings();
   const account = { id: 11, username: 'player' };
   const [a, b, c] = Array.from({ length: 3 }, () => randomUUID());
@@ -214,19 +214,31 @@ test('keeps the last successful scores across rounds, with original curve dates'
   assert.equal(replaced.boards[24].rows[0].tokens, 75);
   assert.equal(replaced.calendar.boards[24].rows[0].tokens, 75);
   assert.equal(replaced.boards[24].rows[0].lastUploadAt, at + 16_000);
+  // After Beijing midnight without new uploads, yesterday's offline user drops off today's calendar board
+  // while staying on the rolling 24h board until 24 completed hours elapse, and stays on 7d/30d boards.
+  const nextMidnight = Date.parse('2026-06-16T00:00:00+08:00');
+  const afterMidnight = publish([], nextMidnight);
+  assert.deepEqual(afterMidnight.calendar.boards[24].rows, []);
+  assert.equal(afterMidnight.boards[24].rows[0].tokens, 75);
+  assert.equal(afterMidnight.calendar.boards[168].rows[0].tokens, 75);
+  assert.equal(afterMidnight.calendar.boards[720].rows[0].tokens, 75);
+  // At at + day (25 hours after 11:00Z), both daily 24h boards are empty while 7d/30d keep the historical day.
   const later = publish([], at + day);
-  assert.equal(later.boards[24].rows[0].tokens, 75);
-  assert.equal(later.calendar.boards[24].rows[0].tokens, 75);
+  assert.deepEqual(later.boards[24].rows, []);
+  assert.deepEqual(later.calendar.boards[24].rows, []);
   assert.deepEqual(later.calendar.boards[168].rows[0].daily.slice(-2).map(point => [point.day, point.tokens]),
     [['2026-06-15', 75], ['2026-06-16', 0]]);
   assert.deepEqual(later.boards[168].rows[0].daily.slice(-2).map(point => [point.day, point.tokens]),
     [['2026-06-15', 75], ['2026-06-16', 0]]);
   assert.equal(later.boards[168].rows[0].tokens, 75);
   assert.equal(later.calendar.boards[168].rows[0].tokens, 75);
+  assert.equal(later.calendar.boards[168].rows[0].lastUploadAt, at + 16_000);
+  // After 31 days offline, all usage windows have expired and the account is evicted from every board.
   const longOffline = publish([], at + 31 * day);
-  assert.equal(longOffline.boards[24].rows[0].tokens, 75);
-  assert.equal(longOffline.calendar.boards[24].rows[0].lastUploadAt, at + 16_000);
-  assert.ok(longOffline.calendar.boards[720].rows[0].daily.every(point => point.tokens === 0));
+  for (const hours of [24, 168, 720]) {
+    assert.deepEqual(longOffline.boards[hours].rows, []);
+    assert.deepEqual(longOffline.calendar.boards[hours].rows, []);
+  }
   assert.equal(validatePacket(JSON.stringify(packet(a, 10)), 12, at, 1e6), null);
 });
 
@@ -596,8 +608,11 @@ test('prunes expired recent samples even when an account stops uploading', () =>
     String(i).padStart(24, '0'), at - i * 100, 50, null, 'gpt-5', 'codex'
   ]);
   rankings.publish([{ account, receivedAt: at, sequence: 1, packet: { ...packet(d1, 100, at), samples } }], at, TOKENS_DEFAULT_INTERVALS);
-  // Advance past 5 minutes with no uploads for account 11; untouched pruning clears stale recentSamples.
-  rankings.publish([], at + 6 * 60_000, TOKENS_DEFAULT_INTERVALS);
+  // Advance past 5 minutes with no uploads for account 11; untouched pruning clears stale recentSamples and row.recent.
+  const expired = rankings.publish([], at + 6 * 60_000, TOKENS_DEFAULT_INTERVALS);
+  assert.deepEqual(expired.boards[24].rows[0].recent.points, []);
+  assert.equal(expired.boards[24].rows[0].recent.topModel, null);
+  assert.equal(expired.boards[24].rows[0].recent.topCli, null);
   // When another idle device uploads later, old expired points do not reappear.
   const later = rankings.publish([
     { account, receivedAt: at + 6 * 60_000 + 1000, sequence: 2, packet: { ...packet(d2, 50, at + 6 * 60_000 + 1000), samples: [] } }
