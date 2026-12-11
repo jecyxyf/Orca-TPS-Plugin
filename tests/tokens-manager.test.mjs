@@ -431,25 +431,34 @@ test('clamps extreme token, speed, and future clock values so leaderboard snapsh
   const account = { id: 99, username: 'extreme' };
   const firstHour = Date.parse('2026-06-15T12:00:00Z') - 720 * hour;
 
-  // Reject out-of-range hour tokens, TPS above 5000, TPS inconsistent with tokens, and far-future timestamps.
-  assert.equal(validatePacket(JSON.stringify({
-    ...packet(randomUUID(), safeMax + 1), accountId: 99
-  }), 99, at, Number.MAX_SAFE_INTEGER), null);
-  assert.equal(validatePacket(JSON.stringify({
+  // Reject only offending frames (overflowing hour, outlier speed, duplicate/out-of-window sample)
+  // and clamp fast clocks across timezones without ever locking out the whole upload.
+  const droppedOverflowHour = validatePacket(JSON.stringify({
+    ...packet(randomUUID(), 0), accountId: 99,
+    hours: [[firstHour + hour, 123], [Date.parse('2026-06-15T11:00:00Z'), safeMax + 1]]
+  }), 99, at, Number.MAX_SAFE_INTEGER);
+  assert.deepEqual(droppedOverflowHour?.hours, [[firstHour + hour, 123]],
+    'overflowing hour frame is dropped while valid hours stay accepted');
+  const farFutureClamped = validatePacket(JSON.stringify({
+    ...packet(randomUUID(), 100, at + 8 * hour), accountId: 99, timeZone: 'Invalid/Zone'
+  }), 99, at, Number.MAX_SAFE_INTEGER);
+  assert.equal(farFutureClamped?.publishedAt, at, 'cross-timezone / fast clock clamps to server time instead of rejecting');
+  assert.equal(farFutureClamped?.timeZone, 'Asia/Shanghai', 'unknown timezone falls back cleanly');
+  const sanitizedTps = validatePacket(JSON.stringify({
     ...packet(randomUUID(), 100), accountId: 99,
-    samples: [['a'.repeat(24), at - 1000, 600, MAX_SAMPLE_TPS + 1, 'gpt-5', 'codex']]
-  }), 99, at, Number.MAX_SAFE_INTEGER), null);
-  assert.equal(validatePacket(JSON.stringify({
-    ...packet(randomUUID(), 100), accountId: 99,
-    samples: [['a'.repeat(24), at - 1000, 50, 501, 'gpt-5', 'codex']]
-  }), 99, at, Number.MAX_SAFE_INTEGER), null, 'TPS cannot exceed 10x sample tokens');
-  assert.equal(validatePacket(JSON.stringify({
-    ...packet(randomUUID(), 100), accountId: 99,
-    samples: [['a'.repeat(24), at - 1000, 10, 50, 'gpt-5', 'codex']]
-  }), 99, at, Number.MAX_SAFE_INTEGER), null, 'samples below 20 tokens cannot carry TPS');
-  assert.equal(validatePacket(JSON.stringify({
-    ...packet(randomUUID(), 100, at + 5 * 60_000 + 1), accountId: 99
-  }), 99, at, Number.MAX_SAFE_INTEGER), null, 'publishedAt beyond 5 minutes in the future is rejected');
+    samples: [
+      ['a'.repeat(24), at - 1000, 600, MAX_SAMPLE_TPS + 1, 'gpt-5', 'codex'],
+      ['b'.repeat(24), at - 1000, 50, 501, 'gpt-5', 'codex'],
+      ['c'.repeat(24), at - 1000, 10, 50, 'gpt-5', 'codex'],
+      ['d'.repeat(24), at - 1000, 600, 120, 'gpt-5', 'codex'],
+      ['d'.repeat(24), at - 1000, 600, 120, 'gpt-5', 'codex'],
+      ['e'.repeat(24), at + 10_000, 600, 120, 'gpt-5', 'codex']
+    ]
+  }), 99, at, Number.MAX_SAFE_INTEGER);
+  assert.ok(sanitizedTps, 'outlier or duplicate sample frames must not block the whole packet');
+  assert.equal(sanitizedTps.samples.length, 4, 'duplicate and out-of-window sample frames are dropped');
+  assert.deepEqual(sanitizedTps.samples.map(row => row[3]), [null, null, null, 120],
+    'outlier speed frames have TPS cleared while valid frames stay intact');
   assert.ok(validatePacket(JSON.stringify({
     ...packet(randomUUID(), 100, at + 5 * 60_000), accountId: 99
   }), 99, at, Number.MAX_SAFE_INTEGER));
@@ -566,7 +575,7 @@ test('distinguishes buffer exhaustion (busy) from invalid packets and reporter h
   const replies = [];
   const receive = createPacketReceiver(openPacketBuffer(tiny), 1e6, batch => replies.push(...batch), 10);
   receive({ id: 1, raw: '{}', account: { id: 11, username: 'a' }, at });
-  assert.deepEqual(replies, [{ id: 1, accepted: false, reason: 'invalid' }]);
+  assert.deepEqual(replies, [{ id: 1, accepted: false, reason: 'invalid', detail: 'header' }]);
   receive({ id: 2, raw: JSON.stringify(packet(randomUUID(), 100)), account: { id: 11, username: 'a' }, at });
   await setTimeout(30);
   assert.deepEqual(replies[1], { id: 2, accepted: false, reason: 'busy' });

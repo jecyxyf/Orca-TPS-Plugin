@@ -14,7 +14,7 @@ export const SAFE_PACKET_MAX_TOKENS = Math.floor(Number.MAX_SAFE_INTEGER / (MAX_
 export const MAX_SAMPLE_TPS = 5_000;
 const MIN_SPEED_SAMPLE_TOKENS = 20;
 const MAX_TPS_PER_TOKEN = 10;
-const MAX_FUTURE_SKEW_MS = 5 * 60_000;
+const CLOCK_CLAMP_SKEW_MS = 5 * 60_000;
 const MAX_STORED_RECENT_SAMPLES = 512;
 const usageBoardCount = RANKING_HOURS.length * 2;
 const hourlySpeedIndex = usageBoardCount;
@@ -23,33 +23,86 @@ const boardLimits = [...Array(usageBoardCount).fill(usageLimit), publicLimit, pu
 const timeZones = new Map();
 const sum = (map, key, amount) => map.set(key, (map.get(key) ?? 0) + amount);
 
-export function validatePacket(json, accountId, receivedAt, maxTokens) {
+export function validatePacket(json, accountId, receivedAt, maxTokens, diag = null) {
+  const reject = reason => { if (diag) diag.reason = reason; return null; };
   let packet;
-  try { packet = JSON.parse(json); } catch { return null; }
+  try { packet = JSON.parse(json); } catch { return reject('json'); }
   if (!validInstallationId(packet?.deviceGuid) || accountId !== packet.accountId ||
-      !isUsageTime(packet.publishedAt) || packet.publishedAt > receivedAt + MAX_FUTURE_SKEW_MS) return null;
-  const { hours, daily, samples, publishedAt } = packet;
-  const requestedZone = packet.timeZone ?? 'Asia/Shanghai';
+      !isUsageTime(packet.publishedAt)) return reject('header');
+  const sanitized = new Set();
+  const clockClamped = packet.publishedAt > receivedAt + CLOCK_CLAMP_SKEW_MS;
+  const publishedAt = clockClamped ? receivedAt : packet.publishedAt;
+  if (clockClamped) sanitized.add('clock_clamped');
+  const { hours: rawHours, daily: rawDaily, samples: rawSamples } = packet;
+  const requestedZone = typeof packet.timeZone === 'string' && packet.timeZone ? packet.timeZone : 'Asia/Shanghai';
   let timeZone = timeZones.get(requestedZone);
   if (timeZone === undefined) {
-    try { timeZone = calendarFor(requestedZone).timeZone; } catch { return null; }
+    try { timeZone = calendarFor(requestedZone).timeZone; }
+    catch { timeZone = 'Asia/Shanghai'; sanitized.add('timezone_fallback'); }
     if (timeZones.size < 32) timeZones.set(requestedZone, timeZone);
   }
   const max = Math.min(Math.max(1, maxTokens), SAFE_PACKET_MAX_TOKENS);
-  function series(rows, limit, validKey) {
-    return Array.isArray(rows) && rows.length <= limit && rows.every((row, i) => Array.isArray(row) &&
-      row.length === 2 && validKey(row[0]) && (i === 0 || row[0] > rows[i - 1][0]) &&
-      Number.isSafeInteger(row[1]) && row[1] >= 0 && row[1] <= max);
+  if (!Array.isArray(rawHours)) return reject('hours_type');
+  const hourFloor = hourStart(publishedAt) - 720 * HOUR_MS;
+  const hourMap = new Map();
+  for (const row of rawHours) {
+    if (!Array.isArray(row) || row.length !== 2 || !isHourStart(row[0]) ||
+        !Number.isSafeInteger(row[1]) || row[1] < 0) {
+      sanitized.add('hour_format');
+      continue;
+    }
+    if (row[1] > max) { sanitized.add('hour_tokens'); continue; }
+    if (row[0] > publishedAt || row[0] < hourFloor) { sanitized.add('hour_time'); continue; }
+    if (hourMap.has(row[0])) sanitized.add('duplicate_hour');
+    hourMap.set(row[0], row[1]);
   }
-  if (!series(hours, 721, at => isHourStart(at) && at <= publishedAt && at >= hourStart(publishedAt) - 720 * HOUR_MS) ||
-      !series(daily, 32, day => typeof day === 'string' && /^\d{4}-\d\d-\d\d$/.test(day) &&
-        Number.isFinite(leaderboardDayStart(day)) && leaderboardDay(leaderboardDayStart(day)) === day) ||
-      !Array.isArray(samples) || samples.length > MAX_RECENT_REQUESTS || !samples.every(row => validRecentRequest(row) &&
-        row[1] >= publishedAt - SPEED_SAMPLE_WINDOW_MS && row[1] <= publishedAt && row[2] <= max &&
-        (row[3] === null || (row[3] <= MAX_SAMPLE_TPS && row[2] >= MIN_SPEED_SAMPLE_TOKENS &&
-          row[3] <= row[2] * MAX_TPS_PER_TOKEN)))) return null;
-  const keys = new Set(samples.map(row => row[0]));
-  if (keys.size !== samples.length) return null;
+  const hours = [...hourMap].sort((a, b) => a[0] - b[0]).slice(-721);
+  const daily = [];
+  if (Array.isArray(rawDaily)) {
+    const seenDays = new Set();
+    for (const row of rawDaily) {
+      if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' ||
+          !/^\d{4}-\d\d-\d\d$/.test(row[0]) || !Number.isFinite(leaderboardDayStart(row[0])) ||
+          leaderboardDay(leaderboardDayStart(row[0])) !== row[0] ||
+          !Number.isSafeInteger(row[1]) || row[1] < 0 || row[1] > max || seenDays.has(row[0])) {
+        sanitized.add('daily_frame');
+        continue;
+      }
+      seenDays.add(row[0]);
+      daily.push(row);
+    }
+    daily.sort((a, b) => a[0].localeCompare(b[0]));
+    if (daily.length > 36) {
+      sanitized.add('daily_truncated');
+      daily.splice(0, daily.length - 36);
+    }
+  } else if (rawDaily !== undefined) {
+    sanitized.add('daily_type');
+  }
+  const samples = [];
+  if (Array.isArray(rawSamples)) {
+    const sourceSamples = rawSamples.length > MAX_RECENT_REQUESTS
+      ? (sanitized.add('samples_truncated'), rawSamples.slice(-MAX_RECENT_REQUESTS))
+      : rawSamples;
+    const seenKeys = new Set();
+    const sampleFloor = publishedAt - SPEED_SAMPLE_WINDOW_MS;
+    for (const row of sourceSamples) {
+      if (!validRecentRequest(row)) { sanitized.add('sample_format'); continue; }
+      if (row[2] > max) { sanitized.add('sample_tokens'); continue; }
+      if (row[1] < sampleFloor || row[1] > publishedAt) { sanitized.add('sample_time'); continue; }
+      if (seenKeys.has(row[0])) { sanitized.add('duplicate_sample_id'); continue; }
+      seenKeys.add(row[0]);
+      if (row[3] !== null && (row[3] > MAX_SAMPLE_TPS || row[2] < MIN_SPEED_SAMPLE_TOKENS || row[3] > row[2] * MAX_TPS_PER_TOKEN)) {
+        sanitized.add('sample_tps');
+        samples.push([row[0], row[1], row[2], null, row[4], row[5]]);
+      } else {
+        samples.push(row);
+      }
+    }
+  } else if (rawSamples !== undefined) {
+    sanitized.add('samples_type');
+  }
+  if (diag && sanitized.size) diag.sanitized = [...sanitized];
   return { accountId, deviceGuid: packet.deviceGuid, publishedAt, timeZone, hours, daily, samples };
 }
 
@@ -569,16 +622,19 @@ export function createPacketReceiver(buffer, maxTokens, reply, flushMs = 1000) {
     const batch = pending;
     pending = [];
     const accepted = buffer.appendBatch(batch.map(({ entry }) => entry));
-    reply(batch.map(({ id }, index) => accepted[index] ? { id, accepted: true } : { id, accepted: false, reason: 'busy' }));
+    reply(batch.map(({ id, sanitized }, index) => accepted[index]
+      ? { id, accepted: true, ...(sanitized ? { sanitized } : {}) }
+      : { id, accepted: false, reason: 'busy' }));
   }
 
   return ({ id, raw, account, at }) => {
-    const packet = validatePacket(raw, account.id, at, maxTokens);
+    const diag = {};
+    const packet = validatePacket(raw, account.id, at, maxTokens, diag);
     if (!packet) {
-      reply([{ id, accepted: false, reason: 'invalid' }]);
+      reply([{ id, accepted: false, reason: 'invalid', ...(diag.reason ? { detail: diag.reason } : {}) }]);
       return;
     }
-    pending.push({ id, entry: { account, packet, receivedAt: at, sequence: id } });
+    pending.push({ id, sanitized: diag.sanitized, entry: { account, packet, receivedAt: at, sequence: id } });
     if (pending.length === 32) flush();
     else if (pending.length === 1) timer = setTimeout(flush, flushMs);
   };

@@ -5,9 +5,10 @@ import { createPacketBuffer, openPacketBuffer } from './tokens-manager-buffer.mj
 
 const MAX_PENDING = 512;
 const MAX_PENDING_PER_ACCOUNT = 64;
-const MAX_PENDING_BYTES = 16 * 1024 * 1024;
-const MAX_PENDING_BYTES_PER_ACCOUNT = 2 * 1024 * 1024;
-const MAX_ROUND_BYTES_PER_ACCOUNT = 2 * 1024 * 1024;
+const MAX_PENDING_BYTES = 32 * 1024 * 1024;
+const MAX_PENDING_BYTES_PER_ACCOUNT = 8 * 1024 * 1024;
+const MAX_ROUND_BYTES_PER_ACCOUNT = 8 * 1024 * 1024;
+const DIAG_LOG_COOLDOWN_MS = 60_000;
 
 export function createTokensManagerJobs({
   maxTokens, now, intervals: input, log, receiverCount = 8, flushMs = 100,
@@ -30,6 +31,17 @@ export function createTokensManagerJobs({
   let rank = start('rank'), snapshot, sequence = 0, stopped = false;
   let rankBusy = false, roundPending = false, pendingBytes = 0;
   const pending = new Map(), pendingByAccount = new Map(), roundBytesByAccount = new Map(), changes = new Map();
+  const diagLogAt = new Map();
+
+  function logDiag(account, kind, detail, bytes) {
+    if (!log) return;
+    const at = now();
+    const key = `${account.id}:${kind}:${detail}`;
+    if (at - (diagLogAt.get(key) ?? -Infinity) < DIAG_LOG_COOLDOWN_MS) return;
+    if (diagLogAt.size >= 1024) diagLogAt.clear();
+    diagLogAt.set(key, at);
+    log(`TPS packet ${kind}: user=${account.username} id=${account.id} bytes=${bytes} ${detail}`);
+  }
 
   function takePending(id) {
     const job = pending.get(id);
@@ -83,13 +95,17 @@ export function createTokensManagerJobs({
   function observeReceiver(worker, index) {
     const owner = worker.threadId;
     worker.on('message', results => {
-      for (const { id, accepted, reason } of results) {
+      for (const { id, accepted, reason, detail, sanitized } of results) {
         const job = takePending(id);
         if (!job) continue;
         if (accepted) {
           roundBytesByAccount.set(job.accountId, (roundBytesByAccount.get(job.accountId) ?? 0) + job.bytes);
+          if (Array.isArray(sanitized) && sanitized.length) {
+            logDiag(job.account, 'sanitized', 'flags=' + sanitized.join(','), job.bytes);
+          }
           job.resolve('accepted');
         } else {
+          logDiag(job.account, 'rejected', `reason=${reason}${detail ? ':' + detail : ''}`, job.bytes);
           job.resolve(reason === 'busy' ? 'busy' : 'invalid');
         }
       }
@@ -126,9 +142,11 @@ export function createTokensManagerJobs({
       if (inFlight.count >= MAX_PENDING_PER_ACCOUNT ||
           inFlight.bytes + bytes > MAX_PENDING_BYTES_PER_ACCOUNT ||
           roundUsed + inFlight.bytes + bytes > maxRoundBytesPerAccount) {
+        logDiag(account, 'rejected', `reason=rate_limited(inFlight=${inFlight.count},roundBytes=${roundUsed})`, bytes);
         return Promise.resolve('rate_limited');
       }
       if (pending.size >= MAX_PENDING || pendingBytes + bytes > MAX_PENDING_BYTES) {
+        logDiag(account, 'rejected', `reason=busy(pending=${pending.size},pendingBytes=${pendingBytes})`, bytes);
         return Promise.resolve('busy');
       }
       const id = ++sequence, worker = counters[id % counters.length];
@@ -136,7 +154,7 @@ export function createTokensManagerJobs({
       pendingBytes += bytes;
       pendingByAccount.set(account.id, { count: inFlight.count + 1, bytes: inFlight.bytes + bytes });
       return new Promise(resolve => {
-        pending.set(id, { worker, accountId: account.id, bytes, resolve });
+        pending.set(id, { worker, accountId: account.id, account: { id: account.id, username: account.username }, bytes, resolve });
         worker.postMessage({ id, raw, account: { id: account.id, username: account.username }, at });
       });
     },

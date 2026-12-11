@@ -14,7 +14,8 @@ const BROWSER_LOGIN_MS = 10 * 60 * 1000;
 const PACKET_MINUTE_LIMIT = 1500;
 const PACKET_BURST_LIMIT = 128;
 const PACKET_BURST_MS = 3000;
-const MAX_PACKET_BODY_BYTES = 512 * 1024;
+const MAX_PACKET_BODY_BYTES = 2 * 1024 * 1024;
+const DIAG_LOG_COOLDOWN_MS = 60_000;
 const MAX_PENDING_LOGINS = 4096;
 const MAX_PENDING_LOGINS_PER_IP = 20;
 const MAX_FINISHED_CHALLENGES = 4096;
@@ -114,7 +115,16 @@ export function createLeaderboardServer({
   const pendingByIp = new Map();
   const requests = new Map();
   const burstRequests = new Map();
+  const diagLogAt = new Map();
   let minute, burstSlot;
+
+  function logPacketEvent(account, reason, time, bytes = 0) {
+    const key = `${account.id}:${reason}`;
+    if (time - (diagLogAt.get(key) ?? -Infinity) < DIAG_LOG_COOLDOWN_MS) return;
+    if (diagLogAt.size >= 1024) diagLogAt.clear();
+    diagLogAt.set(key, time);
+    log(`TPS packet http: user=${account.username} id=${account.id} bytes=${bytes} reason=${reason}`);
+  }
 
   function addPending(map, key, entry, ipKey) {
     entry.ipKey = ipKey;
@@ -497,11 +507,18 @@ export function createLeaderboardServer({
   async function receivePacket({ req, res, time }, account) {
     if (account.banned) return send(res, 403, { code: 'banned', username: account.username });
     if (!allowRequest('packet-burst/' + account.id, PACKET_BURST_LIMIT, burstRequests)) {
+      logPacketEvent(account, 'burst_limit', time);
       return rateLimited(res, time, PACKET_BURST_MS);
     }
-    if (!allowRequest('packet/' + account.id, PACKET_MINUTE_LIMIT)) return rateLimited(res, time);
+    if (!allowRequest('packet/' + account.id, PACKET_MINUTE_LIMIT)) {
+      logPacketEvent(account, 'minute_limit', time);
+      return rateLimited(res, time);
+    }
     const raw = await readBody(req, MAX_PACKET_BODY_BYTES);
-    if (!raw) return send(res, 400, { code: 'invalid' });
+    if (!raw) {
+      logPacketEvent(account, 'body_too_large_or_empty', time, Number(req.headers['content-length']) || 0);
+      return send(res, 400, { code: 'invalid' });
+    }
     const outcome = await tokensJobs.receive(account, raw);
     if (outcome === true || outcome === 'accepted') return send(res, 202, { code: 'accepted' });
     if (outcome === 'banned') return send(res, 403, { code: 'banned', username: account.username });
@@ -564,8 +581,10 @@ export function createLeaderboardServer({
   }
 
   return createServer({ requestTimeout: 15_000, headersTimeout: 10_000, maxHeaderSize: 8192 }, (req, res) => {
-    void handle(req, res).catch(() => {
-      log('榜单请求处理失败。');
+    void handle(req, res).catch(error => {
+      const pathOnly = typeof req.url === 'string' ? req.url.split('?', 1)[0].slice(0, 120) : '';
+      const errTag = error?.code || error?.name || 'error';
+      log(`榜单请求处理失败: ${req.method} ${pathOnly} (${errTag})`);
       if (!res.headersSent) send(res, 500, { code: 'unavailable' });
       else res.destroy();
     });
