@@ -116,6 +116,7 @@ TPS Plugin 在 Orca 右侧栏显示 AI 请求的 Token 用量和生成速度。�
 ## 5. 原理描述
 
 - 本机插件每秒采集本机用量写入 `~/.orca/tpsplugin/sync/tpslugin.db`，面板缓存存放在 `~/.orca/tpsplugin/panel-cache.sqlite`（不写入 Orca 私有配置目录）。
+- 首次启动会自动精简本机数据库，逐条核对通过后才提交。转换时需要额外的磁盘空间。要退回使用旧表结构的版本，请先关闭 Orca，在当前插件目录运行 `node src/restore-legacy-database.mjs`，再安装旧版。升级后新增的记录也会保留。
 - 写入前会检查本地主库是否还在指定路径。文件缺失时，插件会自动建库并重新采集仍可读取的用量记录，无需重启 Orca。
 - 个人统计页右侧的 **SSH数据采集同步** 开关默认关闭。关闭时不发起任何 SSH 连接（仅会在本地自动合并本机 `~/.orca/tpsplugin/sync/replicas/` 中已有的完整副本）；开启后才通过临时 SSH Node.js 进程采集已连接主机的 Token 数据写入本地主库（后台使用 OpenSSH 静默模式 `BatchMode=yes` 与主机校验 `StrictHostKeyChecking=yes`，**仅支持免密密钥连接，不支持弹窗输密码**；模块载入内存后立即删除临时文件，随 Orca 关闭自动退出），同时每 3 秒执行双向多机数据库同步：各主机在 `~/.orca/tpsplugin/sync/sync-state.json` 与 `~/.orca/tpsplugin/sync/sync-peers.json` 中记录库文件大小、修改时间和最新时间戳，未变化时直接跳过，发现变化时按设备和时间戳只拉取缺失时段并按请求编号去重合并，再把本地主库分批压缩增量推送到远程 `~/.orca/tpsplugin/sync/replicas/<主库ID>.db`（与对方主库隔离，支持断线续传、增量更新、中断保护以及 `replicaHosts` 名单过滤）。关闭开关会立即断开全部 SSH 采集进程。
 - 从旧版管家（1.6.5–1.6.8.1）升级时，首次启动会自动导入本地旧库历史（开启 SSH数据采集同步 后导入远程旧库）并清理旧版管家程序文件，不改动原有 `database` 目录。

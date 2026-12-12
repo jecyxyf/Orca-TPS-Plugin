@@ -511,16 +511,19 @@ test('moving the primary during a scan rebuilds local data and refreshes an enab
     await rename(local, moved);
     resumeScan.resolve();
 
-    const rebuilt = await waitFor(() => {
+    const rebuilt = await waitFor(async () => {
       const current = state(local);
-      return current?.requests.length === 3 && current;
+      if (current?.requests.length !== 3) return null;
+      // Reconnecting and publishing the remote device can advance the revision
+      // after the last row arrives. Compare both live revisions on each poll.
+      const replica = await completedReplica(remote, primaryOwner);
+      return replica?.revision === current.revision && current;
     });
     assert.ok(rebuilt.requests.includes(before.id) && rebuilt.requests.includes(after.id));
     assert.deepEqual(state(moved), initial);
     assert.equal(rebuilt.deviceGuid, initial.deviceGuid);
     assert.equal(rebuilt.timeZone, initial.timeZone);
     assert.ok(rebuilt.revision > initial.revision);
-    await waitFor(async () => (await completedReplica(remote, primaryOwner))?.revision === rebuilt.revision);
     assert.deepEqual(state(remote, primaryOwner), rebuilt);
   } finally {
     resumeScan.resolve();
@@ -2942,4 +2945,131 @@ test('per-tick sync budget splits large local merges and replica creates across 
     srcDb.close();
     dstDb.close();
   }
+});
+
+test('timestamp index keeps colliding device prefixes separate and streamed rows keep the same order', async t => {
+  const root = await directory(t);
+  const db = openPluginDatabase(root, { owner: randomUUID(), timeZone: 'UTC' });
+  try {
+    const left = db.deviceGuid, right = left.slice(0, 5) + randomUUID().slice(5);
+    for (const [guid, at] of [[left, now - 2000], [right, now]]) {
+      db.register(guid, 'linux');
+      const view = db.view(guid);
+      view.commitSource('logs', 'one', [syncRecord('b', at), syncRecord('a', at), syncRecord('c', at - 500)], now);
+      assert.deepEqual([...db.view(guid, { streamDetails: true }).details(at)], view.details(at));
+    }
+    const devices = db.syncManifest({ includeDays: false }).devices;
+    assert.equal(devices[left].latestAt, now - 2000);
+    assert.equal(devices[right].latestAt, now);
+    assert.deepEqual(db.view(left).details(now - 1000), []);
+    assert.deepEqual(db.view(right).details(now).map(r => r.id), ['a', 'b']);
+    assert.equal(db.deviceMaxAt(left), now - 2000);
+  } finally { db.close(); }
+});
+
+test('channel reads invalidate cached rows on path, session and concurrent database changes', async t => {
+  const root = await directory(t);
+  const owner = randomUUID();
+  const { guid } = seedLocalDeviceData(root, owner, [syncRecord('first', now - 1000)]);
+  const collection = await makeTestCollection(root, { store: new Map([['tps:database-primary', owner]]) });
+  const target = { key: 'same', worktreeId: 'one', worktreePath: '/project' };
+  const ids = async opts => (await collection.read({ ...target, ...opts })).session.records.map(r => r.id);
+  try {
+    assert.deepEqual(await ids(), ['first']);
+    assert.deepEqual(await ids({ worktreePath: '/other' }), []);
+    assert.deepEqual(await ids({ worktreePath: '/other', sessions: [{ provider: 'codex', sessionId: 'session' }] }), ['first']);
+    assert.deepEqual(await ids(), ['first']);
+    const concurrent = openPluginDatabase(root, { owner, deviceGuid: guid, timeZone: 'UTC' });
+    try { concurrent.view(guid).commitSource('extra', 'two', [syncRecord('second', now)], now); }
+    finally { concurrent.close(); }
+    assert.deepEqual(await ids(), ['second', 'first']);
+  } finally { await collection.close(); }
+});
+
+test('adding a local replica skips unchanged files but a new primary must recover from them again', async t => {
+  const base = await directory(t);
+  const local = path.join(base, 'local'), owner = randomUUID();
+  const store = new Map([['tps:database-primary', owner]]);
+  const add = async (name, age) => {
+    const root = path.join(base, name), source = randomUUID();
+    seedLocalDeviceData(root, source, [syncRecord(name, now - age)]);
+    const file = replicaDatabasePath(local, source);
+    await mkdir(path.dirname(file), { recursive: true });
+    await copyFile(pluginDatabasePath(root), file);
+    return file;
+  };
+  const first = await add('first', 3000);
+  const exec = DatabaseSync.prototype.exec;
+  let firstReads = 0;
+  t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    if (sql === 'BEGIN' && path.basename(this.prepare('PRAGMA database_list').get().file) === path.basename(first)) firstReads++;
+    return exec.call(this, sql);
+  });
+  let plugin = await makeTestCollection(local, { store });
+  try {
+    plugin.start();
+    await waitFor(() => plugin.summary()?.windows?.past365.requests === 1);
+    assert.ok(firstReads > 0);
+    const before = firstReads;
+    await add('second', 2000);
+    await waitFor(() => plugin.summary()?.windows?.past365.requests === 2);
+    assert.equal(firstReads, before);
+  } finally { await plugin.close(); }
+  const before = firstReads;
+  await unlink(pluginDatabasePath(local));
+  plugin = await makeTestCollection(local, { store });
+  try {
+    plugin.start();
+    await waitFor(() => plugin.summary()?.windows?.past365.requests === 2);
+    assert.ok(firstReads > before);
+  } finally { await plugin.close(); }
+});
+
+test('an oversized commit writes all rows and keeps the larger delta allowance while a sync snapshot is pinned', async t => {
+  const root = await directory(t);
+  const db = openPluginDatabase(root, { owner: randomUUID(), timeZone: 'UTC' });
+  try {
+    const guid = db.deviceGuid;
+    db.register(guid, 'linux');
+    const view = db.view(guid);
+    const records = prefix => Array.from({ length: 1000 }, (_, i) => syncRecord(prefix + i, now - i));
+    const initial = db.setting('revision');
+    view.commitSource('bulk', '1', records('first'), now);
+    assert.equal(db.changesSince(initial), null);
+    assert.equal(view.details().length, 1000);
+    const snapshot = db.openSyncSnapshot();
+    try {
+      view.commitSource('bulk', '2', records('second'), now);
+      const changes = db.changesSince(snapshot.revision);
+      assert.equal(changes.length, 1);
+      assert.equal(changes[0].details.length, 1000);
+      assert.equal(changes[0].seen.length, 1000);
+      assert.equal(changes[0].detail_channels.length, 1000);
+      assert.equal(view.details().length, 2000);
+    } finally { snapshot.close(); }
+    const after = db.setting('revision');
+    view.commitSource('bulk', '3', records('third'), now);
+    assert.equal(db.changesSince(after), null);
+    assert.equal(view.details().length, 3000);
+    assert.equal(view.channelDetails('/project', []).length, 100);
+  } finally { db.close(); }
+});
+
+test('an unfinished compact replica exposes its original cursor only to compatible collectors', async t => {
+  const root = await directory(t), owner = randomUUID(), key = randomBytes(12).toString('hex');
+  const operations = createRemoteOperations(root);
+  const request = (method, data) => operations.execute({ method, data }, () => {});
+  try {
+    await request('replicaBegin', { key, mode: 'create', owner, dbGeneration: randomUUID(), reset: true, baseRevision: 6 });
+    await request('replicaEnd', { key, abort: true });
+    const state = await request('replicaStatus', { owner });
+    assert.deepEqual(state.syncCursor, { table: 'settings', cursor: null });
+    assert.equal(state.syncBase, 6);
+    const db = openReadonlyDatabase(replicaDatabasePath(root, owner));
+    try {
+      const saved = JSON.parse(db.prepare("SELECT value FROM settings WHERE key='syncCursor'").get().value);
+      assert.equal(saved.table, undefined, 'older clients restart instead of indexing views');
+      assert.deepEqual(saved.compact, state.syncCursor);
+    } finally { db.close(); }
+  } finally { await operations.close(); }
 });

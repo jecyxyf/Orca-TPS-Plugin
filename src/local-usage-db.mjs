@@ -65,7 +65,11 @@ export function openLocalUsageDb(filename) {
     },
     publishPanel(panel, scope, value, at = Date.now()) {
       if (!PANELS.has(panel)) throw new Error('unknown panel');
-      upsertPanel.run(panel, scope, encode(value), at);
+      const encoded = encode(value);
+      if (upsertPanel.run(panel, scope, encoded, at).changes) return true;
+      // The timestamp guard may have rejected a write after the clock moved back.
+      const row = selectPanel.get(panel);
+      return row?.current_scope === scope && row.current_snapshot === encoded;
     },
     close: () => db.close()
   };

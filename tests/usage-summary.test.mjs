@@ -5,7 +5,7 @@ import { mkdtemp, writeFile, mkdir, rm, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { openPluginDatabase } from '../src/database.mjs';
-import { calendarFor, makePersonalPacket, mergePersonalPackets } from '../src/personal_stats.mjs';
+import { calendarFor, createPersonalMerger, makePersonalPacket, mergePersonalPackets } from '../src/personal_stats.mjs';
 import { requestTokens } from '../src/leaderboard_stats.mjs';
 import { discoverUsageUnits, parseJsonl } from '../src/harness_parser.mjs';
 
@@ -318,4 +318,73 @@ test('model speed lists at most ten models and counts the rest', async t => {
   assert.equal(today.speeds.length, 10);
   assert.equal(today.speeds[0].model, 'm10', 'fastest model first');
   assert.equal(today.speedHidden, 1);
+});
+
+test('personal cache keeps heartbeat time fresh and invalidates on packet, device, hour, day or zone changes', () => {
+  const merge = createPersonalMerger();
+  const time = Date.parse('2026-12-31T22:59:58Z');
+  const row = { provider: 'codex', model: 'fixture', day: '2026-12-31', at: at(2026, 12, 31, 22), counters: [1, 2, 3, 4, 5, 6, 7, 8] };
+  const one = { timeZone: 'UTC', deviceGuid: randomUUID(), days: [row], hours: [row], maxima: [], publishedAt: time };
+  function compare(packets, now = time, zone = 'UTC') {
+    const value = merge(packets, zone, now);
+    assert.deepEqual(value, mergePersonalPackets(packets, zone, now));
+    return value;
+  }
+  const initial = compare([one]);
+  assert.equal(compare([one]), initial);
+  const tick = compare([{ ...one, publishedAt: time + 1 }]);
+  assert.equal(tick.windows, initial.windows);
+  assert.equal(tick.updatedAt, time + 1);
+  assert.equal(initial.updatedAt, time);
+  const other = { ...one, deviceGuid: randomUUID(), publishedAt: time - 2 };
+  const both = compare([one, other]);
+  assert.notEqual(both.windows, tick.windows);
+  assert.equal(compare([one, other]), both);
+  const replacement = { ...one, days: [], hours: [], publishedAt: time + 1 };
+  compare([one, other, replacement]);
+  compare([one, other], time + 3000);
+  compare([one, other], time + 3_603_000);
+  compare([{ ...one, timeZone: 'Asia/Kathmandu' }], time, 'Asia/Kathmandu');
+  assert.equal(compare([]), null);
+  assert.notEqual(compare([one]).windows, initial.windows);
+});
+
+test('calendar caches respect offset boundaries, skipped days and repeated hours', () => {
+  for (const [zone, instant, expectedDay, expectedHour] of [
+    ['Asia/Kathmandu', '2026-12-31T18:14:59.999Z', '2026-12-31', '2026-12-31T17:15:00Z'],
+    ['Asia/Kathmandu', '2026-12-31T18:15:00.000Z', '2027-01-01', '2026-12-31T18:15:00Z'],
+    ['America/New_York', '2026-11-01T05:25:30Z', '2026-11-01', '2026-11-01T05:00:00Z'],
+    ['America/New_York', '2026-11-01T06:25:30Z', '2026-11-01', '2026-11-01T06:00:00Z'],
+    ['Pacific/Apia', '2011-12-30T10:00:00Z', '2011-12-31', '2011-12-30T10:00:00Z'],
+    ['+05:17', '2026-01-01T18:42:59Z', '2026-01-01', '2026-01-01T17:43:00Z'],
+    ['+05:17', '2026-01-01T18:43:00Z', '2026-01-02', '2026-01-01T18:43:00Z']
+  ]) {
+    const cal = calendarFor(zone);
+    assert.equal(cal.day(Date.parse(instant)), expectedDay);
+    assert.equal(cal.hour(Date.parse(instant)), Date.parse(expectedHour));
+  }
+});
+
+test('OpenCode counts late WAL-only messages in both indexed and unindexed session tables', sqliteTestOptions, async t => {
+  const root = await fixture(t), dbPath = path.join(root, 'session-count.db');
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`PRAGMA journal_mode=WAL;
+      PRAGMA wal_autocheckpoint=0;
+      CREATE TABLE session (id TEXT PRIMARY KEY, time_updated INTEGER);
+      CREATE TABLE message (session_id TEXT);
+      CREATE INDEX by_session ON message(session_id);
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_updated INTEGER, directory TEXT);
+      CREATE TABLE session_message (session_id TEXT);
+      INSERT INTO session VALUES ('a', 1000), ('older', 999);
+      INSERT INTO session_v2 VALUES ('a', 1000, '/project');
+      INSERT INTO message VALUES ('older');`);
+    const read = async () => (await discoverUsageUnits(1000, { roots: { opencode: [dbPath] }, includeDefaults: false }))
+      .map(unit => unit.stamp);
+    assert.deepEqual(await read(), ['1000:0', '1000:0']);
+    db.exec("INSERT INTO message VALUES ('a'); INSERT INTO session_message VALUES ('a'), ('a')");
+    assert.deepEqual(await read(), ['1000:1', '1000:2']);
+    db.exec("DELETE FROM session_message; INSERT INTO message VALUES ('a')");
+    assert.deepEqual(await read(), ['1000:2', '1000:0']);
+  } finally { db.close(); }
 });

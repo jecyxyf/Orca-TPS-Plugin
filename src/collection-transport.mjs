@@ -52,7 +52,7 @@ export function launchSshCommand(destination, script, { signal, stderr = 'ignore
     { env, signal, windowsHide: true, stdio: ['pipe', 'pipe', stderr] });
 }
 
-const bundleNames = ['remote-collector.mjs', 'database.mjs', 'harness_parser.mjs', 'harnesses.mjs',
+const bundleNames = ['remote-collector.mjs', 'database.mjs', 'request-store.mjs', 'harness_parser.mjs', 'harnesses.mjs',
   'leaderboard_stats.mjs', 'personal_stats.mjs', 'sqlite.mjs'];
 const bundle = () => Promise.all(bundleNames.map(name => readFile(new URL(name, import.meta.url), 'utf8')));
 let files;

@@ -1328,62 +1328,70 @@ function projectedData() {
     'finish',json_extract(data,'$.finish'), 'status',json_extract(data,'$.status')) ELSE '{}' END AS data`;
 }
 
-/** Read 2xx local-proxy rows from ~/.cc-switch/cc-switch.db when present, strictly read-only. */
-async function readCcSwitchProxyRows(dbPath, provider, sessionId, records) {
-  if (typeof dbPath !== 'string' || !dbPath || dbPath.includes('\0')) return [];
+function proxyRows(db, cols, provider, sessionId, minSec, maxSec) {
+  const optCol = (col, fallback = 'NULL') => cols.has(col) ? `"${col}"` : `${fallback} AS "${col}"`;
+  const sourceFilter = cols.has('data_source') ? "COALESCE(data_source, 'proxy') = 'proxy'" : '1 = 1';
+  const appFamily = harnessFamily(provider);
+  const appClause = appFamily === 'claude' ? "app_type IN ('claude', 'claude-desktop')" : 'app_type = ?';
+  const params = appFamily === 'claude' ? [] : [appFamily];
+
+  const scopeParts = [];
+  if (cols.has('session_id') && sessionId) {
+    scopeParts.push('session_id = ?');
+    params.push(sessionId);
+  }
+  if (minSec !== null && maxSec !== null) {
+    scopeParts.push('(created_at >= ? AND created_at <= ?)');
+    params.push(minSec, maxSec);
+  }
+  if (!scopeParts.length) return [];
+
+  const sql = `SELECT request_id, ${optCol('session_id')}, app_type, model, ${optCol('request_model')},
+    ${optCol('pricing_model')}, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+    ${optCol('input_token_semantics', '0')}, latency_ms, first_token_ms, created_at
+    FROM proxy_request_logs
+    WHERE ${sourceFilter} AND status_code >= 200 AND status_code < 300
+      AND (${appClause}) AND (${scopeParts.join(' OR ')})
+    ORDER BY created_at DESC LIMIT 500`;
+  return db.prepare(sql).all(...params);
+}
+
+/** Share the file checks, read-only connection and schema across one channel refresh. */
+async function readCcSwitchProxyRows(dbPath, entries) {
+  if (!entries.length || typeof dbPath !== 'string' || !dbPath || dbPath.includes('\0')) return;
   let canonical;
-  try { canonical = await realpath(dbPath); } catch { return []; }
-  const dbInfo = await info(canonical);
-  if (!dbInfo?.isFile()) return [];
-  const wal = await info(`${canonical}-wal`);
-  const times = records.map(record => record.createdAtSec).filter(Number.isFinite);
-  const minSec = times.length ? Math.min(...times) - SESSION_PROXY_DEDUP_WINDOW_SECONDS : null;
-  const maxSec = times.length ? Math.max(...times) + SESSION_PROXY_DEDUP_WINDOW_SECONDS : null;
+  try { canonical = await realpath(dbPath); } catch { return; }
+  const [dbInfo, wal] = await Promise.all([info(canonical), info(canonical + '-wal')]);
+  if (!dbInfo?.isFile()) return;
   const stamp = fileStamp(dbInfo) + ':' + (wal ? fileStamp(wal) : '');
-  const cacheKey = JSON.stringify([canonical, provider, sessionId, minSec, maxSec]);
-  const cached = ccSwitchCache.get(cacheKey);
-  if (cached?.stamp === stamp) return cached.rows;
-
-  let db;
+  let db, cols;
   try {
-    db = openReadonlyDatabase(canonical, 500);
-    const available = tables(db);
-    if (!available.has('proxy_request_logs')) {
-      ccSwitchCache.set(cacheKey, { stamp, rows: [] }); trimCache(ccSwitchCache);
-      return [];
+    for (const entry of entries) {
+      const { provider, sessionId, records } = entry;
+      const times = records.map(record => record.createdAtSec).filter(Number.isFinite);
+      const minSec = times.length ? Math.min(...times) - SESSION_PROXY_DEDUP_WINDOW_SECONDS : null;
+      const maxSec = times.length ? Math.max(...times) + SESSION_PROXY_DEDUP_WINDOW_SECONDS : null;
+      const cacheKey = JSON.stringify([canonical, provider, sessionId, minSec, maxSec]);
+      const cached = ccSwitchCache.get(cacheKey);
+      if (cached?.stamp === stamp) {
+        entry.proxyRows = cached.rows;
+        continue;
+      }
+      if (!db) {
+        db = openReadonlyDatabase(canonical, 500);
+        if (!tables(db).has('proxy_request_logs')) return;
+        cols = columns(db, 'proxy_request_logs');
+        const required = ['request_id', 'app_type', 'model', 'input_tokens', 'output_tokens', 'cache_read_tokens',
+          'cache_creation_tokens', 'latency_ms', 'first_token_ms', 'status_code', 'created_at'];
+        if (!required.every(col => cols.has(col))) return;
+      }
+      try {
+        entry.proxyRows = proxyRows(db, cols, provider, sessionId, minSec, maxSec);
+        ccSwitchCache.set(cacheKey, { stamp, rows: entry.proxyRows });
+        trimCache(ccSwitchCache);
+      } catch { /* Keep session logs when an optional proxy lookup fails. */ }
     }
-    const cols = columns(db, 'proxy_request_logs');
-    const required = ['request_id', 'app_type', 'model', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_creation_tokens', 'latency_ms', 'first_token_ms', 'status_code', 'created_at'];
-    if (!required.every(col => cols.has(col))) return [];
-
-    const optCol = (col, fallback = 'NULL') => cols.has(col) ? `"${col}"` : `${fallback} AS "${col}"`;
-    const sourceFilter = cols.has('data_source') ? "COALESCE(data_source, 'proxy') = 'proxy'" : '1 = 1';
-    const appFamily = harnessFamily(provider);
-    const appClause = appFamily === 'claude' ? "app_type IN ('claude', 'claude-desktop')" : 'app_type = ?';
-    const params = appFamily === 'claude' ? [] : [appFamily];
-
-    const scopeParts = [];
-    if (cols.has('session_id') && sessionId) {
-      scopeParts.push('session_id = ?');
-      params.push(sessionId);
-    }
-    if (minSec !== null && maxSec !== null) {
-      scopeParts.push('(created_at >= ? AND created_at <= ?)');
-      params.push(minSec, maxSec);
-    }
-    if (!scopeParts.length) return [];
-
-    const sql = `SELECT request_id, ${optCol('session_id')}, app_type, model, ${optCol('request_model')},
-      ${optCol('pricing_model')}, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-      ${optCol('input_token_semantics', '0')}, latency_ms, first_token_ms, created_at
-      FROM proxy_request_logs
-      WHERE ${sourceFilter} AND status_code >= 200 AND status_code < 300
-        AND (${appClause}) AND (${scopeParts.join(' OR ')})
-      ORDER BY created_at DESC LIMIT 500`;
-    const rows = db.prepare(sql).all(...params);
-    ccSwitchCache.set(cacheKey, { stamp, rows }); trimCache(ccSwitchCache);
-    return rows;
-  } catch { return []; }
+  } catch { /* CC Switch is optional. */ }
   finally { db?.close(); }
 }
 
@@ -1406,7 +1414,7 @@ export async function enrichChannelRecords(records, sessions, ccSwitchDb = defau
     entries.get(key).records.push(row);
   }
   const sources = [...entries.values()];
-  for (const entry of sources) entry.proxyRows = await readCcSwitchProxyRows(ccSwitchDb, entry.provider, entry.sessionId, entry.records);
+  await readCcSwitchProxyRows(ccSwitchDb, sources);
   return mergeChannelProxyRecords(sources);
 }
 
@@ -1605,11 +1613,18 @@ async function openCodeUsageUnits(dbPath, cutoffMs, onUnavailable) {
       const sessionColumns = columns(db, table);
       if (!sessionColumns.has('id') || !sessionColumns.has('time_updated')) continue;
       const provider = openCodeHarness(v2);
-      const directory = sessionColumns.has('directory') ? 'directory' : 'NULL AS directory';
-      const rows = db.prepare(`SELECT id, time_updated, ${directory} FROM ${table} WHERE time_updated >= ?`).iterate(cutoffMs);
-      const messageCount = db.prepare(`SELECT COUNT(*) AS n FROM ${messageTable} WHERE session_id=?`);
+      const directory = sessionColumns.has('directory') ? 's.directory' : 'NULL AS directory';
+      // New messages may arrive without time_updated changing. Count them in the
+      // same query. Without an index, group once instead of scanning per session.
+      const indexed = db.prepare(`SELECT 1 FROM pragma_index_list(?) i, pragma_index_info(i.name) c
+        WHERE i.partial=0 AND c.seqno=0 AND c.name='session_id' LIMIT 1`).get(messageTable);
+      const counts = indexed
+        ? `(SELECT COUNT(*) FROM ${messageTable} m WHERE m.session_id=s.id) AS n FROM ${table} s`
+        : `coalesce(m.n, 0) AS n FROM ${table} s LEFT JOIN
+            (SELECT session_id, COUNT(*) AS n FROM ${messageTable} GROUP BY session_id) m ON m.session_id=s.id`;
+      const rows = db.prepare(`SELECT s.id, s.time_updated, ${directory}, ${counts} WHERE s.time_updated >= ?`).iterate(cutoffMs);
       for (const row of rows) {
-        const count = Number(messageCount.get(row.id)?.n ?? 0);
+        const count = Number(row.n);
         units.push({
           key: identity(`${provider}|${dbPath}|${row.id}`),
           stamp: `${row.time_updated}:${count}`,

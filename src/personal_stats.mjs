@@ -28,52 +28,44 @@ export function calendarFor(timeZone) {
     if (key !== undefined && key !== resolved && CALENDAR_CACHE.size < MAX_CALENDAR_CACHE) CALENDAR_CACHE.set(key, existing);
     return existing;
   }
-  const dayCache = new Map();
-  const hourCache = new Map();
+  const periods = new Map();
   const intactCache = new Map();
   const MAX_TS_CACHE = 16_384;
+  const periodMs = 15 * 60_000;
+
+  function resolve(at) {
+    let year = '', month = '', day = '', minute = 0, second = 0;
+    for (const part of formatter.formatToParts(at)) {
+      if (part.type === 'year') year = part.value;
+      else if (part.type === 'month') month = part.value;
+      else if (part.type === 'day') day = part.value;
+      else if (part.type === 'minute') minute = Number(part.value);
+      else if (part.type === 'second') second = Number(part.value);
+    }
+    return { day: `${year}-${month}-${day}`, hour: at - minute * 60_000 - second * 1000 - at % 1000 };
+  }
+
+  // Requests in a scan usually share a quarter-hour. Check both ends before
+  // reusing the local day and hour, including fractional offsets and DST changes.
+  function local(at) {
+    if (!Number.isSafeInteger(at) || at < 0 || at >= 8_640_000_000_000_000) return resolve(at);
+    const start = at - at % periodMs;
+    const hit = periods.get(start);
+    if (hit !== undefined) return hit ?? resolve(at);
+    const first = resolve(start), last = resolve(start + periodMs - 1);
+    const stable = first.hour === last.hour && first.day === last.day ? first : null;
+    if (periods.size >= MAX_TS_CACHE) periods.clear();
+    periods.set(start, stable);
+    return stable ?? resolve(at);
+  }
+
   const calendar = Object.freeze({
     timeZone: resolved,
-    day(at) {
-      const hourAligned = Number.isSafeInteger(at) && at % HOUR_MS === 0;
-      if (hourAligned) {
-        const hit = dayCache.get(at);
-        if (hit !== undefined) return hit;
-      }
-      let year = '', month = '', day = '';
-      for (const part of formatter.formatToParts(at)) {
-        if (part.type === 'year') year = part.value;
-        else if (part.type === 'month') month = part.value;
-        else if (part.type === 'day') day = part.value;
-      }
-      const value = `${year}-${month}-${day}`;
-      if (hourAligned) {
-        if (dayCache.size >= MAX_TS_CACHE) dayCache.clear();
-        dayCache.set(at, value);
-      }
-      return value;
-    },
+    day(at) { return local(at).day; },
     dayAgo(at, days) {
       return new Date(Date.parse(this.day(at) + 'T00:00:00Z') - days * dayMs).toISOString().slice(0, 10);
     },
-    hour(at) {
-      const hourAligned = Number.isSafeInteger(at) && at % HOUR_MS === 0;
-      if (hourAligned) {
-        const hit = hourCache.get(at);
-        if (hit !== undefined) return hit;
-      }
-      let minute = 0, second = 0;
-      for (const part of formatter.formatToParts(at)) {
-        if (part.type === 'minute') minute = Number(part.value);
-        else if (part.type === 'second') second = Number(part.value);
-      }
-      const value = at - minute * 60_000 - second * 1000 - at % 1000;
-      if (hourAligned) {
-        if (hourCache.size >= MAX_TS_CACHE) hourCache.clear();
-        hourCache.set(at, value);
-      }
-      return value;
-    },
+    hour(at) { return local(at).hour; },
     intactHour(at) {
       const hourAligned = Number.isSafeInteger(at) && at % HOUR_MS === 0;
       if (hourAligned) {
@@ -186,21 +178,45 @@ function group(rows) {
 }
 
 export function mergePersonalPackets(packets, timeZone, now = Date.now()) {
+  return mergePackets(packets, timeZone, now);
+}
+
+// The collection replaces a device's arrays whenever its data changes. A heartbeat
+// changes only publishedAt. Keep one result per collection, never across workers.
+export function createPersonalMerger() {
+  const cache = {};
+  return (packets, zone, now = Date.now()) => mergePackets(packets, zone, now, cache);
+}
+
+function mergePackets(packets, timeZone, now, cache) {
   const sources = new Map();
   for (const packet of packets) {
     if (packet.timeZone !== timeZone || (sources.get(packet.deviceGuid)?.publishedAt ?? -1) >= packet.publishedAt) continue;
     sources.set(packet.deviceGuid, packet);
   }
-  if (!sources.size) return null;
+  if (!sources.size) {
+    if (cache) cache.last = null;
+    return null;
+  }
   const calendar = calendarFor(timeZone);
   const today = calendar.day(now), cutoffAt = calendar.hour(now);
+  const selected = [...sources.values()];
+  const updatedAt = selected.reduce((min, packet) => Math.min(min, packet.publishedAt), Infinity);
+  const last = cache?.last;
+  if (last && last.today === today && last.value.timeZone === timeZone && last.value.hourly.cutoffAt === cutoffAt &&
+      last.selected.length === selected.length && selected.every((packet, index) => {
+        const prior = last.selected[index];
+        return packet.deviceGuid === prior.deviceGuid && packet.days === prior.days &&
+          packet.hours === prior.hours && packet.maxima === prior.maxima;
+      })) {
+    if (last.value.updatedAt !== updatedAt) last.value = { ...last.value, updatedAt };
+    return last.value;
+  }
   const days = [], hours = [], maxima = [];
-  let updatedAt = Infinity;
-  for (const packet of sources.values()) {
+  for (const packet of selected) {
     for (const row of packet.days) days.push(row);
     for (const row of packet.hours) hours.push(row);
     for (const row of packet.maxima) maxima.push(row);
-    updatedAt = Math.min(updatedAt, packet.publishedAt);
   }
   const ranges = [...WINDOWS, ['past365', 365]];
   const natural = Object.fromEntries(ranges.map(([key, span]) => {
@@ -223,9 +239,11 @@ export function mergePersonalPackets(packets, timeZone, now = Date.now()) {
     total.tokens += usageCounterTokens(counters);
     dayTotals.set(day, total);
   }
-  return { updatedAt, timeZone, progress: { done: sources.size, total: sources.size }, windows: natural,
+  const value = { updatedAt, timeZone, progress: { done: sources.size, total: sources.size }, windows: natural,
     daily: [...dayTotals.values()].sort((a, b) => a.day.localeCompare(b.day)),
     hourly: { cutoffAt, ready: true, historyDays: RETENTION_DAYS, windows: hourly } };
+  if (cache) cache.last = { today, selected, value };
+  return value;
 }
 
 /** CC Switch's "real total": new input + output + cache writes + cache reads. */

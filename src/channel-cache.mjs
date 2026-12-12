@@ -46,6 +46,7 @@ function sameRecords(before, after) {
  */
 export function createChannelCache(panels, { now = Date.now } = {}) {
   const entries = new Map();
+  let displayed;
 
   function remember(key, value) {
     entries.delete(key);
@@ -71,12 +72,13 @@ export function createChannelCache(panels, { now = Date.now } = {}) {
     const normalized = cleanRecords(records);
     const previous = entries.get(key);
     const unchanged = previous && sameRecords(previous.records, normalized);
-    if (unchanged && !display) return remember(key, previous);
+    if (unchanged && (!display || displayed === previous)) return remember(key, previous);
     const announcedAt = now();
     const snapshot = remember(key, unchanged ? previous : { records: normalized, updatedAt: announcedAt });
     if (display) {
-      try { panels.publishPanel('current-data', key, snapshot, announcedAt); }
-      catch { /* The live view still has its last successful result. */ }
+      try {
+        if (panels.publishPanel('current-data', key, snapshot, announcedAt) !== false) displayed = snapshot;
+      } catch { /* The live view still has its last successful result. */ }
     }
     return snapshot;
   }
