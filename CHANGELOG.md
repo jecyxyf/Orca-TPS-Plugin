@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-13
+
+### Added
+
+- Track a coding task in **Current Data**. Reset the active channel to count the next requests, up to the most recent 100. The summary shows total tokens, request count, total time, average speed and average cache hit rate. Resetting preserves history, other channels, Personal Stats and the Leaderboard.
+- Compare your 1-day, 7-day and 30-day ranks on flags that match each leaderboard tier.
+- Added a **NEW** ribbon that shows the latest available plugin version on hover or keyboard focus when the leaderboard reports a newer release.
+
+### Changed
+
+- Moved default TPS storage to `~/.local/share/orca-tps-tests/otter/live/` while keeping the primary name `sync/tpslugin.db`. Startup migrates and verifies existing history, caches, device identity and sync replicas. Old databases are removed only after verification, once per launch locally and once on the first connection to each SSH host. A busy or unverifiable file is kept for a later launch.
+- Compacted request storage and retained the existing sync format. See the README for the offline rollback procedure.
+- Removed the bottom Orca status bar item (`statusBarItems` and `statusBar.update` calls) and cleaned up unused status-bar locale keys.
+- Clarified in the READMEs, plugin manifest, and catalog description that optional SSH collection and sync support passwordless key-based SSH only (`BatchMode=yes`, `StrictHostKeyChecking=yes`).
+
+### Fixed
+
+- Reduced SQLite lock contention during replica sync, skipped redundant writes during idle scans and kept outgoing transfers moving during large syncs.
+- Improved leaderboard uploads when individual usage records are invalid and corrected the expiry of rolling rankings.
+
 ## [1.6.11] - 2026-12-09
 
 ### Added

@@ -45,12 +45,19 @@ export function legacyLocalUsageDatabasePath(options = {}) {
   return join(defaultRoots(options).userData, 'tps-plugin', 'usage.sqlite');
 }
 
+export function storageRoots({ home = homedir(), env = process.env, platform = process.platform } = {}) {
+  // A custom root (including a test fixture) must never touch a user's default databases.
+  if (env.ORCA_TPS_TOKENS_ROOT) return { root: env.ORCA_TPS_TOKENS_ROOT, previous: null };
+  const join = platform === 'win32' ? path.win32.join : path.posix.join;
+  return {
+    root: join(home, '.local', 'share', 'orca-tps-tests', 'otter', 'live'),
+    previous: join(home, '.orca', 'tpsplugin')
+  };
+}
+
 export function localUsageDatabasePath(options = {}) {
-  const home = options.home ?? homedir();
-  const env = options.env ?? process.env;
   const join = (options.platform ?? process.platform) === 'win32' ? path.win32.join : path.posix.join;
-  const root = env.ORCA_TPS_TOKENS_ROOT || join(home, '.orca', 'tpsplugin');
-  return join(root, 'panel-cache.sqlite');
+  return join(storageRoots(options).root, 'panel-cache.sqlite');
 }
 
 export function normalizeComparePath(rawPath, platform = process.platform) {

@@ -79,20 +79,49 @@
     button { font: inherit; }
     .panel-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     h1 { margin: 0; font-size: 18px; line-height: 1.4; letter-spacing: -.3px; font-weight: 750; }
-    .title-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; }
-    .panel-brand { display: flex; align-items: center; gap: 4px; min-width: 0; }
-    .panel-title { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
+    /* Reserve room for both controls. The version, ribbon and star wrap as a unit. */
+    .title-bar {
+      display: grid; grid-template-columns: minmax(0, max-content) minmax(96px, 1fr);
+      align-items: center; gap: 8px; min-height: 32px;
+    }
+    .panel-brand { position: relative; display: flex; flex-wrap: wrap; align-items: center; column-gap: 6px; }
+    .panel-title { display: flex; white-space: nowrap; }
+    .panel-release { display: flex; align-items: center; gap: 4px; }
     .panel-title-link {
       display: inline-flex; align-items: center; gap: 8px; min-width: 0;
       color: inherit; text-decoration: none; border-radius: 6px;
       transition: color .15s ease;
     }
     .panel-title-link:hover { color: var(--blue); }
-    .panel-title-link:focus-visible, .panel-star-link:focus-visible {
+    .panel-title-link:focus-visible, .panel-update:focus-visible, .panel-star-link:focus-visible {
       outline: 2px solid var(--blue); outline-offset: 2px;
     }
     .panel-logo { flex: none; width: 32px; height: 32px; border-radius: 6px; object-fit: contain; }
     .panel-version { flex: none; color: var(--tab-unselected, var(--muted)); font-size: 12px; font-weight: 600; letter-spacing: 0; }
+    .panel-update { display: inline-flex; flex: none; border-radius: 4px; cursor: default; }
+    .panel-update svg { width: 42px; height: 26px; overflow: visible; }
+    .update-ribbon { transform-origin: 42px 26px; animation: ribbon-unfold 4.6s cubic-bezier(.2, .75, .28, 1) infinite; }
+    .update-fold-left { transform-origin: 18px 30px; animation: ribbon-tug 4.6s ease infinite; }
+    .update-fold-right { transform-origin: 66px 20px; animation: ribbon-tug 4.6s .075s ease infinite; }
+    @keyframes ribbon-unfold {
+      0%, 27%, 100% { transform: scaleX(1); }
+      7% { transform: scale(.91, 1.04); }
+      15% { transform: scale(1.045, .98); }
+      21% { transform: scale(.988, 1.01); }
+    }
+    @keyframes ribbon-tug {
+      0%, 28%, 100% { transform: scaleX(1); }
+      10% { transform: scaleX(.53); }
+      18% { transform: scaleX(1.08); }
+    }
+    .panel-update-note {
+      position: absolute; top: calc(100% + 5px); inset-inline: 0; justify-self: safe end; z-index: 3;
+      width: max-content; max-width: min(280px, 100vw - 32px); overflow-wrap: anywhere;
+      padding: 7px 10px; border-radius: 8px; font-size: 12px; line-height: 1.45;
+      background: var(--ink); color: var(--surface); box-shadow: var(--shadow);
+      opacity: 0; pointer-events: none;
+    }
+    .panel-update:is(:hover, :focus-visible) .panel-update-note { opacity: 1; }
     .panel-star-link {
       display: inline-grid; place-items: center; flex: none;
       width: 24px; height: 24px; border-radius: 999px;
@@ -125,7 +154,7 @@
       35% { opacity: 1; transform: scale(1.1); }
       70% { opacity: .35; transform: scale(.8); }
     }
-    .title-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex: 0 1 auto; min-width: 0; }
+    .title-actions { container-type: inline-size; display: flex; align-items: center; justify-content: flex-end; gap: 6px; min-width: 0; }
     .settings-toggle, .settings-close {
       display: inline-grid; place-items: center; flex: none;
       width: 32px; height: 32px; padding: 0;
@@ -283,7 +312,7 @@
       font-variant-numeric: tabular-nums; color: var(--ink);
     }
     .language-picker {
-      position: relative; flex: 0 1 140px; min-width: 0;
+      position: relative; max-width: 140px; min-width: 0;
       --ink: #1c1c1e; --muted: #6d6d75; --blue: #0066e6;
     }
     html.dark .language-picker {
@@ -297,11 +326,14 @@
     .language-toggle { width: 100%; }
     .language-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .language-toggle .language-name { flex: 1; min-width: 0; text-align: start; }
+    @container (max-width: 134px) {
+      .language-toggle .language-name { display: none; }
+    }
     .language-flag { flex: none; width: 20px; height: 14px; object-fit: contain; }
     .language-toggle svg { flex: none; width: 12px; height: 12px; color: var(--icon-color, var(--muted)); }
     .language-menu {
       position: absolute; z-index: 4; top: calc(100% + 5px); right: 0;
-      width: min(216px, calc(100vw - 32px)); padding: 6px;
+      width: min(216px, 100vw - 64px); padding: 6px;
       border: 1px solid var(--line); border-radius: 10px;
       background: var(--surface); box-shadow: 0 5px 18px rgb(0 0 0 / 15%);
     }
@@ -349,8 +381,41 @@
       display: grid; grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr);
       block-size: calc(100dvh - 32px);
     }
-    #panel:has(> #version-notices:not([hidden])) { grid-template-rows: auto auto auto minmax(0, 1fr); }
     #current-data { display: grid; grid-template: auto minmax(96px, 1fr) / minmax(0, 1fr); min-block-size: 0; }
+    .channel-summary { padding: 8px 14px 10px; container-type: inline-size; }
+    .channel-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .channel-title { position: relative; min-width: 0; }
+    .channel-heading h2 { margin: 0; font-size: 14px; font-weight: 750; line-height: 1.5; overflow-wrap: anywhere; }
+    .channel-heading h2:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+    .channel-title .panel-header {
+      position: absolute; z-index: 2; top: calc(100% + 5px); inset-inline-start: 0;
+      padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px;
+      background: var(--surface); box-shadow: var(--shadow); white-space: nowrap; visibility: hidden;
+    }
+    .channel-title:is(:hover, :focus-within) .panel-header { visibility: visible; }
+    .channel-heading .refresh {
+      max-width: 48%; min-height: 27px; padding: 4px 9px; border-radius: 9px;
+      font-size: 12px; overflow-wrap: anywhere;
+    }
+    .channel-summary .war-totals {
+      grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0;
+      padding-top: 7px; margin-top: 7px;
+    }
+    #current-data .war-stat {
+      justify-content: flex-start; gap: clamp(2px, 1.2cqi, 6px);
+      padding: 1px 0 1px clamp(2px, 9cqi - 23px, 20px);
+    }
+    .channel-summary .war-totals:last-child::after { content: ""; border-inline-start: 1px solid var(--line); }
+    .channel-summary .war-stat-icon { width: clamp(13px, 5cqi, 18px); }
+    .channel-summary .war-stat-icon svg { width: 100%; height: auto; aspect-ratio: 1; }
+    .channel-summary .war-value { font-size: clamp(13px, 5.2cqi, 20px); }
+    .channel-summary .war-value small { font-size: clamp(9px, 3cqi, 11px); }
+    .channel-summary .war-value.is-long { font-size: clamp(11px, 4.5cqi, 18px); }
+    .channel-summary .war-value.is-very-long { font-size: clamp(10px, 4cqi, 16px); }
+    .channel-summary .war-value.elapsed { color: var(--purple); }
+    .channel-summary .war-stat-icon.elapsed { color: var(--icon-color, var(--purple)); }
+    .channel-summary .war-stat-icon.hit { color: var(--icon-color, var(--cache)); }
+    .channel-summary .war-value.hit { color: var(--cache); }
     #usage {
       display: grid;
       grid-template-rows: auto minmax(150px, 1fr) auto;
@@ -429,7 +494,6 @@
     .ladder-ranking-scroll { flex: 1; min-block-size: 0; }
     .war-tabs.ladder-tabs { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 8px; }
     .ladder-tabs .war-tab { min-width: 0; padding: 6px 4px; font-size: 14px; overflow-wrap: anywhere; }
-    html:is(:lang(zh-CN), :lang(zh-TW)) .ladder-tabs { grid-template-columns: minmax(0, 1.2fr) repeat(3, minmax(0, 1fr)); }
     .ladder-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
     .ladder-control { min-height: 28px; padding: 4px 10px; border-radius: 10px; font-size: 12px; font-weight: 700; }
     .ladder-login-btn { display: inline-flex; align-items: center; gap: 5px; flex: none; }
@@ -505,32 +569,41 @@
     .ladder-account-name .ladder-avatar { width: 34px; height: 34px; }
     .ladder-user-stats {
       display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 0; margin: 11px 0 0; padding-top: 10px;
+      gap: 8px; margin: 11px 0 0; padding-top: 10px;
       border-top: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
     }
     .ladder-user-stat {
-      display: flex; flex-direction: column;
-      gap: 3px; padding: 0 9px; border-radius: 0;
-      background: transparent; line-height: 1.25; min-width: 0;
+      display: flex; flex-direction: column; align-items: center; gap: 5px;
+      container-type: inline-size; min-width: 0; padding-bottom: 9px;
+      border-radius: 11px; line-height: 1.3; text-align: center; color: var(--muted);
+      background: linear-gradient(175deg, color-mix(in srgb, currentColor 10%, transparent), transparent 130%);
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 22%, transparent);
     }
-    .ladder-user-stat:first-child { padding-inline-start: 0; }
-    .ladder-user-stat:last-child { padding-inline-end: 0; }
-    .ladder-user-stat + .ladder-user-stat { border-inline-start: 1px solid color-mix(in srgb, var(--line) 75%, transparent); }
-    .ladder-user-stat-top {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 4px; min-width: 0;
+    /* The flag uses the badge's rk-* class. Tint only the card and its plain-text tier label. */
+    .ladder-user-stat:has(.rk-1) { color: light-dark(#925500, #ffd273); }
+    .ladder-user-stat:has(.rk-2) { color: light-dark(#b72135, #ff9399); }
+    .ladder-user-stat:has(.rk-3) { color: light-dark(#7431b8, #cfa4ff); }
+    .ladder-user-stat:has(.rk-4) { color: light-dark(#bd1c23, #ff9389); }
+    .ladder-user-stat:has(.rk-5) { color: light-dark(#006849, #5be4b3); }
+    .ladder-user-stat:has(.rk-6) { color: light-dark(#036da0, #79d3ff); }
+    .ladder-user-stat:has(.rk-7) { color: light-dark(#805900, #f7cb41); }
+    .ladder-user-stat dt { color: var(--muted); font-size: 13px; font-weight: 650; }
+    .ladder-user-stat dd { margin: 0; font-variant-numeric: tabular-nums; }
+    .ladder-user-rank {
+      order: -1; display: grid; place-items: center; min-width: 42px; min-height: 39px; padding: 0 6px 5px;
+      clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 84%, 0 100%);
+      font-size: 18px; font-weight: 850; line-height: 1.2; direction: ltr; white-space: nowrap;
+      background: var(--tag-bg); color: var(--muted);
     }
-    .ladder-user-stat dt { color: var(--muted); font-size: 13px; font-weight: 650; white-space: nowrap; }
-    .ladder-user-stat dd { min-width: 0; margin: 0; font-variant-numeric: tabular-nums; }
-    .ladder-user-stat .ladder-badge-slot { align-self: flex-start; margin-top: 2px; }
-    .ladder-user-stat .ladder-badge-slot .rank-badge { height: 20px; padding: 0 7px; font-size: 11px; }
-    .ladder-user-rank { font-size: 13px; font-weight: 800; color: var(--ink); overflow-wrap: anywhere; white-space: nowrap; }
-    .ladder-user-tokens { color: var(--blue); font-size: 16px; font-weight: 800; text-align: start; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ladder-user-tokens {
+      max-width: 100%; color: var(--ink); font-size: clamp(11px, 14cqi, 17px); font-weight: 780;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .ladder-user-tier { max-width: 100%; padding-inline: 3px; font-size: 12px; font-weight: 700; overflow-wrap: anywhere; }
     .ladder-mine {
       min-width: 0; margin: 0; color: var(--purple); font-size: 15px; font-weight: 800; line-height: 1.25;
       letter-spacing: -.2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
-    .ladder-badge-slot { display: inline-flex; flex: none; }
-    .ladder-badge-slot:empty { display: none; }
     .rank-badge {
       display: inline-flex; align-items: center; justify-content: center; gap: 3px; flex: none;
       height: 18px; min-width: var(--ladder-badge-width, 0px);
@@ -718,12 +791,9 @@
     .message { margin-top: 12px; padding: 11px 13px; border-radius: 14px; overflow-wrap: anywhere; font-size: 12px; }
     .message-error { color: var(--error); background: var(--error-bg); }
     .message-warning { color: var(--orange); background: var(--warning-bg); }
-    #version-notices { max-block-size: 25dvh; overflow-y: auto; }
-    #version-notices p { margin: 0; }
-    #version-notices p + p { margin-block-start: 6px; }
     .loading { margin: 12px 2px 0; color: var(--muted); font-size: 12px; }
     .records { display: grid; justify-items: center; gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
-    .record-card, .war, .heat, .ladder-card, .empty {
+    .record-card, .war, .heat, .ladder-card, .empty, .channel-summary {
       min-width: 0; border: 1px solid var(--line); border-radius: 20px;
       background: color-mix(in srgb, var(--record-card-bg, var(--surface)) var(--record-card-opacity, 100%), transparent);
       backdrop-filter: var(--record-card-blur, none);
@@ -1161,7 +1231,24 @@
     }
     .heat-tip { position: absolute; z-index: 5; width: max-content; max-width: calc(100% - 8px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 5px 8px; border-radius: 8px; background: var(--ink); color: var(--surface); font-size: 11px; line-height: 1.4; pointer-events: none; transform: translate(-50%, -100%); box-shadow: var(--shadow); }
     .heat-tip[hidden] { display: none; }
+    @media (max-width: 405px) {
+      .title-bar { grid-template-columns: minmax(0, max-content) minmax(78px, 1fr); gap: 4px; }
+      .title-actions { gap: 4px; }
+      .settings-toggle { width: 28px; height: 28px; }
+      .language-toggle { gap: 3px; min-height: 28px; padding-inline: 4px; }
+    }
+    @media (max-width: 369px) {
+      .panel-brand { column-gap: 4px; }
+      .panel-release { gap: 2px; }
+      .panel-title-link { gap: 4px; font-size: 15px; }
+      .panel-logo { width: 24px; height: 24px; }
+      .panel-version { font-size: 11px; }
+      .panel-star-link { width: 20px; height: 20px; }
+      .panel-star-svg { width: 15px; height: 15px; }
+    }
     @media (max-width: 339px) {
+      .channel-summary { padding-inline: 9px; }
+      .panel-title-link { font-size: 14px; }
       .metrics { gap: 6px; }
       .card-top { gap: 8px; }
       .model-icon { width: 34px; height: 34px; }
@@ -1172,11 +1259,10 @@
       .war, .heat, .ladder-card { padding-inline: 12px; }
       .ladder-mine { font-size: 14px; }
       .ladder-account-name .ladder-avatar { width: 30px; height: 30px; }
-      .ladder-user-stat { padding: 0 6px; }
+      .ladder-user-stats { gap: 5px; }
       .ladder-user-stat dt { font-size: 12px; }
-      .ladder-user-stat .ladder-badge-slot .rank-badge { height: 19px; padding: 0 6px; font-size: 10px; }
-      .ladder-user-rank { font-size: 12px; }
-      .ladder-user-tokens { font-size: 14px; }
+      .ladder-user-tokens { letter-spacing: -.035em; }
+      .ladder-user-tier { font-size: 11px; }
       .ladder-toolbar {
         --ladder-toolbar-action-width: 36px;
         --ladder-toolbar-toggle-width: 24px;
@@ -1205,18 +1291,14 @@
       .settings-sheet { padding: 12px; }
     }
     @media (max-width: 280px) {
-      .title-bar { gap: 6px; }
-      .panel-brand { gap: 2px; }
-      .panel-title, .panel-title-link { gap: 4px; font-size: 15px; }
-      .panel-logo { width: 24px; height: 24px; }
-      .panel-version { font-size: 11px; }
-      .panel-star-link { width: 20px; height: 20px; }
-      .panel-star-svg { width: 15px; height: 15px; }
-      .title-actions { gap: 4px; }
-      .settings-toggle { width: 28px; height: 28px; }
-      .language-toggle { column-gap: 3px; min-height: 28px; padding-inline: 4px; }
       .war-period-tabs { grid-template-columns: minmax(0, .85fr) repeat(2, minmax(0, 1fr)) minmax(0, 1.15fr); gap: 2px; }
       .war-period-tabs .war-tab { padding-inline: 1px; font-size: 10px; }
+    }
+    @media (max-width: 239px) {
+      .title-bar { position: relative; row-gap: 0; }
+      .panel-brand { display: contents; }
+      .panel-title { white-space: normal; overflow-wrap: anywhere; }
+      .panel-release { grid-row: 2; grid-column: 1 / -1; }
     }
     html.is-motion-paused *, html.is-motion-paused *::before, html.is-motion-paused *::after {
       animation-play-state: paused !important;
@@ -1229,6 +1311,7 @@
       .panel-title-link, .panel-star-link, .settings-toggle, .settings-toggle svg, .settings-close { transition: none; }
       .panel-star-link:hover { transform: none; }
       .panel-star-svg .star-core, .panel-star-svg .star-spark { animation: none; }
+      .update-ribbon, .update-fold-left, .update-fold-right { animation: none; }
       .heat-cell, .stacked-seg { transition: none; }
       .heat-cell, .heat-cell:hover::before, .heat-cell:hover::after, .heat-star-grid.is-waking .heat-cell { animation: none !important; }
       .heat-cell::after, .war-delta, .war-row-flash, .war-row-flash::before { animation: none !important; opacity: 0; }
@@ -1251,17 +1334,45 @@
              href="https://github.com/jecyxyf/Orca-TPS-Plugin" target="_blank" rel="noopener noreferrer" data-i18n-title="open-repository">
             <img class="panel-logo" src="panel-logo.png" alt="">TPS Plugin
           </a>
-          <span id="panel-version" class="panel-version" hidden></span>
         </h1>
-        <a class="panel-star-link" id="panel-star-link" data-testid="panel-star-link"
-           href="https://github.com/jecyxyf/Orca-TPS-Plugin" target="_blank" rel="noopener noreferrer"
-           data-i18n-title="star-repository" data-i18n-aria-label="star-repository">
-          <svg class="panel-star-svg" viewBox="0 0 24 24" aria-hidden="true">
-            <path class="star-core" d="M12 3.2 14.6 8.5l5.9.8-4.3 4.1 1 5.8L12 16.4l-5.2 2.8 1-5.8-4.3-4.1 5.9-.8Z"/>
-            <path class="star-spark star-spark-a" d="M19.5 2.5v3M18 4h3"/>
-            <path class="star-spark star-spark-b" d="M4.5 17.5v2.6M3.2 18.8h2.6"/>
-          </svg>
-        </a>
+        <div class="panel-release">
+          <span id="panel-version" class="panel-version" hidden></span>
+          <span class="panel-update" id="panel-update" role="status" tabindex="0" aria-labelledby="panel-update-note" hidden>
+            <svg viewBox="0 0 84 52" aria-hidden="true">
+              <defs>
+                <linearGradient id="update-satin" x1=".3" y1="0" x2=".6" y2="1">
+                  <stop stop-color="#ff7338"/><stop offset=".34" stop-color="#ff572a"/><stop offset="1" stop-color="#da261d"/>
+                </linearGradient>
+              </defs>
+              <g transform="rotate(-7 42 26)">
+                <g class="update-fold-left">
+                  <path fill="#e32d18" d="M2 18H20V44H2L9 31Z"/><path fill="#991f29" d="M12 36 20 44V33Z"/>
+                </g>
+                <g class="update-fold-right">
+                  <path fill="#ef391e" d="M64 18H82L75 31 82 44H64Z"/><path fill="#a12021" d="M64 44 72 36 64 33Z"/>
+                </g>
+                <g class="update-ribbon">
+                  <rect x="12" y="8" width="60" height="28" rx="2.7" fill="url(#update-satin)"/>
+                  <path d="M14 9.5H70" stroke="#ffb381" stroke-linecap="round" opacity=".75"/>
+                  <path d="M14 34H70" stroke="#b71919" opacity=".6"/>
+                  <!-- Outline NEW so it stays legible at 42 × 26 regardless of the system font. -->
+                  <path fill="white" transform="translate(17.5 13.5) scale(.84 .96)"
+                        d="M0 18V0H4.6L11.7 10.4V0H16V18H11.5L4.3 7.5V18ZM19 0H32V3.85H23.6V7H31V10.8H23.6V14.1H32V18H19ZM33.2 0H38L40.7 11.7 43.8 0H47.9L51 11.7 53.65 0H58.3L53.45 18H48.9L45.8 7.15 42.7 18H38.1Z"/>
+                </g>
+              </g>
+            </svg>
+            <span class="panel-update-note" id="panel-update-note" role="tooltip" data-localized-text></span>
+          </span>
+          <a class="panel-star-link" id="panel-star-link" data-testid="panel-star-link"
+             href="https://github.com/jecyxyf/Orca-TPS-Plugin" target="_blank" rel="noopener noreferrer"
+             data-i18n-title="star-repository" data-i18n-aria-label="star-repository">
+            <svg class="panel-star-svg" viewBox="0 0 24 24" aria-hidden="true">
+              <path class="star-core" d="M12 3.2 14.6 8.5l5.9.8-4.3 4.1 1 5.8L12 16.4l-5.2 2.8 1-5.8-4.3-4.1 5.9-.8Z"/>
+              <path class="star-spark star-spark-a" d="M19.5 2.5v3M18 4h3"/>
+              <path class="star-spark star-spark-b" d="M4.5 17.5v2.6M3.2 18.8h2.6"/>
+            </svg>
+          </a>
+        </div>
       </div>
       <div class="title-actions">
         <div class="language-picker" id="language-picker" hidden>
@@ -1294,7 +1405,6 @@
       <button class="panel-tab" id="tab-usage" type="button" role="tab" aria-controls="usage" aria-selected="false" tabindex="-1"><span data-i18n="personal-stats"></span></button>
       <button class="panel-tab" id="tab-leaderboard" type="button" role="tab" aria-controls="leaderboard" aria-selected="false" tabindex="-1"><span data-i18n="leaderboard"></span></button>
     </div>
-    <div id="version-notices" class="message message-warning" role="status" hidden></div>
     <section class="panel-view" id="leaderboard" role="tabpanel" aria-labelledby="tab-leaderboard" tabindex="0" hidden>
       <div class="ladder-card" id="ladder-controls" hidden>
         <div class="ladder-controls-head">
@@ -1371,28 +1481,22 @@
         <div class="ladder-personal-data" id="ladder-personal-data" hidden>
           <dl class="ladder-user-stats" id="ladder-personal-ranks" data-i18n-aria-label="personal-ranking" hidden>
             <div class="ladder-user-stat">
-              <div class="ladder-user-stat-top">
-                <dt data-ladder-range="1" data-localized-text></dt>
-                <dd class="ladder-user-rank" id="ladder-user-rank-1" data-localized-text>—</dd>
-              </div>
+              <dt data-ladder-range="1" data-localized-text></dt>
+              <dd class="ladder-user-rank" id="ladder-user-rank-1">—</dd>
               <dd class="ladder-user-tokens" id="ladder-user-tokens-1" data-i18n-title="daily-ranked-usage">—</dd>
-              <dd class="ladder-badge-slot" id="ladder-user-badge-1"></dd>
+              <dd class="ladder-user-tier" id="ladder-user-tier-1" data-localized-text>—</dd>
             </div>
             <div class="ladder-user-stat">
-              <div class="ladder-user-stat-top">
-                <dt data-ladder-range="7" data-localized-text></dt>
-                <dd class="ladder-user-rank" id="ladder-user-rank-7" data-localized-text>—</dd>
-              </div>
+              <dt data-ladder-range="7" data-localized-text></dt>
+              <dd class="ladder-user-rank" id="ladder-user-rank-7">—</dd>
               <dd class="ladder-user-tokens" id="ladder-user-tokens-7" data-i18n-title="weekly-ranked-usage">—</dd>
-              <dd class="ladder-badge-slot" id="ladder-user-badge-7"></dd>
+              <dd class="ladder-user-tier" id="ladder-user-tier-7" data-localized-text>—</dd>
             </div>
             <div class="ladder-user-stat">
-              <div class="ladder-user-stat-top">
-                <dt data-ladder-range="30" data-localized-text></dt>
-                <dd class="ladder-user-rank" id="ladder-user-rank-30" data-localized-text>—</dd>
-              </div>
+              <dt data-ladder-range="30" data-localized-text></dt>
+              <dd class="ladder-user-rank" id="ladder-user-rank-30">—</dd>
               <dd class="ladder-user-tokens" id="ladder-user-tokens-30" data-i18n-title="monthly-ranked-usage">—</dd>
-              <dd class="ladder-badge-slot" id="ladder-user-badge-30"></dd>
+              <dd class="ladder-user-tier" id="ladder-user-tier-30" data-localized-text>—</dd>
             </div>
           </dl>
         </div>
@@ -1473,7 +1577,7 @@
         <div class="war-totals">
           <div class="war-stat" data-i18n-title="total-usage">
             <span class="war-stat-icon tokens" role="img" data-i18n-aria-label="total-usage">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg id="usage-token-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/>
                 <path d="m3.3 7 8.7 5 8.7-5M12 22V12"/>
               </svg>
@@ -1482,7 +1586,7 @@
           </div>
           <div class="war-stat" data-i18n-title="request-count">
             <span class="war-stat-icon requests" role="img" data-i18n-aria-label="request-count">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg id="usage-request-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M4 9h16"/>
                 <path d="M4 15h16"/>
                 <path d="M10 3 8 21"/>
@@ -1493,7 +1597,7 @@
           </div>
           <div class="war-stat" id="war-max-speed-row" data-i18n-title="max-speed">
             <span class="war-stat-icon speed-max" role="img" data-i18n-aria-label="max-speed">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg id="usage-speed-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 15l-3-3c1.3-5 5.2-9 12-9 0 6.8-4 10.7-9 12Z"/>
                 <circle cx="16" cy="8" r="1.5"/>
                 <path d="m9 12-5-1 4-4 4 1m0 7 1 5 4-4-1-4M8 16c-3-1-5 1-5 5 4 0 6-2 5-5Z"/>
@@ -1542,19 +1646,71 @@
       </div>
     </section>
     <section class="panel-view" id="current-data" role="tabpanel" aria-labelledby="tab-current" tabindex="0" hidden>
-      <div class="panel-header">
-        <p class="current-updated" id="updated-wrap">
-          <span class="current-updated-icon" id="updated-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M10 2h4"/>
-              <path d="M12 14v-4"/>
-              <path d="M4 13a8 8 0 0 1 8-7 8 8 0 1 1-5.3 14L4 17.6"/>
-              <path d="M9 17H4v5"/>
+      <section class="channel-summary" aria-labelledby="channel-heading">
+        <div class="channel-heading">
+          <div class="channel-title">
+            <h2 id="channel-heading" data-i18n="channel-stats" tabindex="0" aria-describedby="updated-wrap"></h2>
+            <div class="panel-header">
+              <p class="current-updated" id="updated-wrap">
+                <span class="current-updated-icon" id="updated-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10 2h4"/>
+                    <path d="M12 14v-4"/>
+                    <path d="M4 13a8 8 0 0 1 8-7 8 8 0 1 1-5.3 14L4 17.6"/>
+                    <path d="M9 17H4v5"/>
+                  </svg>
+                </span>
+                <span id="updated" data-localized-text>—</span>
+              </p>
+            </div>
+          </div>
+          <button type="button" class="refresh" id="channel-clear" data-i18n-title="clear-channel" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 11a9 9 0 1 1 2.6 7.4M3 4v7h7"/>
             </svg>
-          </span>
-          <span id="updated" data-localized-text>—</span>
-        </p>
-      </div>
+            <span data-i18n="channel-reset"></span>
+          </button>
+        </div>
+        <div class="war-totals">
+          <div class="war-stat" data-i18n-title="total-usage">
+            <span class="war-stat-icon tokens" role="img" data-i18n-aria-label="total-usage">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#usage-token-icon"/></svg>
+            </span>
+            <strong class="war-value tokens" id="channel-tokens">0</strong>
+          </div>
+          <div class="war-stat" data-i18n-title="request-count">
+            <span class="war-stat-icon requests" role="img" data-i18n-aria-label="request-count">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#usage-request-icon"/></svg>
+            </span>
+            <strong class="war-value requests"><span id="channel-requests">0</span><small data-i18n="requests-unit"></small></strong>
+          </div>
+          <div class="war-stat" data-i18n-title="channel-duration">
+            <span class="war-stat-icon elapsed" role="img" data-i18n-aria-label="channel-duration">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="14" r="8"/><path d="M10 2h4m-2 0v4m7 0 1.5 1.5M12 14l3-4"/>
+              </svg>
+            </span>
+            <strong class="war-value elapsed" id="channel-duration">00:00</strong>
+          </div>
+        </div>
+        <div class="war-totals">
+          <div class="war-stat" data-i18n-title="channel-average">
+            <span class="war-stat-icon speed-max" role="img" data-i18n-aria-label="channel-average">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#usage-speed-icon"/></svg>
+            </span>
+            <strong class="war-value speed-max"><span id="channel-tps">0</span><small id="channel-tps-unit">TPS</small></strong>
+          </div>
+          <div class="war-stat" data-i18n-title="channel-hit-rate">
+            <span class="war-stat-icon hit" role="img" data-i18n-aria-label="channel-hit-rate">
+              <svg id="cache-hit-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/>
+                <circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none"/>
+              </svg>
+            </span>
+            <strong class="war-value hit" id="channel-hit-rate">0%</strong>
+          </div>
+        </div>
+      </section>
       <div id="current-scroll" role="region" tabindex="0" data-i18n-aria-label="per-request-speeds">
         <div class="message message-error" id="error" data-testid="error" role="alert" data-localized-text hidden></div>
         <div class="messages" id="warnings"></div>
@@ -1790,11 +1946,7 @@
         </div>
         <div class="metric cache">
           <dt class="metric-icon" data-i18n-title="cache-hit" data-i18n-aria-label="cache-hit">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M3 5a9 3 0 1 0 18 0a9 3 0 1 0-18 0"/>
-              <path d="M3 5v14a9 3 0 0 0 18 0V5"/>
-              <path d="M3 12a9 3 0 0 0 18 0"/>
-            </svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#cache-hit-icon"/></svg>
           </dt>
           <dd class="metric-value-line"><span class="metric-value" data-testid="cache-value"></span></dd>
         </div>
@@ -2012,6 +2164,7 @@
     (() => {
       'use strict';
       const ui = Object.fromEntries(['current-data', 'current-scroll', 'updated-wrap', 'updated-icon', 'updated', 'error', 'warnings',
+        'channel-clear', 'channel-requests', 'channel-tokens', 'channel-duration', 'channel-tps', 'channel-tps-unit', 'channel-hit-rate',
         'loading', 'records', 'empty', 'empty-text', 'record-template'].map(id => [id, byId(id)]));
       const views = [...byId('panel-tabs').children];
       const lifetime = new AbortController(), listen = { signal: lifetime.signal };
@@ -2049,6 +2202,7 @@
       const retiredInstances = new Set();
       const subscriptions = [];
       let current = null, busy = false, problem = null, revision = 0, disposed = false;
+      let clearTarget;
       let versionStatus, versionRevision = 0;
       let drawnRecords = '', recordNodes = new Map(), currentFrame, drawnWarnings, resetScroll = false, lastUpdatedAt;
       let animateChannelKey = null, seenRecordKeys = new Set(), suppressInsertAnimation = false;
@@ -2679,6 +2833,42 @@
           node.addEventListener('transitionend', () => { node.style.transition = ''; }, { once: true });
         }
       }
+      function channelDuration(ms) {
+        if (ms > 0 && ms < 1000) return number(ms) + ' ms';
+        const seconds = Math.round(ms / 1000);
+        const pad = n => locale.number(n, { minimumIntegerDigits: 2, useGrouping: false });
+        const hours = Math.floor(seconds / 3600);
+        return (hours ? number(hours) + ':' : '') + pad(Math.floor(seconds / 60) % 60) + ':' + pad(seconds % 60);
+      }
+      function renderChannelStats(stats) {
+        function metric(id, label, value, detail = value) {
+          const node = ui[id], cell = node.closest('.war-stat');
+          node.textContent = value;
+          cell.title = t(label) + ' · ' + detail;
+          const output = cell.querySelector('.war-value');
+          const length = value.replace(/\s/g, '').length + (id === 'channel-tps' ? 2 : 0);
+          output.classList.toggle('is-long', length >= 7);
+          output.classList.toggle('is-very-long', length >= 9);
+        }
+        const count = stats?.requests ?? 0;
+        const tokens = stats?.tokens ?? 0;
+        const compact = tokens >= 999_950 ? formatMillionTokens(tokens)
+          : tokens >= 10_000 ? locale.number(tokens / 1000, { maximumFractionDigits: 1 }) + ' K' : number(tokens);
+        metric('channel-tokens', 'total-usage', compact, number(tokens));
+        metric('channel-requests', 'request-count', number(count));
+        const ms = stats?.durationMs ?? 0;
+        metric('channel-duration', 'channel-duration', ms || !count ? channelDuration(ms) : '—',
+          ms || !count ? locale.number(ms / 1000, { maximumFractionDigits: 3 }) + ' ' + t('seconds-unit') : '—');
+        const tps = stats?.averageTps ?? 0;
+        const speed = positive(tps) ? locale.number(tps, { maximumFractionDigits: 1 }) : count ? '—' : number(0);
+        ui['channel-tps-unit'].hidden = speed === '—';
+        metric('channel-tps', 'channel-average', speed, positive(tps)
+          ? speed + ' TPS · ' + t(stats.estimated ? 'estimated' : 'exact') : speed);
+        const rate = count ? stats.averageCacheHitRate : 0;
+        const known = numeric(rate) && rate <= 1;
+        metric('channel-hit-rate', 'channel-hit-rate', known ? percent(rate, rate === 0 || rate >= 0.9995 ? 0 : 1) : '—',
+          known ? percent(rate, 2) : '—');
+      }
       function render() {
         if (disposed || ui['current-data'].hidden) return;
         const completed = record => numeric(record.completedAt) ? record.completedAt : 0;
@@ -2686,10 +2876,13 @@
           .sort((a, b) => completed(b) - completed(a)).slice(0, 100);
         const working = busy || Boolean(current?.loading);
         ui['current-data'].setAttribute('aria-busy', String(working));
+        clearTarget = !working && records.length && current?.activeSession?.provider === 'channel'
+          ? { instanceId: current.instanceId, generation: current.generation, channelId: current.activeSession.id } : null;
+        ui['channel-clear'].disabled = !clearTarget;
         const updatedAt = current?.updatedAt;
         const formattedUpdate = date(updatedAt) ? timeLabel(updatedAt) : null;
-        ui.updated.textContent = formattedUpdate ?? '—';
-        ui['updated-wrap'].title = formattedUpdate ? t('updated-at', formattedUpdate) : '';
+        ui.updated.textContent = formattedUpdate ? t('updated-at', formattedUpdate) : '—';
+        ui['updated-wrap'].hidden = !formattedUpdate;
         if (formattedUpdate && updatedAt !== lastUpdatedAt) {
           if (lastUpdatedAt !== undefined) restartClass(ui['updated-icon'], 'is-spinning');
           lastUpdatedAt = updatedAt;
@@ -2707,6 +2900,7 @@
         const channelKey = JSON.stringify([current?.instanceId ?? null, current?.generation ?? null]);
         const signature = JSON.stringify([current?.instanceId ?? null, current?.generation ?? null, records]);
         if (signature !== drawnRecords) {
+          renderChannelStats(current?.channelStats);
           const sameChannel = channelKey === animateChannelKey;
           const canAnimate = sameChannel && !suppressInsertAnimation;
           const prevTops = new Map(canAnimate ? [...recordNodes.values()].filter(node => node.isConnected)
@@ -2751,17 +2945,22 @@
         problem = null;
         return true;
       }
-      async function request(name) {
+      ui['channel-clear'].addEventListener('click', () => {
+        if (clearTarget) void request('tps.clear-channel', clearTarget);
+      }, listen);
+      async function request(name, payload) {
         if (busy || disposed || !bridge) return;
         const pendingRevision = revision;
         busy = true;
         problem = null;
         render();
         try {
-          const next = await bridge.request(name, undefined, { signal: lifetime.signal, timeoutMs: 30000 });
+          const next = await bridge.request(name, payload, { signal: lifetime.signal, timeoutMs: 30000 });
           if (!disposed && pendingRevision === revision) accept(next, 'request');
         } catch {
-          if (!disposed && pendingRevision === revision) problem = 'current-read-failed';
+          if (!disposed && pendingRevision === revision) {
+            problem = name === 'tps.clear-channel' ? 'channel-clear-failed' : 'current-read-failed';
+          }
         } finally {
           if (!disposed) { busy = false; render(); }
         }
@@ -2789,17 +2988,16 @@
         cancelAnimationFrame(currentFrame);
         cancelAnimationFrame(usageFrame);
       }
-      function renderVersionNotices() {
-        const { pluginVersion, serviceVersion } = versionStatus ?? {};
-        const notices = serviceVersion ? [t('notice.service-version-newer', serviceVersion, pluginVersion)] : [];
-        const messages = notices.filter(Boolean).map(text => el('p', { text }));
-        const container = byId('version-notices');
-        container.replaceChildren(...messages);
-        container.hidden = messages.length === 0;
+      function renderUpdateBadge() {
+        // The worker only sends a serviceVersion when it is newer than this plugin.
+        const serviceVersion = versionStatus?.serviceVersion;
+        const message = serviceVersion ? t('notice.service-version-newer', serviceVersion) : '';
+        byId('panel-update-note').textContent = message;
+        byId('panel-update').hidden = !message;
       }
 
       document.addEventListener('tps-language-changed', () => {
-        renderVersionNotices();
+        renderUpdateBadge();
         suppressInsertAnimation = suppressUsageDelta = true;
         stopUsageAnimations(false);
         drawnRecords = '';
@@ -2815,13 +3013,13 @@
           if (disposed) return;
           versionRevision += 1;
           versionStatus = next;
-          renderVersionNotices();
+          renderUpdateBadge();
         }));
         const requestedVersionRevision = versionRevision;
         void bridge.request('tps.versions', undefined, { signal: lifetime.signal, timeoutMs: 5000 }).then(next => {
           if (disposed || versionRevision !== requestedVersionRevision) return;
           versionStatus = next;
-          renderVersionNotices();
+          renderUpdateBadge();
         }).catch(() => {});
         subscriptions.push(bridge.on('tps.changed', next => {
           if (!disposed && accept(next, 'push')) { revision += 1; scheduleCurrent(); }
@@ -3523,28 +3721,42 @@
         if (max > 0) container.style.setProperty('--ladder-badge-width', `${Math.ceil(max)}px`);
       }
 
+      function renderPersonalRank(days, row, unlisted) {
+        const flag = element('user-rank-' + days);
+        const usage = element('user-tokens-' + days);
+        const caption = element('user-tier-' + days);
+        // A missing rank must not fall through to the last (Gold) tier.
+        const tier = Number.isSafeInteger(row?.rank) && row.rank > 0 ? royalTierOf(row.rank) : null;
+        const rank = tier ? locale.number(row.rank) : '';
+        const label = tier ? t('rank-position', rank) : unlisted ? t('rank-not-listed') : '—';
+        const style = tier ? 'ladder-user-rank ' + tier.cls : 'ladder-user-rank';
+        const mark = tier ? '#' + rank : '—';
+        const amount = formatMillionTokens(row?.tokens);
+        const usageLabel = t(usage.dataset.i18nTitle);
+        const usageTitle = row ? `${usageLabel} · ${amount}` : usageLabel;
+        const name = tier ? t(tier.key) : label;
+        if (flag.className !== style) flag.className = style;
+        if (flag.textContent !== mark) flag.textContent = mark;
+        if (flag.title !== label) {
+          flag.title = label;
+          flag.setAttribute('aria-label', label);
+        }
+        if (usage.textContent !== amount) usage.textContent = amount;
+        if (usage.title !== usageTitle) usage.title = usageTitle;
+        if (caption.textContent !== name) caption.textContent = name;
+      }
+
       function renderAccount(username) {
         const identity = element('mine');
         identity.textContent = username || t('signed-in-label');
         identity.title = username ?? '';
         setAvatar(element('account-avatar'), username);
         if (!rankingAccess) return;
-        for (const period of periods) {
-          const ranking = cachedRankings.get(period.days);
-          const row = username && ranking?.rows.find(row => row.username === username);
-          let rankText = '—';
-          if (row) rankText = t('rank-position', locale.number(row.rank));
-          else if (username && ranking && !rankingProblem) rankText = t('rank-not-listed');
-          element('user-rank-' + period.days).textContent = rankText;
-          element('user-tokens-' + period.days).textContent = formatMillionTokens(row?.tokens);
-          const place = row?.rank >= 1 ? row.rank : 0;
-          const slot = element('user-badge-' + period.days);
-          if (Number(slot.dataset.place ?? 0) === place) continue;
-          slot.dataset.place = place;
-          slot.replaceChildren();
-          if (place) slot.append(rankBadge(place, false));
+        for (const { days } of periods) {
+          const ranking = cachedRankings.get(days);
+          const row = username && ranking?.rows.find(entry => entry.username === username);
+          renderPersonalRank(days, row, !row && username && ranking && !rankingProblem);
         }
-        alignLadderBadges(element('personal-ranks'));
       }
 
       const successfulUploadCodes = new Set(['accepted', 'initialized', 'duplicate']);
@@ -3860,7 +4072,6 @@
       function redrawUsageCharts() {
         for (const chart of element('rows').querySelectorAll('.ladder-chart')) usagePainters.get(chart)?.();
         alignLadderBadges(element('rows'));
-        alignLadderBadges(element('personal-ranks'));
       }
       const usageResize = new ResizeObserver(redrawUsageCharts);
       const usageTheme = new MutationObserver(redrawUsageCharts);
@@ -3870,7 +4081,6 @@
         renderRangeLabels();
         drawnRows = '';
         rankingNodes.clear();
-        for (const { days } of periods) delete element('user-badge-' + days).dataset.place;
         render();
       }, { signal: lifetime.signal });
       const rankToggle = element('rank-toggle');
