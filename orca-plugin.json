@@ -14,24 +14,24 @@
   "homepage": "https://github.com/jecyxyf/Orca-TPS-Plugin#readme",
   "icon": "assets/1.6.3/icon.png",
   "cover": {
-    "path": "assets/1.6.7/cover.jpg",
+    "path": "assets/1.7.0/cover.jpg",
     "alt": "TPS Plugin overview with Current Data, Personal Stats, and Leaderboard in the Orca sidebar"
   },
   "screenshots": [
     {
-      "path": "assets/1.6.7/current-data.jpg",
+      "path": "assets/1.7.0/current-data.jpg",
       "alt": "Current Data shows tokens, requests, total time, average speed, cache hit rate and the Reset button",
       "caption": "Current Data · Track the last 100 requests per channel",
       "theme": "dark"
     },
     {
-      "path": "assets/1.6.7/personal-stats.jpg",
+      "path": "assets/1.7.0/personal-stats.jpg",
       "alt": "Personal Stats shows usage totals, segmented model share bar, average generation speeds, and a 365-day activity star map",
       "caption": "Personal Stats · Compare model data and explore your activity star map",
       "theme": "dark"
     },
     {
-      "path": "assets/1.6.7/leaderboard.jpg",
+      "path": "assets/1.7.0/leaderboard.jpg",
       "alt": "Three flags show your ranks for 1, 7, and 30 days above the daily leaderboard and the Speed tab",
       "caption": "Leaderboard · Live heartbeat ECGs, usage curves, and speed ranks",
       "theme": "dark"
