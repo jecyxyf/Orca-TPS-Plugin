@@ -79,7 +79,6 @@ export async function createPluginCollection(orca, {
   const byDevice = new Map();
   const tasks = new Set();
   const listeners = new Set();
-  const advance = new Map();
   const local = { guid: db.deviceGuid, platform: process.platform };
   let selected = [], replicaNames = new Set(), nextDiscovery = 0, discovery, roundTimer, running = false;
   let summary, status, uploaded;
@@ -108,13 +107,7 @@ export async function createPluginCollection(orca, {
   }
 
   function scanned(source, generation) {
-    db.ensureCurrent(generation);
-    const { guid } = source;
-    const published = db.setting('published:' + guid, 0);
-    const stamp = Math.max(clock(), Math.max(advance.get(guid) ?? 0, published) + 1);
-    // Preserve monotonic publication across reloads; bump revision on first publish so replicas learn this device is ready.
-    db.saveSetting('published:' + guid, stamp, generation, { sync: !published });
-    advance.set(guid, stamp);
+    db.recordScan(source.guid, generation);
     source.scannedGeneration = generation;
     if (!summary && source === local) publishRound();
   }
@@ -470,7 +463,6 @@ export async function createPluginCollection(orca, {
         db.ensureCurrent(generation);
         db.retireDevice(previousGuid, generation);
       });
-      advance.delete(previousGuid);
     }
     if (previousGuid !== peer.guid) {
       db.saveSetting('peerDevices', { ...db.setting('peerDevices', {}), [peer.key]: peer.guid }, generation, { sync: true });

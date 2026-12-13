@@ -770,6 +770,129 @@ test('resuming an interrupted create rebuilds cleanly if the remote file vanishe
   }
 });
 
+test('idle scans stay live in memory, coalesce across devices and persist on a clean restart', async t => {
+  const root = await directory(t);
+  let at = now;
+  const options = { owner: randomUUID(), timeZone: 'UTC', now: () => at };
+  const db = openPluginDatabase(root, options);
+  const observer = openReadonlyDatabase(pluginDatabasePath(root));
+  const local = db.deviceGuid, peer = randomUUID();
+  const read = observer.prepare('SELECT value FROM settings WHERE key=?');
+  const version = observer.prepare('PRAGMA data_version');
+  const saved = guid => JSON.parse(read.get('published:' + guid)?.value ?? 'null');
+  try {
+    db.register(local, 'linux');
+    db.register(peer, 'darwin');
+    const rev = db.setting('revision');
+    for (const guid of [local, peer]) {
+      db.recordScan(guid, db.generation);
+      assert.equal(saved(guid), at, 'first publication is immediately durable');
+    }
+    assert.equal(db.setting('revision'), rev + 2);
+    let writes = 0, last = version.get().data_version;
+    for (let i = 1; i <= 120; i++) {
+      at += 1000;
+      for (const guid of [local, peer]) {
+        db.recordScan(guid, db.generation);
+        assert.equal(db.setting('published:' + guid), at);
+      }
+      const current = version.get().data_version;
+      if (current !== last) writes++;
+      last = current;
+    }
+    assert.ok(writes > 0 && writes <= 4, 'two minutes of idle scans need at most four commits');
+    assert.equal(db.setting('revision'), rev + 2, 'idle scans must not create sync revisions');
+    for (const guid of [local, peer]) assert.ok(at - saved(guid) <= 30_000);
+
+    // Data and the buffered timestamps go into the same revision, with no delay.
+    db.view(local).commitSource('live', '1', [request(140, at + 1)], at + 1);
+    assert.equal(saved(local), at + 1, 'a pending heartbeat must not move newer usage backwards');
+    assert.equal(saved(peer), at);
+    assert.equal(observer.prepare('SELECT count(*) AS n FROM details').get().n, 1);
+    const changes = db.changesSince(rev + 2);
+    assert.equal(changes.length, 1);
+    assert.equal(new Map(changes[0].settings).get('published:' + peer), JSON.stringify(at));
+    at += 1000;
+    db.recordScan(peer, db.generation);
+    db.retireDevice(peer);
+    assert.equal(saved(peer), null);
+    at += 1000;
+    db.recordScan(local, db.generation);
+    assert.ok(saved(local) < at);
+  } finally { observer.close(); db.close(); }
+  const reopened = openPluginDatabase(root, options);
+  try {
+    assert.equal(reopened.setting('published:' + local), at);
+    assert.equal(reopened.setting('published:' + peer), undefined);
+    at -= 5000;
+    reopened.recordScan(local, reopened.generation);
+    assert.equal(reopened.setting('published:' + local), at + 5001);
+  } finally { reopened.close(); }
+});
+
+test('idle scans refresh personal stats and upload times before the next disk flush', async t => {
+  const root = await directory(t);
+  seedLocalDeviceData(root, randomUUID(), [request(10, now - 1000)]);
+  let at = now, scans = 0;
+  const packets = [], store = new Map();
+  const plugin = await createPluginCollection({
+    storage: { get: async key => store.get(key), set: async (key, value) => store.set(key, value) }
+  }, {
+    root, initialZone: 'UTC', clock: () => at, endpoint: 'https://example.invalid',
+    lookup: async () => [], scanEvery: 0, replicaEvery: 0,
+    parser: { async *readSince() { scans++; } },
+    fetcher: async (url, options) => {
+      if (url.endsWith('/packets')) packets.push(JSON.parse(options.body));
+      return Response.json({ ok: true });
+    }
+  });
+  const observer = openReadonlyDatabase(pluginDatabasePath(root));
+  try {
+    plugin.start();
+    await waitFor(() => plugin.summary()?.windows);
+    plugin.setCredential({ accountId: 47, token: randomBytes(32).toString('base64url') });
+    await waitFor(() => plugin.lastUploaded());
+    const saved = () => observer.prepare("SELECT value FROM settings WHERE key LIKE 'published:%'").get().value;
+    const previous = saved();
+    at += 5000;
+    plugin.tick();
+    await waitFor(() => scans === 2);
+    await new Promise(resolve => setImmediate(resolve));
+    plugin.upload();
+    await waitFor(() => plugin.lastUploaded() === at);
+    assert.equal(plugin.summary().updatedAt, at);
+    assert.equal(plugin.summary().windows.past365.requests, 1);
+    assert.equal(packets.at(-1).publishedAt, at);
+    assert.equal(saved(), previous, 'the scan did not force a disk write');
+  } finally { observer.close(); await plugin.close(); }
+});
+
+test('a rolled-back write retains pending scan times for the next successful commit', async t => {
+  const root = await directory(t);
+  let at = now;
+  const db = openPluginDatabase(root, { owner: randomUUID(), timeZone: 'UTC', now: () => at });
+  const observer = new DatabaseSync(pluginDatabasePath(root));
+  const guid = db.deviceGuid, key = 'published:' + guid;
+  try {
+    db.register(guid, 'linux');
+    db.recordScan(guid);
+    at += 100;
+    db.recordScan(guid);
+    const read = () => JSON.parse(observer.prepare('SELECT value FROM settings WHERE key=?').get(key).value);
+    observer.exec("CREATE TRIGGER fail_revision BEFORE UPDATE OF value ON settings " +
+      "WHEN NEW.key='revision' BEGIN SELECT RAISE(ABORT, 'forced test rollback'); END");
+    const save = () => db.view(guid).commitSource('log', 'stamp', [request(10, now)], at);
+    assert.throws(save, /forced test rollback/);
+    assert.equal(read(), now);
+    assert.equal(db.setting(key), at);
+    assert.equal(db.view(guid).details().length, 0);
+    observer.exec('DROP TRIGGER fail_revision');
+    save();
+    assert.equal(read(), at);
+    assert.equal(db.view(guid).details().length, 1);
+  } finally { observer.close(); db.close(); }
+});
+
 test('remote statusCache tracks WAL updates and first device publish bumps revision for replica sync', async t => {
   const root = await directory(t);
   const local = path.join(root, 'local'), remote = path.join(root, 'remote');
@@ -869,6 +992,9 @@ test('reinitializing the primary closes open sync snapshots and rejects stale-ge
   const db = openPluginDatabase(root, { owner: randomUUID(), timeZone: 'UTC' });
   try {
     const staleGeneration = db.generation;
+    db.register(db.deviceGuid, process.platform);
+    db.recordScan(db.deviceGuid, staleGeneration);
+    db.recordScan(db.deviceGuid, staleGeneration);
     const snapshot = db.openSyncSnapshot(staleGeneration);
     assert.equal(snapshot.closed, false);
 
@@ -877,6 +1003,8 @@ test('reinitializing the primary closes open sync snapshots and rejects stale-ge
     assert.equal(snapshot.closed, true);
     assert.throws(() => db.saveSetting('k', 1, staleGeneration), PluginDatabaseReinitialized);
     assert.throws(() => db.finishScan(now, staleGeneration), PluginDatabaseReinitialized);
+    assert.throws(() => db.recordScan(db.deviceGuid, staleGeneration), PluginDatabaseReinitialized);
+    assert.equal(db.setting('published:' + db.deviceGuid), undefined);
   } finally {
     db.close();
   }
@@ -2912,6 +3040,61 @@ test('calendarFor caches formatters and makeLeaderboardPacket uses hourly bucket
     assert.deepEqual(laDirectPacket, laRefPacket);
     assert.deepEqual(laDirectPacket.daily, [['2026-12-09', 150 + 600 + 250 + 600]]);
   } finally { db.close(); }
+});
+
+test('a slow completed pull still permits outgoing batches, while a partial pull blocks them', async t => {
+  const root = await directory(t);
+  const local = path.join(root, 'local'), remote = path.join(root, 'peer');
+  const owner = randomUUID();
+  seedLocalDeviceData(local, owner, [syncRecord('first', now)]);
+  const db = openPluginDatabase(local, { owner, timeZone: 'UTC' });
+  const file = replicaDatabasePath(remote, owner);
+  const calls = [], errors = [];
+  let pulls = 0, partial = true, syncedRevision;
+  const collector = createInProcessCollector(remote, (method, data) => {
+    if (method === 'replicaBegin') calls.push(data.mode);
+  });
+  const sync = createReplicaSync({
+    db, every: 0, maxDurationMs: 1, batchSize: 10,
+    targets: () => [{ id: 'peer', collector }],
+    onRemoteSyncState: async () => {
+      await delay(5);
+      pulls++;
+      return { partial };
+    },
+    onSynced: (_peer, result) => { syncedRevision = result.revision; },
+    onError: (_id, error) => errors.push(error)
+  });
+  const catchUp = async () => {
+    const revision = db.setting('revision');
+    await waitFor(() => {
+      if (errors.length) throw errors[0];
+      if (syncedRevision === revision) return true;
+      sync.tick();
+    });
+    assert.equal((await completedReplica(remote, owner))?.revision, revision);
+  };
+  try {
+    sync.tick();
+    await waitFor(() => pulls === 1);
+    assert.deepEqual(calls, [], 'a partial pull cannot authorize a write');
+    partial = false;
+    await catchUp();
+    assert.ok(calls.filter(mode => mode === 'create').length > 1, 'resumed across ticks');
+    db.view(db.deviceGuid).commitSource('live', '2', [syncRecord('second', now + 1)], now + 1);
+    await catchUp();
+    assert.equal(calls.at(-1), 'delta');
+    const copy = openReadonlyDatabase(file);
+    try {
+      assert.equal(copy.prepare('SELECT count(*) AS n FROM details').get().n, 2);
+      assert.equal(copy.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+    } finally { copy.close(); }
+    assert.deepEqual(errors, []);
+  } finally {
+    await sync.close();
+    await collector.close();
+    db.close();
+  }
 });
 
 test('per-tick sync budget splits large local merges and replica creates across ticks until caught up', async t => {

@@ -42,6 +42,7 @@ const MAX_SINGLE_CHANGE_BYTES = 12 * 1024 * 1024;
 const MAX_SYNC_BATCH_BYTES = 512 * 1024;
 const MAX_EXPORT_LIMIT = 500;
 const MAX_EXPORT_IDS = 2000;
+const HEARTBEAT_FLUSH_MS = 30_000;
 export const PRUNE_DETAILS_SQL = `DELETE FROM details WHERE id>=? AND id<? AND day < ? AND (day < ? OR id NOT IN (
     SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY cwd ORDER BY at DESC, id) AS n FROM detail_channels WHERE cwd IS NOT NULL)
     WHERE n <= ${CHANNEL_DETAILS}
@@ -248,6 +249,10 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
       ensureCurrent(expectedGeneration);
       database.saveSetting(key, value, options);
     },
+    recordScan(guid, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      database.recordScan(guid);
+    },
     rotateGeneration(expectedGeneration) {
       ensureCurrent(expectedGeneration);
       return database.rotateGeneration();
@@ -389,8 +394,15 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
     close() {
       closed = true;
       for (const entry of [...snapshots]) entry.close();
-      database?.close();
-      database = undefined;
+      if (!database) return;
+      try {
+        // Do not reopen a missing primary or flush timestamps into a replacement.
+        const file = fileIdentity();
+        if (file && file.dev === identity.dev && file.ino === identity.ino) database.flushHeartbeats();
+      } finally {
+        database.close();
+        database = undefined;
+      }
     }
   };
 }
@@ -466,9 +478,18 @@ const usageQueries = {
 
 function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, minSnapshotRevision = () => null) {
   let m, calendar, priorLocalGuid = null;
-  const setting = (key, fallback) => {
+  // Each open primary owns its timestamps. A rebuild must never inherit pending
+  // publications from the old file. Readers still see every successful scan.
+  const heartbeats = new Map();
+  let firstHeartbeatAt;
+  const storedSetting = (key, fallback) => {
     const row = m.setting.get(key);
     return row ? JSON.parse(row.value) : fallback;
+  };
+  const setting = (key, fallback) => {
+    const value = storedSetting(key, fallback);
+    const pending = heartbeats.get(key);
+    return pending !== undefined && value ? Math.max(value, pending) : value;
   };
   let activeTransaction = null;
   const pendingSettings = new Map();
@@ -534,6 +555,36 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
     deltaBase = nextBase;
   }
 
+  function recordScan(deviceGuid) {
+    const key = 'published:' + deviceGuid;
+    const previous = setting(key, 0);
+    const at = now();
+    const stamp = Math.max(at, previous + 1);
+    if (!previous) {
+      // First publication makes this device visible and must reach replicas immediately.
+      saveSetting(key, stamp, { sync: true });
+      return;
+    }
+    if (!heartbeats.size) firstHeartbeatAt = at;
+    heartbeats.set(key, stamp);
+    if (at - firstHeartbeatAt >= HEARTBEAT_FLUSH_MS || at < firstHeartbeatAt) flushHeartbeats();
+  }
+
+  function writeHeartbeats() {
+    for (const [key, stamp] of heartbeats) {
+      // A concurrent merge may have advanced this clock or retired the device.
+      const saved = storedSetting(key, 0);
+      if (saved && stamp > saved) saveSetting(key, stamp);
+    }
+  }
+
+  function flushHeartbeats() {
+    if (!heartbeats.size) return;
+    // One transaction for all devices. An idle heartbeat is not a usage revision.
+    runChangeTransaction(() => { writeHeartbeats(); return false; });
+    heartbeats.clear();
+  }
+
   function runChangeTransaction(body, { fullSync = false } = {}) {
     const change = {
       settings: [], scan_progress: [], seen: [], details: [], detail_channels: [], deleteDetails: [], dayDeletes: [],
@@ -548,6 +599,7 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
       withTransaction(main, () => {
         const bumped = body(change);
         if (bumped) {
+          writeHeartbeats();
           nextRevision = setting('revision', 0) + 1;
           m.save.run('revision', JSON.stringify(nextRevision));
         }
@@ -559,6 +611,8 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
       for (const [key, value] of transaction.settings) pendingSettings.set(key, value);
       return;
     }
+    // Clear only after COMMIT. A rolled-back transaction must not lose a scan.
+    heartbeats.clear();
     revision = nextRevision;
     const mergedSettings = new Map(pendingSettings);
     for (const [key, value] of transaction.settings) mergedSettings.set(key, value);
@@ -729,7 +783,8 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
   }
 
   const db = {
-    deviceGuid: guid, get calendar() { return calendar; }, setting, saveSetting, rotateGeneration, setTimeZone,
+    deviceGuid: guid, get calendar() { return calendar; }, setting, saveSetting, recordScan, flushHeartbeats,
+    rotateGeneration, setTimeZone,
     get revision() { return revision; },
     get deltaBase() { return deltaBase; },
     finishScan: (at = now()) => db.pruneDevices(at),

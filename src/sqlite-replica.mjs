@@ -254,7 +254,10 @@ export function createReplicaSync({
         const pullResult = await onRemoteSyncState({ id, collector }, remote.syncState, generation, { includeOwn: replacesBackup, backupKey });
         checkSync(generation);
         if (db.setting('generation') !== dbGeneration) return;
-        if (pullResult?.partial || (deadline > 0 && performance.now() >= deadline)) return;
+        // Never push over an unfinished pull. Once it completes, allow the
+        // first outgoing batch even if polling and pulling used the whole tick.
+        // syncFull and syncDelta pause at a safe batch boundary afterwards.
+        if (pullResult?.partial) return;
       }
       if (replacesBackup && canReplace && !(await canReplace({ id, backupKey }))) return;
       if (db.setting('generation') !== dbGeneration) return;
