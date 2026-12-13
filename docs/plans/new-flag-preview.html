@@ -1,0 +1,770 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>新版提示小旗 · TPS Plugin</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f5f8; --surface: #fff; --ink: #171b26; --muted: #636b7e; --line: #dde1e9;
+      --accent: #2455da; --accent-ink: #fff; --active: #f4f7ff; --subtle: #eff2f7;
+      --dot: #d5dbe6; --guide: #b2bccb; --well: #f9fafc; --shadow: 0 2px 3px #11214204;
+      --pole: #424b61; --mint: #007968; --mint-fill: #d7fff2; --trace: #40dfb3;
+      --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+      --ui: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #101115; --surface: #1c1e25; --ink: #f4f6fd; --muted: #a9b0c0; --line: #32353f;
+      --accent: #89aaff; --accent-ink: #101937; --active: #212b46; --subtle: #2a2d36;
+      --dot: #363b47; --guide: #5c6479; --well: #17191f; --shadow: none;
+      --pole: #cad5ef; --mint: #74f5cc; --mint-fill: #103a36; --trace: #f0fffb;
+    }
+    * { box-sizing: border-box; }
+    html { background: var(--bg); color: var(--ink); font: 14px/1.55 var(--ui); }
+    body { margin: 0; }
+    button { appearance: none; font: inherit; color: inherit; cursor: pointer; padding: 0; background: none; border: 0; touch-action: manipulation; }
+    button:focus-visible, a:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+    button:disabled { opacity: .48; cursor: default; }
+    button, svg { -webkit-tap-highlight-color: transparent; }
+    svg { display: block; }
+    h1, h2, p { margin: 0; }
+    [hidden] { display: none !important; }
+    .defs { position: absolute; width: 0; height: 0; pointer-events: none; overflow: hidden; }
+    .icon { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+    .wrap { width: min(1192px, 94%); margin: auto; padding: clamp(20px, 3.6vh, 44px) 0 26px; }
+    .head, .identity, .tools, .actions, .button, .toolbar, .radio-set, .radio-set button, .size-label, .title,
+    .sample-note, .nav, .nav button, .bottom, .kbd-hint { display: flex; align-items: center; }
+    .head, .toolbar, .sample-note, .bottom { justify-content: space-between; }
+    .head { gap: 14px; margin-bottom: clamp(18px, 2.9vh, 30px); }
+    .identity { gap: 12px; }
+    .identity > svg { width: 37px; height: 37px; flex: none; }
+    h1 { font-size: 23px; font-weight: 750; letter-spacing: -.6px; line-height: 1.25; }
+    .product { font: 650 12px/1.3 var(--mono); color: var(--muted); letter-spacing: .08em; border-left: 1px solid var(--line); padding: 3px 0 3px 14px; margin-left: 2px; }
+    .tools, .actions { gap: 10px; }
+    .button, .radio-set button { justify-content: center; gap: 7px; white-space: nowrap; font-size: 13px; line-height: 1; font-weight: 550; }
+    .button { height: 38px; padding: 0 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow); }
+    .button:not(:disabled):hover, .nav button:hover { color: var(--accent); border-color: currentColor; }
+    .radio-set { height: 38px; padding: 3px; border-radius: 10px; background: var(--subtle); gap: 2px; border: 1px solid var(--line); }
+    .tools .radio-set { background: color-mix(in srgb,var(--line) 60%,var(--bg)); border-color: transparent; }
+    .radio-set button { color: var(--muted); height: 30px; padding: 0 11px; border-radius: 7px; }
+    .radio-set button:hover { color: var(--ink); }
+    .radio-set button[aria-pressed="true"] { background: var(--surface); color: var(--ink); box-shadow: 0 1px 4px #080e2217; }
+    .radio-set .icon { width: 16px; height: 16px; }
+    .showcase { background: var(--surface); border: 1px solid var(--line); border-radius: 20px; display: grid;
+      grid-template-columns: minmax(205px, .96fr) minmax(198px, .97fr) minmax(416px, 1.77fr);
+      padding: 20px; gap: clamp(20px, 2.6vw, 42px); box-shadow: var(--shadow); }
+    .drawing { min-height: 182px; position: relative; display: grid; place-items: center; border-radius: 12px;
+      background: radial-gradient(circle, var(--dot) .85px, transparent 1px) center / 13px 13px,var(--well); }
+    .drawing::before, .drawing::after { content: ""; position: absolute; inset: 13px;
+      pointer-events: none; --tick: linear-gradient(var(--guide),var(--guide));
+      background: var(--tick) left top / 9px 1px, var(--tick) right top / 9px 1px,
+       var(--tick) left bottom / 9px 1px, var(--tick) right bottom / 9px 1px;
+      background-repeat: no-repeat; }
+    .drawing::after { background-size: 1px 9px; }
+    .art { width: 100%; height: auto; aspect-ratio: 84/52; overflow: visible; flex: none; pointer-events: none; }
+    #big { width: min(82%,210px); }
+    .spec { align-self: center; }
+    .title { gap: 10px; flex-wrap: wrap; }
+    #title-number { font: 650 14px/1.6 var(--mono); color: var(--accent); background: var(--active); padding: 2px 8px; border-radius: 6px; }
+    #title-name { font-size: clamp(21px,1.65vw,25px); font-weight: 730; line-height: 1.3; }
+    #description { margin: 10px 0 20px; font-size: 14px; color: var(--muted); max-width: 20em; text-wrap: pretty; }
+    .actions { flex-wrap: wrap; gap: 8px; }
+    .actions .button { height: 36px; padding: 0 12px; }
+    #copy { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+    #copy:hover { filter: brightness(1.08); }
+    #feedback { font-size: 12px; color: var(--accent); margin-top: 6px; }
+    .sample { min-width: 0; align-self: center; padding-left: clamp(18px,2.1vw,30px); border-left: 1px solid var(--line); }
+    .sample-note { color: var(--muted); font-size: 12px; margin: 0 0 10px; }
+    .sample-note span:last-child { font: 12px var(--mono); }
+    .bars { display: grid; gap: 9px; container-type: inline-size; }
+    .bar { --pole: #424b61; --mint: #007968; --mint-fill: #d7fff2; --trace: #40dfb3;
+      display: flex; align-items: center; justify-content: space-between; gap: 5px; min-width: 0; min-height: 60px;
+      background: #f2f2f7; color: #1c1c1e; --control: #6d6d75; --star: #e09100; --btn: white; --bd: #e5e5ea;
+      border-radius: 10px; padding: 0 14px; font-family: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", sans-serif; }
+    .bar.dark { background: #161618; color: #f5f5f7; --control: #b4b4be; --star: #ffd147; --btn: #262628; --bd: #3a3a3e;
+      --pole: #cad5ef; --mint: #74f5cc; --mint-fill: #103a36; --trace: #f0fffb; }
+    .brand, .lang, .bar-tools { display: flex; align-items: center; gap: 6px; }
+    .brand { font-weight: 750; font-size: 18px; line-height: 1.4; letter-spacing: -.3px; white-space: nowrap; }
+    .brand img { width: 32px; height: 32px; border-radius: 6px; margin-right: 2px; }
+    .version { color: var(--control); font-size: 12px; font-weight: 600; letter-spacing: 0; }
+    .flag-slot { width: 42px; flex: none; }
+    .star { fill: var(--star); width: 18px; height: 18px; }
+    .palette { color: var(--control); margin: 0 7px; }
+    .lang { background: var(--btn); border: 1px solid var(--bd); border-radius: 8px; font-size: 12px; min-height: 32px; padding: 4px 8px; }
+    .lang .icon { width: 12px; height: 12px; color: var(--control); }
+    @container (max-width: 405px) {
+      .bar { padding: 0 10px; }
+      .brand { font-size: 16px; gap: 4px; }
+      .brand img { width: 26px; height: 26px; }
+      .palette { margin-right: 0; }
+    }
+    @container (max-width: 354px) {
+      .lang { display: none; }
+      .bar { padding-inline: 8px; }
+    }
+    @container (max-width: 287px) {
+      .bar-tools { display: none; }
+      .brand { font-size: 15px; gap: 4px; }
+      .brand img { width: 24px; height: 24px; margin: 0; }
+      .version { font-size: 11px; }
+      .star { width: 15px; height: 15px; }
+    }
+    @container (max-width: 226px) { .star {display: none} }
+    @container (max-width: 203px) { .brand img {display: none} }
+    @container (max-width: 173px) { .brand { white-space: normal; flex-wrap: wrap; } }
+    .toolbar { gap: 10px; margin: 26px 0 13px; }
+    .size-label { gap: 10px; }
+    .size-label h2 { font-size: 17px; font-weight: 680; }
+    .count { font: 13px/1 var(--mono); color: var(--muted); }
+    .scale { height: 34px; background-color: var(--bg); }
+    .scale button { height: 26px; font-size: 12px; }
+    .gallery { display: grid; grid-template-columns: repeat(5, minmax(0,1fr)); gap: 13px; }
+    .choice { display: flex; flex-direction: column; justify-content: center; align-items: center; position: relative;
+      background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 15px;
+      height: clamp(155px,20vh,202px); box-shadow: var(--shadow); min-width: 0; }
+    .choice:hover { border-color: var(--accent); }
+    .number { position: absolute; top: 14px; left: 16px; color: var(--muted); font: 550 13px/19px var(--mono); }
+    .mark { position: absolute; right: 12px; top: 12px; width: 19px; height: 19px; display: grid; place-items: center;
+      border-radius: 50%; border: 1.5px solid var(--line); color: transparent; }
+    .mark .icon { width: 13px; height: 13px; stroke-width: 2.8; }
+    .choice[aria-checked="true"] { background: var(--active); border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+    .choice[aria-checked="true"] .number, .choice[aria-checked="true"] .label { color: var(--accent); font-weight: 680; }
+    .choice[aria-checked="true"] .mark { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+    .thumb { display: grid; place-items: center; width: 100%; height: 68%; padding-top: 10px; }
+    .thumb .art { width: min(72%,126px); max-height: 100%; }
+    .gallery.actual .thumb .art { width: 42px; }
+    .label { font-size: 14px; font-weight: 570; margin-top: 7px; line-height: 20px; }
+    .bottom { margin-top: 18px; color: var(--muted); gap: 16px; font-size: 12px; }
+    .kbd-hint { gap: 5px; }
+    kbd { display: inline-block; min-width: 21px; padding: 2px 4px; border-radius: 5px; border: 1px solid var(--line);
+      box-shadow: 0 1px 0 var(--line); font: 12px/14px var(--mono); color: var(--muted); background: var(--surface); text-align: center; }
+    .nav { gap: 8px; }
+    .nav button { width: 30px; height: 30px; background: var(--surface); justify-content: center; border: 1px solid var(--line); border-radius: 50%; }
+    .nav span { font: 12px var(--mono); color: var(--ink); }
+    @media (max-width: 1030px) {
+      .showcase { grid-template-columns: .86fr 1fr 1.68fr; gap: 18px; padding: 16px; }
+      .gallery { gap: 10px; }
+      .wrap { width: 95%; }
+      .sample { padding-left: 16px; }
+      .actions .button { padding: 0 9px; }
+    }
+    @media (max-width: 850px) {
+      .wrap { width: calc(100% - 32px); }
+      .showcase { grid-template-columns: 1fr 1.3fr; gap: 18px; }
+      .drawing { min-height: 156px; }
+      .sample { grid-column: 1/-1; border: 0; padding: 0; }
+      .bars { grid-template-columns: 1fr 1fr; container-type: normal; }
+      .bar-holder { min-width: 0; container-type: inline-size; }
+      .product { display: none; }
+      .choice { height: 146px; }
+      .number { left: 10px; top: 9px; }
+      .mark { top: 9px; right: 9px; width: 16px; height: 16px; }
+      .label { font-size: 13px; }
+    }
+    @media (max-width: 679px) {
+      .head { flex-wrap: wrap; }
+      .identity { gap: 8px; }
+      .identity > svg { width: 30px; height: 30px; }
+      h1 { font-size: 20px; }
+      .tools { gap: 6px; }
+      .tools .radio-set button { padding-inline: 9px; }
+      .tools button span { display: none; }
+      .tools .button { width: 36px; border-radius: 9px; padding: 0; }
+      .gallery { grid-template-columns: repeat(2, minmax(0,1fr)); }
+      .bars { grid-template-columns: 1fr; }
+      .showcase { gap: 12px; padding: 12px; border-radius: 16px; }
+      .drawing { min-height: 132px; }
+      .bar { min-height: 48px; }
+      .thumb .art { width: min(74%,116px); }
+      .kbd-hint { display: none; }
+      #description { font-size: 12px; margin: 8px 0 12px; }
+      .actions .button { padding: 0 8px; gap: 5px; font-size: 12px; height: 33px; }
+      .actions #replay span { display: none; }
+      .title { gap: 7px; }
+      #title-name { font-size: 18px; }
+      #title-number { font-size: 12px; }
+      .toolbar { margin: 17px 0 10px; }
+      .label { margin-top: 4px; }
+      .bottom { flex-wrap: wrap; }
+    }
+    @media (max-width: 370px) {
+      .wrap { width: calc(100% - 16px); }
+      .identity > svg { display: none; }
+      h1 { font-size: 17px; }
+      .showcase { padding: 8px; gap: 8px; }
+      .actions #copy .icon { display: none; }
+      .drawing { min-height: 112px; }
+      .size-label { gap: 5px; }
+      .size-label h2 { font-size: 14px; }
+      .scale button { padding: 0 8px; }
+      .gallery { gap: 7px; }
+      .choice { height: 132px; }
+      #title-name { font-size: 16px; }
+      .title { gap: 4px; }
+      .top-link { display: none; }
+    }
+
+    /* The pole and the board stay still. Each design has its own moving parts. */
+    .breeze { transform-origin: 9px 21px; animation: breeze 3.8s ease-in-out infinite; }
+    @keyframes breeze {
+      0%,100% { transform: skewY(-1deg); } 25% { transform: skewY(1.9deg) scaleX(.975); }
+      52% { transform: skewY(-1.5deg) scaleX(.994); } 77% { transform: skewY(1deg); }
+    }
+    .ribbon { transform-origin: 42px 26px; animation: unfold 4.6s cubic-bezier(.2,.75,.28,1) infinite; }
+    .under-left { transform-origin: 18px 30px; animation: tug 4.6s ease infinite; }
+    .under-right { transform-origin: 66px 20px; animation: tug 4.6s .075s ease infinite; }
+    @keyframes unfold {
+      0%,27%,100% { transform: scaleX(1); } 7% { transform: scale(.91,1.04); }
+      15% { transform: scale(1.045,.98); } 21% { transform: scale(.988,1.01); }
+    }
+    @keyframes tug { 0%,28%,100% { transform: scaleX(1); } 10% { transform: scaleX(.53); } 18% { transform: scaleX(1.08); } }
+    .sail { transform-origin: 8px 23px; animation: tack 4.2s ease-in-out infinite; }
+    .air { stroke-dasharray: 9 28; animation: drift 4.2s ease infinite; }
+    @keyframes tack {
+      0%,50%,100% { transform: skewY(2deg) scaleX(.95); } 23% { transform: skewY(-4deg); }
+      41% { transform: skewY(-1deg) scaleX(.99); } 73% { transform: skewY(-2deg) scaleX(.975); }
+    }
+    @keyframes drift { 0%,59% { stroke-dashoffset: 11; opacity: 0; } 68% { opacity: .9; } 92%,100% { stroke-dashoffset: -27; opacity: 0; } }
+    .pixel-cloth { animation: respawn 4s steps(1,end) infinite; }
+    .pixel-star { transform-origin: center; transform-box: fill-box; animation: blink 2s steps(1,end) infinite; }
+    @keyframes respawn {
+      0%,29%,100% { transform: translateY(0); } 8% { transform: translateY(-2px); }
+      14% { transform: translateY(-4px); } 20% { transform: translateY(-2px); }
+    }
+    @keyframes blink { 0%,45%,100% { transform: scale(1); } 17%,73% { transform: scale(.42); } 84% { transform: scale(.75); } }
+    .sprint { transform-origin: 45px 30px; animation: dash 4.8s ease-in-out infinite; }
+    .trails { animation: streaks 4.8s ease-in-out infinite; }
+    @keyframes dash {
+      0%,34%,100% { transform: translate(0); } 10% { transform: translateX(-2px); }
+      15% { transform: translateX(3px) skewX(-4deg); } 23% { transform: translateX(.6px); }
+    }
+    @keyframes streaks { 0%,33%,100% { opacity: .75; } 11% { opacity: .14; transform: translateX(3px); } 18% { opacity: 1; transform: translateX(-2px); } }
+    .pennant { transform-origin: 42px 6px; animation: swing 4.4s ease-in-out infinite; }
+    @keyframes swing {
+      0%,70%,100% { transform: rotate(0); } 12% { transform: rotate(7deg); }
+      32% { transform: rotate(-5deg); } 49% { transform: rotate(2.4deg); } 62% { transform: rotate(-.7deg); }
+    }
+    .trace { stroke: var(--trace); stroke-dasharray: 10 90; animation: trace 3.8s ease-in-out infinite; }
+    @keyframes trace { 0%,20% { stroke-dashoffset: 5; opacity: 0; } 31%,71% { opacity: 1; } 92%,100% { stroke-dashoffset: -98; opacity: 0; } }
+    .peel { transform-origin: 58px 32px; animation: peel 4.2s ease-in-out infinite; }
+    .corner { transform-origin: 61px 14px; animation: flap 4.2s ease-in-out infinite; }
+    @keyframes peel { 0%,44%,100% { transform: rotate(0); } 15% { transform: rotate(-6deg) translateY(-1.5px); } 30% { transform: rotate(1.6deg); } }
+    @keyframes flap { 0%,44%,100% { transform: skewY(0); } 15% { transform: skewY(-16deg) scaleY(.8); } }
+    .silk { transform-origin: 8px 24px; animation: silk 3.9s ease-in-out infinite; }
+    .spark { transform-box: fill-box; transform-origin: center; animation: twinkle 3.9s ease-in-out infinite; }
+    @keyframes silk { 0%,100% { transform: scaleX(.98) skewY(1deg); } 45% { transform: skewY(-2deg); } 75% { transform: scaleX(.955) skewY(-.5deg); } }
+    @keyframes twinkle { 0%,72%,100% { transform: scale(.6); opacity: .7; } 84% { transform: rotate(40deg) scale(1.1); opacity: 1; } }
+    .pop { transform-origin: 40px 27px; animation: pop 4.9s cubic-bezier(.3,.7,.25,1) infinite; }
+    .pop-lines { transform-origin: 66px 13px; animation: lines 4.9s ease infinite; }
+    @keyframes pop {
+      0%,32%,100% { transform: none; } 10% { transform: scale(.94) rotate(3deg); }
+      16% { transform: scale(1.055) rotate(-3deg); } 23% { transform: scale(.98) rotate(1deg); }
+    }
+    @keyframes lines { 0%,32%,100% { opacity: 0; transform: scale(.6); } 17%,22% { opacity: 1; transform: scale(1.04); } }
+    html[data-paused] .art * { animation-play-state: paused !important; }
+    .top-link { color: var(--accent); text-underline-offset: 4px; visibility: hidden; }
+    .bottom.away .top-link { visibility: visible; }
+    @media (max-width: 850px) {
+      .bottom { padding: 10px 0; gap: 7px; }
+      .bottom.away { position: sticky; bottom: 0; z-index: 1; background: var(--bg); box-shadow: 0 -6px 12px var(--bg);
+        border-top: 1px solid var(--line); }
+      .bottom.away .kbd-hint { display: none; }
+      .bottom.away .top-link { display: inline; font-weight: 600; }
+      .bottom:not(.away) .top-link { display: none; }
+      .choice { scroll-margin-bottom: 64px; }
+    }
+    @media (max-width: 300px) {
+      .count { display: none; }
+      .toolbar { gap: 4px; }
+      .size-label h2 { font-size: 13px; white-space: nowrap; }
+      .scale button { padding-inline: 6px; }
+      .sample-note { font-size: 11px; }
+      .sample-note span:last-child { font-size: 11px; }
+      .nav { gap: 5px; }
+      .nav button { width: 27px; height: 27px; }
+    }
+    @media print {
+      .wrap { width: 100%; padding: 0; }
+      .tools, .actions, .bottom, .scale { display: none; }
+      .gallery { grid-template-columns: repeat(5,minmax(0,1fr)); gap: 6px; }
+      .choice { height: 139px; break-inside: avoid; }
+      .art { animation: none !important; }
+      * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+    }
+  </style>
+</head>
+<body>
+  <!-- All vector artwork is local. The lettering is drawn as paths for predictable small-size rendering. -->
+  <svg class="defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <path id="new" d="M0 18V0H4.6L11.7 10.4V0H16V18H11.5L4.3 7.5V18ZM19 0H32V3.85H23.6V7H31V10.8H23.6V14.1H32V18H19ZM33.2 0H38L40.7 11.7 43.8 0H47.9L51 11.7 53.65 0H58.3L53.45 18H48.9L45.8 7.15 42.7 18H38.1Z"/>
+      <path id="pixel-type" d="M0 0H4V4H6V6H8V10H10V0H14V18H10V14H8V12H6V8H4V18H0ZM18 0H30V4H22V8H28V10H22V14H30V18H18ZM34 0H38V14H40V8H44V14H46V0H50V16H48V18H44V16H40V18H36V16H34Z"/>
+      <path id="flash" d="M0-5Q.45-.55 4.5 0 .55.55 0 5-.55.55-4.5 0-.45-.55 0-5Z"/>
+      <path id="pixel-cross" d="M0 2H2V0H4V2H6V4H4V6H2V4H0Z"/>
+      <g id="pole">
+        <path d="M7 5V47" fill="none" stroke="var(--pole)" stroke-width="3.5" stroke-linecap="round"/>
+        <path d="M6.45 6V46" fill="none" stroke="#fff" stroke-opacity=".36" stroke-width=".85"/>
+        <circle cx="7" cy="5" r="3.1" fill="var(--pole)"/>
+      </g>
+      <linearGradient id="vermilion" x1="0" y1=".15" x2="1" y2=".65">
+        <stop stop-color="#f5383e"/><stop offset=".25" stop-color="#ff4641"/><stop offset=".64" stop-color="#d80d2c"/><stop offset="1" stop-color="#ff383d"/>
+      </linearGradient>
+      <linearGradient id="satin" x1=".3" y1="0" x2=".6" y2="1">
+        <stop stop-color="#ff7338"/><stop offset=".34" stop-color="#ff572a"/><stop offset="1" stop-color="#da261d"/>
+      </linearGradient>
+      <linearGradient id="ocean" x1=".18" y1="0" x2=".87" y2=".68">
+        <stop stop-color="#176df6"/><stop offset=".77" stop-color="#123dbd"/><stop offset="1" stop-color="#072c87"/>
+      </linearGradient>
+      <linearGradient id="gold" x2="1" y2="1">
+        <stop stop-color="#d2922c"/><stop offset=".33" stop-color="#ffdc79"/><stop offset=".59" stop-color="#e7ac3c"/><stop offset=".8" stop-color="#ffc466"/><stop offset="1" stop-color="#bc7c18"/>
+      </linearGradient>
+      <linearGradient id="merlot" x2=".96" y2=".35">
+        <stop stop-color="#780e32"/><stop offset=".42" stop-color="#b21b46"/><stop offset=".8" stop-color="#8d0b35"/><stop offset="1" stop-color="#660e2a"/>
+      </linearGradient>
+      <linearGradient id="lemon" x2=".8" y2="1">
+        <stop stop-color="#ffdb44"/><stop offset=".6" stop-color="#ffbf16"/><stop offset="1" stop-color="#ff9000"/>
+      </linearGradient>
+      <linearGradient id="aurora" x1="0" x2="1" y1=".05" y2=".63">
+        <stop stop-color="#007df4"/><stop offset=".38" stop-color="#5744ed"/><stop offset=".69" stop-color="#8c27dc"/><stop offset="1" stop-color="#ff439c"/>
+      </linearGradient>
+      <pattern id="checks" width="12" height="12" patternUnits="userSpaceOnUse">
+        <path fill="#181b24" d="M0 0H12V12H0Z"/><path fill="#fbfcff" d="M0 0H6V6H0ZM6 6H12V12H6Z"/>
+      </pattern>
+      <g id="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2V4M12 20V22M22 12H20M4 12H2M5 5L6.5 6.5M19 5L17.5 6.5M5 19L6.5 17.5M19 19L17.5 17.5"/></g>
+      <path id="moon" d="M21 13.2A9 9 0 0 1 10.8 3 9.1 9.1 0 1 0 21 13.2Z"/>
+      <path id="pause" d="M8 5V19M16 5V19" stroke-width="3"/>
+      <path id="play" d="M6 4L19 12 6 20Z"/>
+      <path id="restart" d="M3.5 4V10H9.5M3.5 10A8.6 8.6 0 1 1 5.2 17.6"/>
+      <g id="copy-icon"><rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 5V4.5Q15.5 3 14 3H5.5A2.5 2.5 0 0 0 3 5.5V14Q3 15.5 5 15.5"/></g>
+      <path id="check" d="M5 12L10 17 19 7"/>
+      <path id="prev" d="M14.5 5.5 8 12 14.5 18.5"/>
+      <path id="next" d="M9.5 5.5 16 12 9.5 18.5"/>
+      <g id="palette"><path d="M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8Z"/><path stroke-width="3" d="M13.5 6.5h.01M17.5 10.5h.01M6.5 12.5h.01M8.5 7.5h.01"/></g>
+    </defs>
+  </svg>
+
+  <template id="flags">
+    <!-- 01. The left edge is fixed; the two tips move independently. -->
+    <svg class="art" viewBox="0 0 84 52" data-name="燕尾红旗" data-note="旗杆固定，红色燕尾随风轻摆。">
+      <use href="#pole"/>
+      <g class="breeze">
+        <path fill="url(#vermilion)" d="M8 9C32 1 55 15 80 7L71 22 80 37C54 45 31 31 8 39Z">
+          <animate attributeName="d" dur="3.8s" repeatCount="indefinite" values="
+            M8 9C32 1 55 15 80 7L71 22 80 37C54 45 31 31 8 39Z;
+            M8 9C30 1 54 8 79 12L69 26 79 42C55 38 32 32 8 39Z;
+            M8 9C29 9 52 2 81 7L71 21 81 36C54 32 31 39 8 39Z;
+            M8 9C30 13 53 3 80 5L70 20 80 34C55 34 30 43 8 39Z;
+            M8 9C32 1 55 15 80 7L71 22 80 37C54 45 31 31 8 39Z"/>
+        </path>
+        <path d="M8 9L12 8V38L8 39Z" fill="#a80d2e" opacity=".55"/>
+        <path d="M11 11V36" stroke="white" opacity=".58" stroke-dasharray="1.4 2.1"/>
+        <g transform="translate(17 14) skewX(-5) scale(.86 1)">
+          <use href="#new" fill="#fff"/>
+        </g>
+      </g>
+    </svg>
+    <!-- 02. A paper ribbon with reverse folds. -->
+    <svg class="art" viewBox="0 0 84 52" data-name="折叠缎带" data-note="两端先收拢，橙红缎带随即向两侧舒展。">
+      <g transform="rotate(-7 42 26)">
+        <g class="under-left"><path fill="#e32d18" d="M2 18H20V44H2L9 31Z"/><path fill="#991f29" d="M12 36 20 44V33Z"/></g>
+        <g class="under-right"><path fill="#ef391e" d="M64 18H82L75 31 82 44H64Z"/><path fill="#a12021" d="M64 44 72 36 64 33Z"/></g>
+        <g class="ribbon">
+          <rect x="12" y="8" width="60" height="28" rx="2.7" fill="url(#satin)"/>
+          <path d="M14 9.5H70" stroke="#ffb381" stroke-linecap="round" opacity=".75"/>
+          <path d="M14 34H70" stroke="#b71919" opacity=".6"/>
+          <use href="#new" fill="white" transform="translate(17.5 13.5) scale(.84 .96)"/>
+        </g>
+      </g>
+    </svg>
+    <!-- 03. A tapered club pennant with a double stripe. -->
+    <svg class="art" viewBox="0 0 84 52" data-name="远航三角" data-note="蓝色三角旗迎风扬起，旗尖划过两道风线。">
+      <use href="#pole"/>
+      <g class="sail">
+        <path d="M8 5 52 9 82 23 52 37 8 41Z" fill="url(#ocean)"/>
+        <path d="M8 5 52 9 82 23 52 12 8 8ZM8 38 52 34 82 23 52 37 8 41Z" fill="#50d5fd"/>
+        <path d="M11 10.5 52 14 72 23 52 32 11 35.5Z" fill="none" stroke="#b5ddff" stroke-width="1"/>
+        <path d="M9.5 8V38" stroke="#0f338e" stroke-width="2"/>
+        <use href="#new" fill="white" transform="translate(14 14.9) scale(.683 .9)"/>
+      </g>
+      <g class="air" stroke="#5aa9ff" stroke-width="1.8" stroke-linecap="round" fill="none">
+        <path d="M51 7H75M48 39H73"/>
+      </g>
+    </svg>
+    <!-- 04. All edges and the lettering are on a two-unit pixel grid. -->
+    <svg class="art" viewBox="0 0 84 52" data-name="像素战旗" data-note="方块旗面分两步跳起，金色像素星交替闪烁。">
+      <g fill="var(--pole)"><path d="M8 6H12V48H8Z"/><path d="M6 4H14V10H6Z"/></g>
+      <path fill="#ffbc2f" d="M8 4H12V8H8Z"/>
+      <g class="pixel-cloth">
+        <path d="M12 12H40V14H76V20H72V26H68V30H72V36H76V42H42V40H12Z" fill="#5123b3"/>
+        <path d="M12 10H40V12H76V16H72V22H68V28H72V34H76V38H42V36H12Z" fill="#8047ff"/>
+        <path d="M12 10H40V12H12ZM40 12H76V14H40ZM12 12H14V34H12Z" fill="#bc9aff"/>
+        <use href="#pixel-type" x="16" y="18" fill="#5021b0"/>
+        <use href="#pixel-type" x="16" y="16" fill="white"/>
+      </g>
+      <use class="pixel-star" href="#pixel-cross" x="77" y="20" fill="#ffba00"/>
+      <use class="pixel-star" style="animation-delay:-.9s" href="#pixel-cross" x="56" y="2" fill="#f5a700"/>
+    </svg>
+    <!-- 05. The checks are a vector pattern rather than a raster texture. -->
+    <svg class="art" viewBox="0 0 84 52" data-name="方格竞速" data-note="黑白格旗短促前冲，三道速度线从左侧拖出。">
+      <path class="trails" stroke="#91b900" stroke-linecap="round" stroke-width="2.5" d="M5 17H21M3 24H18M8 31H21"/>
+      <g class="sprint">
+        <path d="M21 8 9 47" stroke="var(--pole)" stroke-linecap="round" stroke-width="3.5"/>
+        <g transform="translate(21 10) skewX(-17)">
+          <path d="M0-2H59V30H0Z" fill="#c1f526"/>
+          <path d="M0 0H59V27H0Z" fill="#151820"/>
+          <path d="M46 0H59V27H46Z" fill="url(#checks)"/>
+          <path d="M44.5 0V27" stroke="#caf62b" stroke-width="1.5"/>
+          <use href="#new" transform="translate(3 5.5) scale(.665 .91)" fill="#d1ff3b"/>
+        </g>
+      </g>
+    </svg>
+
+    <!-- 06. A hanging standard, suspended from a horizontal brass bar. -->
+    <svg class="art" viewBox="0 0 84 52" data-name="金边吊旗" data-note="酒红色吊旗从横杆垂下，轻轻摆动后回到正中。">
+      <g class="pennant">
+        <path d="M13 7H71V36L42 49 13 36Z" fill="url(#gold)"/>
+        <path d="M15.6 7H68.4V34.4L42 46.3 15.6 34.4Z" fill="url(#merlot)"/>
+        <path fill="#540721" opacity=".38" d="M15.6 7H68.4V12L15.6 10Z"/>
+        <path d="M22 33 36 39M62 33 48 39" stroke="#ffda86" stroke-width="1.3" fill="none"/>
+        <path d="M42 35 45.5 38.5 42 42 38.5 38.5Z" fill="#ffe69c"/>
+        <use href="#new" transform="translate(19 14) scale(.79 .98)" fill="#fff7d6"/>
+      </g>
+      <path stroke="url(#gold)" fill="url(#gold)" d="M8 4H76V8H8Z"/>
+      <g fill="url(#gold)"><circle cx="8" cy="6" r="4"/><circle cx="76" cy="6" r="4"/></g>
+    </svg>
+    <!-- 07. A single outline with a travelling highlight and adaptive ink. -->
+    <svg class="art" viewBox="0 0 84 52" data-name="薄荷线旗" data-note="一道亮光沿旗边游走，深浅底色下自动换色。">
+      <path d="M8 6V46" stroke="var(--mint)" stroke-width="4" stroke-linecap="round"/>
+      <path d="M8 10Q24 4 43 9T77 8L72 23 77 38Q63 43 42 38T8 39Z"
+        stroke="var(--mint)" fill="var(--mint-fill)" stroke-linejoin="round" stroke-width="3.3"/>
+      <use href="#new" transform="translate(16.5 15) scale(.845 .98)" fill="var(--mint)"/>
+      <path class="trace" d="M8 10Q24 4 43 9T77 8L72 23 77 38Q63 43 42 38T8 39Z"
+        fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.6" pathLength="100"/>
+    </svg>
+    <!-- 08. Folded bookmark, attached at the upper right. -->
+    <svg class="art" viewBox="0 0 84 52" data-name="琥珀折角" data-note="旗面向上掀起一角，再像书签一样落回原处。">
+      <g transform="rotate(-11 42 26)">
+        <path d="M61 12H69Q74 12 74 18V38L65 34 56 38Z" fill="#bd5306"/>
+        <g class="peel">
+          <path d="M9 11H67 Q61 11 61 17V39H9L16 25Z" fill="#cd6700" transform="translate(0 2.5)"/>
+          <path d="M7 10H68 Q62 10 62 16V39H7L15 24.5Z" fill="url(#lemon)"/>
+          <path d="M10.2 12H61" fill="none" stroke="#fff399" stroke-width="1.7" stroke-linecap="round"/>
+          <path class="corner" d="M62 17Q62 10 68 10T74 17Z" fill="#ffe17b"/>
+          <use href="#new" fill="#4a2400" transform="translate(18 16) scale(.7 .96)"/>
+        </g>
+      </g>
+    </svg>
+    <!-- 09. Two layers of silk, with a different wave and a glint on the free end. -->
+    <svg class="art" viewBox="0 0 84 52" data-name="极光飘带" data-note="蓝紫双色旗面上下起伏，末端亮起一颗小星。">
+      <path d="M7 9V46" stroke="var(--pole)" stroke-width="3.4" stroke-linecap="round"/>
+      <g class="silk">
+        <path d="M8 18Q22 10 43 15T76 14L72 40Q59 48 39 42T8 46Z" fill="#11c8df" opacity=".8">
+          <animate attributeName="d" dur="3.9s" repeatCount="indefinite" values="
+            M8 18Q22 10 43 15T76 14L72 40Q59 48 39 42T8 46Z;
+            M8 18Q22 14 43 17T76 10L75 34Q59 46 39 44T8 46Z;
+            M8 18Q23 7 43 14T76 19L76 41Q58 48 39 43T8 46Z;
+            M8 18Q22 10 43 15T76 14L72 40Q59 48 39 42T8 46Z"/>
+        </path>
+        <path d="M8 10C29-3 51 19 77 7L76 34C56 50 31 24 8 39Z" fill="url(#aurora)">
+          <animate attributeName="d" dur="3.9s" repeatCount="indefinite" values="
+            M8 10C29-3 51 19 77 7L76 34C56 50 31 24 8 39Z;
+            M8 10C29 5 53 3 75 12L77 40C56 35 31 32 8 39Z;
+            M8 10C29 15 49-1 78 7L77 33C55 24 31 46 8 39Z;
+            M8 10C29-3 51 19 77 7L76 34C56 50 31 24 8 39Z"/>
+        </path>
+        <use href="#new" transform="translate(17 14) skewX(-6) scale(.91 1)" fill="#fff"/>
+      </g>
+      <use class="spark" href="#flash" x="70" y="6" fill="#ff9ad4"/>
+      <use class="spark" href="#flash" x="80" y="14" fill="#7c7bff" style="animation-delay:-.23s"/>
+    </svg>
+    <!-- 10. Screen-printed lettering, a heavy keyline and three impact strokes. -->
+    <svg class="art" viewBox="0 0 84 52" data-name="漫画跳旗" data-note="粗描边小旗弹起，右上方三道短线跟着闪现。">
+      <g class="pop">
+        <g transform="rotate(-5 41 26)">
+          <path d="M10 10H72L66 20 77 21 69 29 76 40H21L9 48Z" fill="#1b1429" stroke="#1b1429" stroke-width="3" stroke-linejoin="round"/>
+          <path d="M7 7H69L64 17 75 18 66 26 73 37H18L7 45Z" fill="#ff5481" stroke="#20152d" stroke-width="3.3" stroke-linejoin="round"/>
+          <path d="M10 36V10H63" stroke="#ffb8c4" fill="none" stroke-width="2.1" stroke-linecap="round"/>
+          <g transform="translate(16 13) skewX(-8) scale(.806 1.04)">
+            <use href="#new" fill="#20152d" stroke="#20152d" stroke-linejoin="round" stroke-width="2.7" transform="translate(1.25 1.8)"/>
+            <use href="#new" fill="white" stroke="#20152d" stroke-width="1.9" stroke-linejoin="round" paint-order="stroke"/>
+          </g>
+        </g>
+      </g>
+      <path class="pop-lines" d="M71 6 73 2M76 8 80 5M78 13H82" stroke="#ff8427" stroke-width="2.6" stroke-linecap="round"/>
+    </svg>
+  </template>
+
+  <!-- The logo is the project's own src/panel-logo.png, embedded to keep this prototype offline. -->
+  <template id="bar-template">
+    <div class="bar">
+      <div class="brand">
+        <img src="data:image/png;base64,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" alt="">
+        TPS Plugin
+        <span class="version">v1.6.12</span>
+        <span class="flag-slot"></span>
+        <svg class="star" viewBox="0 0 24 24"><path d="M12 2.3 15 8.5 21.9 9.5 16.9 14.3 18.1 21.2 12 17.9 5.9 21.2 7.1 14.3 2.1 9.5 9 8.5Z"/></svg>
+      </div>
+      <div class="bar-tools">
+        <span class="lang">
+          <svg width="19" height="13" viewBox="0 0 30 20" aria-hidden="true">
+            <rect width="30" height="20" rx="2" fill="#e42322"/>
+            <path d="M5 2 5.7 4.3 8.1 4.3 6.2 5.7 6.9 7.9 5 6.6 3.1 7.9 3.8 5.7 1.9 4.3 4.3 4.3Z" fill="#ffdd34"/>
+            <g fill="#ffdd34"><circle cx="10" cy="2.2" r=".85"/><circle cx="12.1" cy="4.4" r=".85"/><circle cx="12.1" cy="7.2" r=".85"/><circle cx="10" cy="9.2" r=".85"/></g>
+          </svg>中文<svg class="icon" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </span>
+        <svg class="icon palette" viewBox="0 0 24 24"><use href="#palette"/></svg>
+      </div>
+    </div>
+  </template>
+
+  <main class="wrap" id="preview">
+    <header class="head">
+      <div class="identity">
+        <svg viewBox="0 0 38 38" aria-hidden="true">
+          <rect x="1" y="1" width="36" height="36" rx="11" fill="var(--ink)"/>
+          <path d="M10.5 9V29" fill="none" stroke="var(--bg)" stroke-width="2.25" stroke-linecap="round"/>
+          <path d="M12 10C16.5 7 22 13 29 9L25 16 29 22C22 26 17 20 12 23Z" fill="#ff5156"/>
+        </svg>
+        <h1>新版提示小旗</h1>
+        <span class="product">TPS PLUGIN</span>
+      </div>
+      <div class="tools">
+        <div class="radio-set" role="group" aria-label="页面配色">
+          <button type="button" data-theme="light" aria-label="浅色" title="浅色" aria-pressed="true">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#sun"/></svg><span>浅色</span>
+          </button>
+          <button type="button" data-theme="dark" aria-label="深色" title="深色" aria-pressed="false">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#moon"/></svg><span>深色</span>
+          </button>
+        </div>
+        <button class="button" id="motion" type="button" aria-label="暂停动画">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#pause"/></svg><span>暂停动画</span>
+        </button>
+      </div>
+    </header>
+
+    <section class="showcase" aria-label="所选款式预览">
+      <div class="drawing"><div id="big" aria-hidden="true"></div></div>
+      <div class="spec">
+        <div aria-live="polite" aria-atomic="true">
+          <h2 class="title"><span id="title-number"></span><span id="title-name"></span></h2>
+          <p id="description"></p>
+        </div>
+        <div class="actions">
+          <button id="copy" class="button" type="button" title="复制选中的编号和名称">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#copy-icon"/></svg>
+            <span>复制选择</span>
+          </button>
+          <button id="replay" class="button" type="button" aria-label="重播当前款动画" title="重播当前款动画">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#restart"/></svg>
+            <span>重播</span>
+          </button>
+        </div>
+        <p id="feedback" role="status" hidden></p>
+      </div>
+      <div class="sample">
+        <div class="sample-note"><span>标题栏预览 · 实际大小</span><span>42 × 26 px</span></div>
+        <div class="bars" aria-hidden="true">
+          <div class="bar-holder" id="light-bar"></div>
+          <div class="bar-holder" id="dark-bar"></div>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="group-title">
+      <div class="toolbar">
+        <div class="size-label"><h2 id="group-title">全部款式</h2><span class="count">10</span></div>
+        <div class="radio-set scale" role="group" aria-label="对照图尺寸">
+          <button type="button" data-size="large" aria-pressed="true">放大对比</button>
+          <button type="button" data-size="actual" aria-pressed="false">实际大小</button>
+        </div>
+      </div>
+      <div id="gallery" class="gallery" role="radiogroup" aria-labelledby="group-title"></div>
+    </section>
+
+    <footer class="bottom">
+      <div class="kbd-hint"><kbd>←</kbd><kbd>→</kbd> 切换款式　<kbd>1</kbd>–<kbd>9</kbd> 选择编号　<kbd>0</kbd> 第 10 款</div>
+      <a class="top-link" href="#preview">回到预览 ↑</a>
+      <div class="nav">
+        <button id="back" type="button" title="上一款" aria-label="上一款"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#prev"/></svg></button>
+        <span id="position"></span>
+        <button id="forward" type="button" title="下一款" aria-label="下一款"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#next"/></svg></button>
+      </div>
+    </footer>
+    <noscript>请在浏览器中启用 JavaScript 后查看这 10 款小旗。</noscript>
+  </main>
+
+  <script>
+    'use strict';
+    const byId = id => document.getElementById(id);
+    const root = document.documentElement;
+    const gallery = byId('gallery');
+    const designs = Array.from(byId('flags').content.querySelectorAll('svg.art'));
+    const number = index => String(index + 1).padStart(2, '0');
+    const nameFor = index => number(index) + ' ' + designs[index].dataset.name;
+    const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+    let selected = 0;
+    let paused = reduceMotion.matches;
+    let feedbackTimer;
+
+    function group(attribute, initial, apply) {
+      const options = Array.from(document.querySelectorAll('button[data-' + attribute + ']'));
+      const set = value => {
+        for (const el of options) el.setAttribute('aria-pressed', String(el.dataset[attribute] === value));
+        apply(value);
+      };
+      options.forEach(el => el.addEventListener('click', () => set(el.dataset[attribute])));
+      set(initial);
+    }
+    group('theme', matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
+      value => { root.dataset.theme = value; });
+    group('size', 'large', value => gallery.classList.toggle('actual', value === 'actual'));
+
+    // Both rows stay at 1:1, independent of the size chosen for the gallery.
+    for (const mode of ['light', 'dark']) {
+      const bar = byId('bar-template').content.firstElementChild.cloneNode(true);
+      bar.classList.add(mode);
+      byId(mode + '-bar').appendChild(bar);
+    }
+    const slots = [byId('big'), ...document.querySelectorAll('.flag-slot')];
+
+    function updateMotion() {
+      root.toggleAttribute('data-paused', paused);
+      const caption = paused ? '播放动画' : '暂停动画';
+      const toggle = byId('motion');
+      toggle.setAttribute('aria-label', caption);
+      toggle.title = caption;
+      toggle.querySelector('span').textContent = caption;
+      toggle.querySelector('use').setAttribute('href', paused ? '#play' : '#pause');
+      byId('replay').disabled = paused;
+      for (const art of document.querySelectorAll('.art')) {
+        if (paused) art.pauseAnimations?.();
+        else art.unpauseAnimations?.();
+      }
+    }
+    byId('motion').addEventListener('click', () => { paused = !paused; updateMotion(); });
+    reduceMotion.addEventListener('change', event => { paused = event.matches; updateMotion(); });
+
+    function draw(target, index) {
+      const art = designs[index].cloneNode(true);
+      art.setAttribute('aria-hidden', 'true');
+      art.setAttribute('focusable', 'false');
+      target.replaceChildren(art);
+      if (paused) art.pauseAnimations?.();
+      art.setCurrentTime?.(0);
+    }
+
+    const choices = designs.map((art, index) => {
+      const choice = document.createElement('button');
+      choice.type = 'button';
+      choice.className = 'choice';
+      choice.setAttribute('role', 'radio');
+      choice.setAttribute('aria-label', nameFor(index));
+      choice.innerHTML = '<span class="number"></span><span class="thumb"></span><span class="label"></span>' +
+        '<span aria-hidden="true" class="mark"><svg class="icon" viewBox="0 0 24 24"><use href="#check"/></svg></span>';
+      choice.querySelector('.number').textContent = number(index);
+      choice.querySelector('.label').textContent = art.dataset.name;
+      choice.addEventListener('click', () => choose(index));
+      gallery.appendChild(choice);
+      draw(choice.querySelector('.thumb'), index);
+      return choice;
+    });
+    function showSelected() {
+      for (const slot of slots) draw(slot, selected);
+      draw(choices[selected].querySelector('.thumb'), selected);
+    }
+    function choose(index, focus = false) {
+      selected = (index + designs.length) % designs.length;
+      const art = designs[selected];
+      byId('title-number').textContent = number(selected);
+      byId('title-name').textContent = art.dataset.name;
+      byId('description').textContent = art.dataset.note;
+      byId('position').textContent = number(selected) + ' / ' + designs.length;
+      choices.forEach((choice, i) => {
+        choice.setAttribute('aria-checked', String(selected === i));
+        choice.tabIndex = selected === i ? 0 : -1;
+      });
+      if (focus) choices[selected].focus();
+      resetCopy();
+      showSelected();
+      // A bookmarked or shared URL can open the chosen design, even off-line.
+      try { history.replaceState(null, '', '#flag-' + number(selected)); } catch {}
+    }
+
+    function resetCopy() {
+      clearTimeout(feedbackTimer);
+      byId('feedback').hidden = true;
+      byId('copy').querySelector('span').textContent = '复制选择';
+      byId('copy').querySelector('use').setAttribute('href', '#copy-icon');
+    }
+    function copyFromField(value) {
+      const field = document.createElement('textarea');
+      field.value = value;
+      field.style.cssText = 'position:fixed;top:0;left:-999px;opacity:0';
+      field.readOnly = true;
+      document.body.appendChild(field);
+      try {
+        field.select();
+        field.setSelectionRange(0, field.value.length);
+        return document.execCommand('copy');
+      } finally { field.remove(); byId('copy').focus({ preventScroll:true }); }
+    }
+    byId('copy').addEventListener('click', async () => {
+      const index = selected;
+      const value = nameFor(index);
+      let copied = false;
+      try { await navigator.clipboard.writeText(value); copied = true; } catch {
+        try { copied = copyFromField(value); } catch {}
+      }
+      if (index !== selected) return;
+      resetCopy();
+      if (copied) {
+        byId('copy').querySelector('span').textContent = '已复制 ' + number(index);
+        byId('copy').querySelector('use').setAttribute('href', '#check');
+        feedbackTimer = setTimeout(resetCopy, 1900);
+      } else {
+        byId('feedback').textContent = '可手动复制：' + value;
+        byId('feedback').hidden = false;
+      }
+    });
+    byId('replay').addEventListener('click', showSelected);
+    byId('back').addEventListener('click', () => choose(selected - 1));
+    byId('forward').addEventListener('click', () => choose(selected + 1));
+    const returnLink = document.querySelector('.top-link');
+    new IntersectionObserver(([entry]) => {
+      document.querySelector('.bottom').classList.toggle('away', entry.intersectionRatio < .55);
+    }, { threshold: [.55] }).observe(document.querySelector('.showcase'));
+    returnLink.addEventListener('click', event => {
+      event.preventDefault();
+      byId('copy').focus({ preventScroll: true });
+      window.scrollTo({ top: 0, behavior: paused ? 'instant' : 'smooth' });
+    });
+    document.addEventListener('keydown', event => {
+      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.isComposing) return;
+      const onGallery = gallery.contains(document.activeElement);
+      let index;
+      if (/^\d$/.test(event.key)) index = (Number(event.key) || 10) - 1;
+      else if (event.key === 'ArrowLeft' || (onGallery && event.key === 'ArrowUp')) index = selected - 1;
+      else if (event.key === 'ArrowRight' || (onGallery && event.key === 'ArrowDown')) index = selected + 1;
+      else if (onGallery && event.key === 'Home') index = 0;
+      else if (onGallery && event.key === 'End') index = designs.length - 1;
+      if (index !== undefined) {
+        event.preventDefault();
+        choose(index, onGallery);
+      }
+    });
+    const fromHash = () => {
+      const match = /^#flag-(0[1-9]|10)$/.exec(location.hash);
+      return match ? Number(match[1]) - 1 : 0;
+    };
+    window.addEventListener('hashchange', () => choose(fromHash()));
+    updateMotion();
+    choose(fromHash());
+  </script>
+</body>
+</html>

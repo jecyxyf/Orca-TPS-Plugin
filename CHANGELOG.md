@@ -4,8 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added a **NEW** ribbon that shows the latest available plugin version on hover or keyboard focus when the leaderboard reports a newer release.
+
 ### Changed
 
+- Moved default TPS storage to `~/.local/share/orca-tps-tests/otter/live/` while keeping the primary name `sync/tpslugin.db`. Startup migrates and verifies existing history, caches, device identity and sync replicas. Old databases are removed only after verification, once per launch locally and once on the first connection to each SSH host. A busy or unverifiable file is kept for a later launch.
+- Compacted request storage and retained the existing sync format. See the README for the offline rollback procedure.
 - Removed the bottom Orca status bar item (`statusBarItems` and `statusBar.update` calls) and cleaned up unused status-bar locale keys.
 - Clarified in the READMEs, plugin manifest, and catalog description that optional SSH collection and sync support passwordless key-based SSH only (`BatchMode=yes`, `StrictHostKeyChecking=yes`).
 

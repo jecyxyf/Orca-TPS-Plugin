@@ -45,7 +45,7 @@ function collectRoots(targets, platform) {
 }
 
 export async function createPluginCollection(orca, {
-  endpoint, root = TOKENS_ROOT, deviceGuid, initialZone, releaseVersion, clock = Date.now,
+  endpoint, root = TOKENS_ROOT, deviceGuid, migration, initialZone, releaseVersion, clock = Date.now,
   fetcher = fetch, lookup = createConnectedSshLookup(orca), openRemote = openRemoteCollector,
   removeRemote = removeRemoteTpsDirectory,
   copy = transferFile, parser = new HarnessParser(), scanEvery = 1000, replicaEvery = 3000,
@@ -74,6 +74,8 @@ export async function createPluginCollection(orca, {
   const abort = new AbortController();
   const { signal } = abort;
   const peers = new Map();
+  // Keep this outside the reconnectable peer objects, including across SSH setting toggles.
+  const checkedHosts = new Set();
   const byDevice = new Map();
   const tasks = new Set();
   const listeners = new Set();
@@ -436,7 +438,10 @@ export async function createPluginCollection(orca, {
       throw new Error('Collection closed');
     }
     peer.collector = collector;
-    const identity = await collector.request('identify', { owner });
+    const checkStorage = !checkedHosts.has(peer.key);
+    checkedHosts.add(peer.key);
+    const identity = await collector.request('identify', { owner, checkStorage });
+    if (identity.storageDeferred) orca.log?.('TPS SSH migration: unverified old data kept until the next startup');
     if (signal.aborted || peers.get(peer.key) !== peer) {
       await collector.close();
       throw new Error('Collection closed');
@@ -847,6 +852,7 @@ export async function createPluginCollection(orca, {
       return vals.length > 0 && Math.max(...vals) > startupRev;
     });
     if (rolledBack) db.rotateGeneration(db.generation);
+    await migration?.apply(db);
     const cached = await readRemoteDeviceCache(root);
     for (const packet of cached.personal.values()) db.retainArchive(packet, cached.relays.get(packet.deviceGuid));
     db.pruneDuplicateDevices(new Set([local.guid]), db.generation);

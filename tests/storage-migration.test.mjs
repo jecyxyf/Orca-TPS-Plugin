@@ -1,0 +1,534 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import {
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync,
+  symlinkSync, writeFileSync
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { spawn } from 'node:child_process';
+import {
+  createSchema, openPluginDatabase, pluginDatabasePath, readDeviceGuid,
+  refreshSyncStateConfig, replicaDatabasePath, syncPeersPath, syncStatePath
+} from '../src/database.mjs';
+import { localUsageDatabasePath, storageRoots } from '../src/harnesses.mjs';
+import { openLocalUsageDb } from '../src/local-usage-db.mjs';
+import { prepareStorageMigration } from '../src/storage-migration.mjs';
+import { openRemoteCollector } from '../src/collection-transport.mjs';
+
+function fixture(t) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tps-migration-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { root, previous } = storageRoots({ home: dir, env: {} });
+  const legacyCache = path.join(dir, 'old-orca', 'tps-plugin', 'usage.sqlite');
+  const owner = randomUUID(), deviceGuid = randomUUID();
+  const warnings = [];
+  const start = () => prepareStorageMigration(root, { previous, legacyCache, log: msg => warnings.push(msg) });
+  const open = (location, identity = owner) => openPluginDatabase(location, { owner: identity, deviceGuid, timeZone: 'UTC' });
+  const create = (location, ids) => {
+    const db = open(location);
+    db.register(deviceGuid, 'linux');
+    add(db, ids);
+    return db;
+  };
+  const add = (db, ids) => db.view(deviceGuid).commitSource('fixture', ids.join(','), ids.map(id => ({
+    id, provider: 'codex', completedAt: Date.UTC(2026, 9, 8, 12), model: 'test', sessionId: 'example',
+    cwd: '/test', outputTokens: 85, freshInputTokens: 15
+  })), Date.UTC(2026, 9, 8, 13));
+  const check = (db, ids) => {
+    const view = db.view(deviceGuid);
+    assert.deepEqual(view.details().map(r => r.id).sort(), [...ids].sort());
+    for (const kind of [0, 1]) {
+      const rows = view.buckets(kind);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].counters[0], ids.length);
+      assert.equal(rows[0].counters[2], 85 * ids.length);
+    }
+  };
+  return { dir, root, previous, legacyCache, owner, deviceGuid, warnings, start, create, open, add, check };
+}
+
+test('the primary keeps its fixed name, caches share otter/live and custom data roots stay isolated', async t => {
+  const { dir, root, previous } = fixture(t);
+  assert.equal(pluginDatabasePath(root), path.join(dir, '.local/share/orca-tps-tests/otter/live/sync/tpslugin.db'));
+  assert.equal(localUsageDatabasePath({ home: dir, env: {} }), path.join(root, 'panel-cache.sqlite'));
+  assert.equal(previous, path.join(dir, '.orca/tpsplugin'));
+  const home = 'C:\\Users\\test';
+  assert.equal(storageRoots({ home, env: {}, platform: 'win32' }).root,
+    home + '\\.local\\share\\orca-tps-tests\\otter\\live');
+  assert.deepEqual(storageRoots({ home: dir, env: { ORCA_TPS_TOKENS_ROOT: dir } }), { root: dir, previous: null });
+  assert.equal(await prepareStorageMigration(dir), null);
+  assert.equal(await prepareStorageMigration(root, { previous, legacyCache: null }), null);
+  assert.equal(existsSync(root), false);
+});
+
+test('stages the main database, panel, replica and sync metadata before one verified cleanup', async t => {
+  const f = fixture(t);
+  const { root, previous, deviceGuid } = f;
+  const original = f.create(previous, ['a', 'b']);
+  original.close();
+  const cacheFile = path.join(previous, 'panel-cache.sqlite');
+  const cache = openLocalUsageDb(cacheFile);
+  cache.publishPanel('current-data', 'demo', { id: 'before' });
+  cache.close();
+  const replica = replicaDatabasePath(previous, f.owner);
+  mkdirSync(path.dirname(replica));
+  copyFileSync(pluginDatabasePath(previous), replica);
+  const peers = JSON.stringify({ version: 1, peers: { remote: { pushedRevision: 49 } } });
+  writeFileSync(syncPeersPath(previous), peers);
+  await refreshSyncStateConfig(previous);
+  const unrelated = path.join(previous, 'sync', 'keep.db');
+  writeFileSync(unrelated, 'unrelated');
+  const migration = await f.start();
+  assert.equal(migration.deviceGuid, deviceGuid);
+  const db = f.open(root);
+  try {
+    await migration.apply(db);
+    await refreshSyncStateConfig(root);
+    f.check(db, ['a', 'b']);
+    assert(existsSync(pluginDatabasePath(previous)));
+    assert(existsSync(cacheFile));
+    migration.finish();
+    assert.deepEqual(f.warnings, []);
+    for (const file of [pluginDatabasePath(previous), cacheFile, replica, syncPeersPath(previous),
+      syncStatePath(previous), path.join(previous, 'device-guid')]) assert(!existsSync(file), path.basename(file));
+    assert.equal(readFileSync(unrelated, 'utf8'), 'unrelated');
+    assert.equal(readFileSync(syncPeersPath(root), 'utf8'), peers);
+    assert.equal(readDeviceGuid(root), deviceGuid);
+    assert(existsSync(replicaDatabasePath(root, f.owner)));
+    const panel = openLocalUsageDb(path.join(root, 'panel-cache.sqlite'));
+    try { assert.deepEqual(panel.readPanel('current-data', 'demo').value, { id: 'before' }); }
+    finally { panel.close(); }
+    f.check(db, ['a', 'b']);
+  } finally { db.close(); }
+});
+
+test('existing current and old data are combined without duplicates, then the old file is removed', async t => {
+  const f = fixture(t);
+  f.create(f.previous, ['common', 'old']).close();
+  const db = f.create(f.root, ['common', 'new']);
+  try {
+    const migration = await f.start();
+    await migration.apply(db);
+    f.check(db, ['old', 'common', 'new']);
+    migration.finish();
+    assert.deepEqual(f.warnings, []);
+    assert(!existsSync(pluginDatabasePath(f.previous)));
+    f.check(db, ['old', 'common', 'new']);
+  } finally { db.close(); }
+});
+
+test('an active WAL is copied, but the old store is only retired on the next activation after unlocking', async t => {
+  const f = fixture(t);
+  const active = f.create(f.previous, ['wal']);
+  const file = pluginDatabasePath(f.previous);
+  t.after(() => active.close());
+  assert(existsSync(file + '-wal'));
+  const migration = await f.start();
+  const db = f.open(f.root);
+  try {
+    await migration.apply(db);
+    f.check(db, ['wal']);
+    migration.finish();
+    assert(existsSync(file));
+    assert(f.warnings.length > 0);
+    f.add(active, ['late']);
+    active.close();
+    migration.finish();
+    assert(existsSync(file), 'no second attempt in the same activation');
+    const again = await f.start();
+    await again.apply(db);
+    again.finish();
+    f.check(db, ['wal', 'late']);
+    assert(!existsSync(file));
+  } finally { db.close(); }
+});
+
+test('a changed or replaced source is never deleted, even if its contents are identical', async t => {
+  const f = fixture(t);
+  f.create(f.previous, ['old']).close();
+  const migration = await f.start();
+  const db = f.open(f.root);
+  try {
+    await migration.apply(db);
+    const file = pluginDatabasePath(f.previous);
+    renameSync(file, file + '.previous');
+    copyFileSync(file + '.previous', file);
+    migration.finish();
+    assert(existsSync(file));
+    assert(f.warnings.some(msg => msg.includes('changed')));
+  } finally { db.close(); }
+});
+
+
+test('a genuine old manager file is verified by its unscoped request IDs before cleanup', async t => {
+  const f = fixture(t);
+  const dir = path.join(f.previous, 'database');
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'tpslugin.db');
+  const src = new DatabaseSync(file);
+  try {
+    createSchema(src);
+    const save = src.prepare('INSERT INTO settings VALUES (?, ?)');
+    for (const [key, value] of Object.entries({ deviceGuid: f.deviceGuid, version: 5, timeZone: 'UTC' })) {
+      save.run(key, JSON.stringify(value));
+    }
+    const key = JSON.stringify(['codex', 'only']);
+    const day = '2026-10-08', at = Date.UTC(2026, 9, 8, 12);
+    src.prepare('INSERT INTO seen VALUES (?, ?)').run(key, day);
+    src.prepare('INSERT INTO details VALUES (?, ?, ?, ?)').run(key, day, at, JSON.stringify({
+      id: 'only', provider: 'codex', completedAt: at, outputTokens: 85, freshInputTokens: 15, model: 'test', cwd: '/test'
+    }));
+    for (const kind of [0, 1]) src.prepare('INSERT INTO buckets VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(kind, day, kind ? at : 0, '/test', 'codex', 'test', '[1,15,85,0,0,0,0,0]');
+  } finally { src.close(); }
+  const sibling = path.join(dir, 'daily.db');
+  writeFileSync(sibling, 'unrelated file with a similar name');
+  const migration = await f.start();
+  const db = f.open(f.root);
+  try {
+    await migration.apply(db);
+    f.check(db, ['only']);
+    migration.finish();
+    assert.deepEqual(f.warnings, []);
+    assert(!existsSync(file));
+    assert(existsSync(sibling));
+  } finally { db.close(); }
+});
+
+test('an unsupported or unreadable cache never causes its parent or a sibling database to be removed', async t => {
+  for (const kind of ['future', 'corrupt', 'current']) {
+    const f = fixture(t);
+    const dir = path.dirname(f.legacyCache);
+    mkdirSync(dir, { recursive: true });
+    const sibling = path.join(dir, 'unrelated.sqlite');
+    writeFileSync(sibling, 'keep');
+    if (kind === 'corrupt') writeFileSync(f.legacyCache, 'not SQLite');
+    else {
+      const cache = openLocalUsageDb(f.legacyCache);
+      cache.publishPanel('current-data', 'scope', { n: 9 });
+      cache.close();
+      if (kind === 'future') {
+        const db = new DatabaseSync(f.legacyCache);
+        db.exec('PRAGMA user_version=99');
+        db.close();
+      }
+    }
+    const migration = await f.start();
+    const db = f.open(f.root);
+    try {
+      await migration.apply(db);
+      migration.finish();
+      assert.equal(readFileSync(sibling, 'utf8'), 'keep');
+      assert.equal(existsSync(f.legacyCache), kind !== 'current');
+      assert.equal(f.warnings.length > 0, kind !== 'current');
+    } finally { db.close(); }
+  }
+});
+
+test('a different owner, divergent statistics or damaged target keeps the source', async t => {
+  for (const kind of ['different owner', 'different counters', 'invalid target']) {
+    const f = fixture(t);
+    f.create(f.previous, ['same']).close();
+    const owner = kind === 'different owner' ? randomUUID() : f.owner;
+    const destination = f.open(f.root, owner);
+    destination.register(f.deviceGuid, 'linux');
+    f.add(destination, ['same']);
+    destination.close();
+    if (kind === 'different counters') {
+      const db = new DatabaseSync(pluginDatabasePath(f.root));
+      db.exec("UPDATE buckets SET counters='[1,1,1,0,0,0,0,0]'");
+      db.close();
+    }
+    const migration = await f.start();
+    const db = f.open(f.root, owner);
+    try { await migration.apply(db); }
+    finally { db.close(); }
+    if (kind === 'invalid target') writeFileSync(pluginDatabasePath(f.root), 'broken');
+    migration.finish();
+    assert(existsSync(pluginDatabasePath(f.previous)), kind);
+    assert(f.warnings.length > 0, kind);
+  }
+});
+
+test('symbolic links are not treated as old TPS data', { skip: process.platform === 'win32' }, async t => {
+  const f = fixture(t);
+  const outside = path.join(f.dir, 'outside');
+  f.create(outside, ['external']).close();
+  mkdirSync(f.previous, { recursive: true });
+  symlinkSync(path.join(outside, 'sync'), path.join(f.previous, 'sync'));
+  const migration = await f.start();
+  const db = f.open(f.root);
+  try {
+    await migration.apply(db);
+    migration.finish();
+    assert(existsSync(pluginDatabasePath(outside)));
+    assert(existsSync(pluginDatabasePath(f.previous)));
+    assert.equal(db.view(f.deviceGuid), undefined);
+  } finally { db.close(); }
+});
+
+
+test('the bundled SSH collector migrates on its first identify only, including across reconnects', async t => {
+  const f = fixture(t);
+  f.create(f.previous, ['unique']).close();
+  const file = pluginDatabasePath(f.previous);
+  const env = { ...process.env, HOME: f.dir, USERPROFILE: f.dir, CODEX_HOME: path.join(f.dir, '.codex'),
+    ORCA_USER_DATA_PATH: path.join(f.dir, 'orca') };
+  delete env.ORCA_TPS_TOKENS_ROOT;
+  const connect = () => openRemoteCollector({}, {
+    launch: (_route, _token, script) => spawn(process.execPath, ['--input-type=module', '-e', script], {
+      windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], env
+    })
+  });
+  for (const checkStorage of [true, false, true]) {
+    const collector = await connect();
+    try {
+      const result = await collector.request('identify', { checkStorage });
+      assert.equal(result.guid, f.deviceGuid);
+      assert.equal(existsSync(file), !checkStorage);
+      assert.equal(result.syncState.files.primary.owner, f.owner);
+      const db = f.open(f.root);
+      try { f.check(db, ['unique']); }
+      finally { db.close(); }
+      if (!existsSync(file)) copyFileSync(pluginDatabasePath(f.root), file);
+      await collector.request('identify');
+      assert(existsSync(file), 'a second identify cannot initiate a second cleanup');
+    } finally { await collector.close(); }
+  }
+});
+
+test('already upgraded databases can recover a whole day with only old rollups and markers', async t => {
+  const f = fixture(t);
+  f.create(f.previous, ['pruned']).close();
+  const source = new DatabaseSync(pluginDatabasePath(f.previous));
+  try { source.exec('DELETE FROM details'); }
+  finally { source.close(); }
+  const db = f.open(f.root);
+  try {
+    db.register(f.deviceGuid, 'linux');
+    const migration = await f.start();
+    await migration.apply(db);
+    migration.finish();
+    assert.deepEqual(f.warnings, []);
+    assert(!existsSync(pluginDatabasePath(f.previous)));
+    const view = db.view(f.deviceGuid);
+    assert.equal(view.buckets(0)[0].counters[0], 1);
+    assert.equal(view.buckets(1)[0].counters[2], 85);
+    assert.deepEqual(view.details(), []);
+    f.add(db, ['pruned']);
+    f.check(db, ['pruned']);
+  } finally { db.close(); }
+});
+
+test('split manager history includes pending totals and cannot be retired while daily.db is locked', async t => {
+  const f = fixture(t);
+  mkdirSync(f.previous, { recursive: true });
+  const file = path.join(f.previous, 'tpslugin.db'), daily = path.join(f.previous, 'daily.db');
+  const source = new DatabaseSync(file), days = new DatabaseSync(daily);
+  const day = '2026-10-08';
+  const counters = [1, 15, 85, 0, 0, 0, 0, 0];
+  const key = JSON.stringify([0, day, 0, '/test', 'codex', 'test']);
+  try {
+    createSchema(source);
+    source.exec('CREATE TABLE pending(id INTEGER PRIMARY KEY AUTOINCREMENT, buckets TEXT)');
+    const save = source.prepare('INSERT INTO settings VALUES (?,?)');
+    for (const [name, value] of Object.entries({ generation: 'sample', version: 3, timeZone: 'UTC', deviceGuid: f.deviceGuid })) {
+      save.run(name, JSON.stringify(value));
+    }
+    source.prepare('INSERT INTO pending(buckets) VALUES (?)').run(JSON.stringify([[key, counters]]));
+    source.prepare('INSERT INTO seen VALUES (?,?)').run('marker', day);
+    days.exec("PRAGMA journal_mode=WAL; CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);" +
+      "INSERT INTO settings VALUES ('generation','sample'),('applied','0');" +
+      'CREATE TABLE buckets(kind INTEGER,day TEXT,at INTEGER,project TEXT,provider TEXT,model TEXT,counters TEXT)');
+  } finally { source.close(); days.close(); }
+  const active = new DatabaseSync(daily);
+  active.exec('BEGIN; SELECT * FROM settings');
+  const db = f.open(f.root);
+  try {
+    const first = await f.start();
+    await first.apply(db);
+    assert.deepEqual(db.view(f.deviceGuid).buckets(0)[0].counters, counters);
+    first.finish();
+    assert(existsSync(file));
+    assert(existsSync(daily));
+    active.close();
+    const again = await f.start();
+    await again.apply(db);
+    again.finish();
+    assert(!existsSync(file));
+    assert(!existsSync(daily));
+    assert.deepEqual(db.view(f.deviceGuid).buckets(0)[0].counters, counters);
+  } finally {
+    if (active.isOpen) active.close();
+    db.close();
+  }
+});
+
+
+test('legacy program markers cannot delete an adjacent database or an unrelated folder', async t => {
+  const f = fixture(t);
+  const bundle = path.join(f.previous, 'bundles', 'old');
+  const folder = path.join(f.previous, 'tokens-manager.sock');
+  mkdirSync(bundle, { recursive: true });
+  mkdirSync(folder);
+  writeFileSync(path.join(f.previous, 'bundle-version'), 'old');
+  writeFileSync(path.join(bundle, 'token_manager.mjs'), '// old manager');
+  for (const dir of [bundle, folder]) writeFileSync(path.join(dir, 'personal.db'), 'unrelated');
+  await f.start();
+  for (const dir of [bundle, folder]) assert.equal(readFileSync(path.join(dir, 'personal.db'), 'utf8'), 'unrelated');
+});
+
+test('usage in the early panel database must also be verified against the new primary', async t => {
+  for (const known of [true, false]) {
+    const f = fixture(t);
+    f.create(f.previous, ['counted']).close();
+    openLocalUsageDb(f.legacyCache).close();
+    const legacy = new DatabaseSync(f.legacyCache);
+    try {
+      legacy.exec('PRAGMA user_version=2; CREATE TABLE usage_records(device_guid,record_id,harness,' +
+        'completed_at,output_tokens,input_tokens,cache_read_tokens,cache_write_tokens)');
+      legacy.prepare('INSERT INTO usage_records VALUES(?,?,?,?,?,?,NULL,NULL)').run(f.deviceGuid,
+        known ? 'counted' : 'missing', 'codex', Date.UTC(2026, 9, 8, 12), 85, 15);
+    } finally { legacy.close(); }
+    const migration = await f.start();
+    const db = f.open(f.root);
+    try {
+      await migration.apply(db);
+      migration.finish();
+      assert.equal(existsSync(f.legacyCache), !known);
+      f.check(db, ['counted']);
+    } finally { db.close(); }
+  }
+});
+
+
+test('SSH verifies an older shared primary without claiming its identity or blocking independent replicas', async t => {
+  for (const mode of ['fresh', 'resumed', 'changed progress', 'changed totals', 'different generation']) {
+    const f = fixture(t);
+    const otherGuid = randomUUID();
+    const db = f.create(f.previous, ['one', 'two']);
+    db.register(otherGuid, 'darwin');
+    db.saveSetting('deviceGuid', otherGuid);
+    db.close();
+    const old = pluginDatabasePath(f.previous), current = pluginDatabasePath(f.root);
+    const replica = replicaDatabasePath(f.previous, f.owner);
+    mkdirSync(path.dirname(replica));
+    copyFileSync(old, replica);
+
+    // Earlier managers stored this host's data without a device prefix.
+    const manager = path.join(f.previous, 'database', 'tpslugin.db');
+    mkdirSync(path.dirname(manager));
+    const legacy = new DatabaseSync(manager);
+    try {
+      createSchema(legacy);
+      legacy.prepare('ATTACH DATABASE ? AS src').run(old);
+      legacy.prepare("INSERT INTO settings VALUES ('deviceGuid',?),('version','5')").run(JSON.stringify(f.deviceGuid));
+      const start = f.deviceGuid.length + 2;
+      legacy.prepare('INSERT INTO seen SELECT substr(id,?),day FROM src.seen').run(start);
+      legacy.prepare('INSERT INTO details SELECT substr(id,?),day,at,record FROM src.details').run(start);
+      legacy.prepare('INSERT INTO buckets SELECT kind,day,at,substr(project,?),provider,model,counters FROM src.buckets').run(start);
+      if (mode === 'changed totals') legacy.exec("UPDATE buckets SET counters='[4,60,340,0,0,0,0,0]'");
+    } finally { legacy.close(); }
+
+    if (mode !== 'fresh') {
+      mkdirSync(path.dirname(current), { recursive: true });
+      copyFileSync(old, current);
+    }
+    if (mode === 'changed progress') {
+      const newer = new DatabaseSync(current);
+      newer.exec('DELETE FROM scan_progress');
+      newer.close();
+    }
+    if (mode === 'different generation') {
+      const target = replicaDatabasePath(f.root, f.owner);
+      mkdirSync(path.dirname(target));
+      copyFileSync(replica, target);
+      const newer = new DatabaseSync(target);
+      newer.prepare("UPDATE settings SET value=? WHERE key='generation'").run(JSON.stringify(randomUUID()));
+      newer.close();
+    }
+    const migration = await f.start();
+    assert.equal(migration.deviceGuid, f.deviceGuid);
+    await migration.applyRemote();
+    await refreshSyncStateConfig(f.root);
+    migration.finish();
+    assert.equal(existsSync(old), mode === 'changed progress', mode);
+    assert.equal(existsSync(replica), mode === 'different generation', mode);
+    assert.equal(existsSync(manager), mode === 'changed totals', mode);
+    assert.equal(f.warnings.length, ['fresh', 'resumed'].includes(mode) ? 0 : 1, f.warnings.join('\n'));
+    assert.equal(readDeviceGuid(f.root), f.deviceGuid);
+    const verify = new DatabaseSync(current, { readOnly: true });
+    try {
+      const get = key => JSON.parse(verify.prepare('SELECT value FROM settings WHERE key=?').get(key).value);
+      assert.equal(get('deviceGuid'), otherGuid);
+      assert.equal(get('primaryId'), f.owner);
+      assert.equal(verify.prepare('SELECT count(*) AS n FROM details').get().n, 2);
+    } finally { verify.close(); }
+  }
+});
+
+test('an unusable primary cannot make SSH fail or prevent verification of a separate replica', async t => {
+  const f = fixture(t);
+  const old = pluginDatabasePath(f.previous);
+  f.create(f.previous, ['one']).close();
+  const replica = replicaDatabasePath(f.previous, f.owner);
+  mkdirSync(path.dirname(replica));
+  copyFileSync(old, replica);
+  const target = pluginDatabasePath(f.root);
+  mkdirSync(path.dirname(target), { recursive: true });
+  writeFileSync(target, 'unrelated data');
+  const migration = await f.start();
+  await migration.applyRemote();
+  migration.finish();
+  assert(f.warnings.length);
+  assert(existsSync(old));
+  assert(!existsSync(replica));
+  assert(existsSync(replicaDatabasePath(f.root, f.owner)));
+  assert.equal(readFileSync(target, 'utf8'), 'unrelated data');
+});
+
+test('a replica with identical requests stays until the destination has finished and caught up', async t => {
+  const f = fixture(t);
+  const old = replicaDatabasePath(f.previous, f.owner), current = replicaDatabasePath(f.root, f.owner);
+  const db = f.create(f.root, ['done']);
+  db.close();
+  for (const file of [old, current]) {
+    mkdirSync(path.dirname(file), { recursive: true });
+    copyFileSync(pluginDatabasePath(f.root), file);
+  }
+  const progress = (file, revision, pending = false) => {
+    const conn = new DatabaseSync(file);
+    try {
+      const save = conn.prepare('INSERT OR REPLACE INTO settings VALUES (?,?)');
+      save.run('revision', JSON.stringify(revision));
+      if (pending) {
+        save.run('syncCursor', '{"table":"details","cursor":null}');
+        save.run('syncBase', '12');
+      } else conn.exec("DELETE FROM settings WHERE key IN ('syncCursor','syncBase')");
+    } finally { conn.close(); }
+  };
+  progress(old, 12);
+  progress(current, 11);
+  const first = await f.start();
+  await first.applyRemote();
+  first.finish();
+  assert(existsSync(old), 'a newer revision at the old path is still needed');
+  progress(current, 12);
+  first.finish();
+  assert(existsSync(old), 'catching up must not trigger a second cleanup in this session');
+  progress(old, 0, true);
+  progress(current, 0, true);
+  const second = await f.start();
+  await second.applyRemote();
+  second.finish();
+  assert(existsSync(old), 'a matching partial copy is not a completed backup');
+  progress(current, 13);
+  const third = await f.start();
+  await third.applyRemote();
+  third.finish();
+  assert(!existsSync(old));
+  assert(existsSync(current));
+});

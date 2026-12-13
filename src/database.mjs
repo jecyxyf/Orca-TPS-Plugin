@@ -1,16 +1,16 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { lstat, mkdir, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { HOUR_MS, USAGE_COUNTER, countUsageRecord, emptyUsageCounters, requestTokens, usageCounterTokens, validInstallationId } from './leaderboard_stats.mjs';
 import { calendarFor, RETENTION_DAYS } from './personal_stats.mjs';
-import { harnessFamily as channelProvider, normalizeComparePath } from './harnesses.mjs';
+import { harnessFamily as channelProvider, normalizeComparePath, storageRoots } from './harnesses.mjs';
 import { checkpointWithoutWaiting, openReadonlyDatabase, openWalDatabase, withTransaction } from './sqlite.mjs';
 import { createRequestStore, prepareRequestWriter, prepareDetailPruning } from './request-store.mjs';
 
 export const DETAIL_DAYS = 32;
-export const TOKENS_ROOT = process.env.ORCA_TPS_TOKENS_ROOT || path.join(homedir(), '.orca', 'tpsplugin');
+export const TOKENS_ROOT = storageRoots().root;
 // The first column is the resume cursor, except for the six-column bucket key.
 const syncLayout = [
   ['settings', 'key, value'],
@@ -125,22 +125,33 @@ export async function cleanupLegacyManager(root) {
   const hasFileMarker = LEGACY_MANAGER_MARKERS.some(name => Boolean(lstatSync(path.join(resolved, name), { throwIfNoEntry: false })));
   const hasLegacyBin = Boolean(lstatSync(path.join(resolved, 'bin', 'token_manager.mjs'), { throwIfNoEntry: false }));
   if (!hasFileMarker && !hasLegacyBin) return;
-  const isHome = resolved === path.resolve(homedir());
   const targets = [];
   for (const name of LEGACY_MANAGER_ENTRIES) {
+    const candidate = path.join(resolved, name);
+    const info = lstatSync(candidate, { throwIfNoEntry: false });
+    if (!info || info.isSymbolicLink()) continue;
     if (name === 'bin') {
-      if (!hasLegacyBin) continue;
+      if (!hasLegacyBin || !info.isDirectory()) continue;
       const entries = await readdir(path.join(resolved, 'bin'), { withFileTypes: true }).catch(() => null);
       if (!entries || entries.some(entry => !entry.isFile() || !/^[a-z0-9_.-]+\.mjs$/i.test(entry.name))) continue;
     } else if (name === 'bundles') {
       if (!lstatSync(path.join(resolved, 'release-bundle.json'), { throwIfNoEntry: false }) &&
           !lstatSync(path.join(resolved, 'bundle-version'), { throwIfNoEntry: false })) continue;
-      if (isHome) {
-        const entries = await readdir(path.join(resolved, 'bundles'), { withFileTypes: true }).catch(() => null);
-        if (!entries || !entries.some(entry => entry.isDirectory() &&
-            Boolean(lstatSync(path.join(resolved, 'bundles', entry.name, 'token_manager.mjs'), { throwIfNoEntry: false })))) continue;
+      // Only remove known manager bundles. A marker file must never authorize deleting
+      // an unrelated database (or a directory named like a socket) at startup.
+      const entries = await readdir(candidate, { withFileTypes: true }).catch(() => null);
+      if (!entries?.length || entries.some(entry => !entry.isDirectory())) continue;
+      let recognized = true;
+      for (const entry of entries) {
+        const files = await readdir(path.join(candidate, entry.name), { withFileTypes: true }).catch(() => null);
+        if (!files?.some(file => file.name === 'token_manager.mjs') ||
+            files.some(file => !file.isFile() || !/^(?:[a-z0-9_.-]+\.mjs|release-bundle\.json)$/i.test(file.name))) {
+          recognized = false;
+          break;
+        }
       }
-    }
+      if (!recognized) continue;
+    } else if (!info.isFile() && !info.isSocket()) continue;
     targets.push(name);
   }
   await Promise.all(targets.map(name =>

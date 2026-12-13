@@ -79,20 +79,49 @@
     button { font: inherit; }
     .panel-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     h1 { margin: 0; font-size: 18px; line-height: 1.4; letter-spacing: -.3px; font-weight: 750; }
-    .title-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; }
-    .panel-brand { display: flex; align-items: center; gap: 4px; min-width: 0; }
-    .panel-title { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
+    /* Reserve room for both controls. The version, ribbon and star wrap as a unit. */
+    .title-bar {
+      display: grid; grid-template-columns: minmax(0, max-content) minmax(96px, 1fr);
+      align-items: center; gap: 8px; min-height: 32px;
+    }
+    .panel-brand { position: relative; display: flex; flex-wrap: wrap; align-items: center; column-gap: 6px; }
+    .panel-title { display: flex; white-space: nowrap; }
+    .panel-release { display: flex; align-items: center; gap: 4px; }
     .panel-title-link {
       display: inline-flex; align-items: center; gap: 8px; min-width: 0;
       color: inherit; text-decoration: none; border-radius: 6px;
       transition: color .15s ease;
     }
     .panel-title-link:hover { color: var(--blue); }
-    .panel-title-link:focus-visible, .panel-star-link:focus-visible {
+    .panel-title-link:focus-visible, .panel-update:focus-visible, .panel-star-link:focus-visible {
       outline: 2px solid var(--blue); outline-offset: 2px;
     }
     .panel-logo { flex: none; width: 32px; height: 32px; border-radius: 6px; object-fit: contain; }
     .panel-version { flex: none; color: var(--tab-unselected, var(--muted)); font-size: 12px; font-weight: 600; letter-spacing: 0; }
+    .panel-update { display: inline-flex; flex: none; border-radius: 4px; cursor: default; }
+    .panel-update svg { width: 42px; height: 26px; overflow: visible; }
+    .update-ribbon { transform-origin: 42px 26px; animation: ribbon-unfold 4.6s cubic-bezier(.2, .75, .28, 1) infinite; }
+    .update-fold-left { transform-origin: 18px 30px; animation: ribbon-tug 4.6s ease infinite; }
+    .update-fold-right { transform-origin: 66px 20px; animation: ribbon-tug 4.6s .075s ease infinite; }
+    @keyframes ribbon-unfold {
+      0%, 27%, 100% { transform: scaleX(1); }
+      7% { transform: scale(.91, 1.04); }
+      15% { transform: scale(1.045, .98); }
+      21% { transform: scale(.988, 1.01); }
+    }
+    @keyframes ribbon-tug {
+      0%, 28%, 100% { transform: scaleX(1); }
+      10% { transform: scaleX(.53); }
+      18% { transform: scaleX(1.08); }
+    }
+    .panel-update-note {
+      position: absolute; top: calc(100% + 5px); inset-inline: 0; justify-self: safe end; z-index: 3;
+      width: max-content; max-width: min(280px, 100vw - 32px); overflow-wrap: anywhere;
+      padding: 7px 10px; border-radius: 8px; font-size: 12px; line-height: 1.45;
+      background: var(--ink); color: var(--surface); box-shadow: var(--shadow);
+      opacity: 0; pointer-events: none;
+    }
+    .panel-update:is(:hover, :focus-visible) .panel-update-note { opacity: 1; }
     .panel-star-link {
       display: inline-grid; place-items: center; flex: none;
       width: 24px; height: 24px; border-radius: 999px;
@@ -125,7 +154,7 @@
       35% { opacity: 1; transform: scale(1.1); }
       70% { opacity: .35; transform: scale(.8); }
     }
-    .title-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex: 0 1 auto; min-width: 0; }
+    .title-actions { container-type: inline-size; display: flex; align-items: center; justify-content: flex-end; gap: 6px; min-width: 0; }
     .settings-toggle, .settings-close {
       display: inline-grid; place-items: center; flex: none;
       width: 32px; height: 32px; padding: 0;
@@ -283,7 +312,7 @@
       font-variant-numeric: tabular-nums; color: var(--ink);
     }
     .language-picker {
-      position: relative; flex: 0 1 140px; min-width: 0;
+      position: relative; max-width: 140px; min-width: 0;
       --ink: #1c1c1e; --muted: #6d6d75; --blue: #0066e6;
     }
     html.dark .language-picker {
@@ -297,11 +326,14 @@
     .language-toggle { width: 100%; }
     .language-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .language-toggle .language-name { flex: 1; min-width: 0; text-align: start; }
+    @container (max-width: 134px) {
+      .language-toggle .language-name { display: none; }
+    }
     .language-flag { flex: none; width: 20px; height: 14px; object-fit: contain; }
     .language-toggle svg { flex: none; width: 12px; height: 12px; color: var(--icon-color, var(--muted)); }
     .language-menu {
       position: absolute; z-index: 4; top: calc(100% + 5px); right: 0;
-      width: min(216px, calc(100vw - 32px)); padding: 6px;
+      width: min(216px, 100vw - 64px); padding: 6px;
       border: 1px solid var(--line); border-radius: 10px;
       background: var(--surface); box-shadow: 0 5px 18px rgb(0 0 0 / 15%);
     }
@@ -349,7 +381,6 @@
       display: grid; grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr);
       block-size: calc(100dvh - 32px);
     }
-    #panel:has(> #version-notices:not([hidden])) { grid-template-rows: auto auto auto minmax(0, 1fr); }
     #current-data { display: grid; grid-template: auto minmax(96px, 1fr) / minmax(0, 1fr); min-block-size: 0; }
     #usage {
       display: grid;
@@ -718,9 +749,6 @@
     .message { margin-top: 12px; padding: 11px 13px; border-radius: 14px; overflow-wrap: anywhere; font-size: 12px; }
     .message-error { color: var(--error); background: var(--error-bg); }
     .message-warning { color: var(--orange); background: var(--warning-bg); }
-    #version-notices { max-block-size: 25dvh; overflow-y: auto; }
-    #version-notices p { margin: 0; }
-    #version-notices p + p { margin-block-start: 6px; }
     .loading { margin: 12px 2px 0; color: var(--muted); font-size: 12px; }
     .records { display: grid; justify-items: center; gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
     .record-card, .war, .heat, .ladder-card, .empty {
@@ -1161,7 +1189,23 @@
     }
     .heat-tip { position: absolute; z-index: 5; width: max-content; max-width: calc(100% - 8px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 5px 8px; border-radius: 8px; background: var(--ink); color: var(--surface); font-size: 11px; line-height: 1.4; pointer-events: none; transform: translate(-50%, -100%); box-shadow: var(--shadow); }
     .heat-tip[hidden] { display: none; }
+    @media (max-width: 405px) {
+      .title-bar { grid-template-columns: minmax(0, max-content) minmax(78px, 1fr); gap: 4px; }
+      .title-actions { gap: 4px; }
+      .settings-toggle { width: 28px; height: 28px; }
+      .language-toggle { gap: 3px; min-height: 28px; padding-inline: 4px; }
+    }
+    @media (max-width: 369px) {
+      .panel-brand { column-gap: 4px; }
+      .panel-release { gap: 2px; }
+      .panel-title-link { gap: 4px; font-size: 15px; }
+      .panel-logo { width: 24px; height: 24px; }
+      .panel-version { font-size: 11px; }
+      .panel-star-link { width: 20px; height: 20px; }
+      .panel-star-svg { width: 15px; height: 15px; }
+    }
     @media (max-width: 339px) {
+      .panel-title-link { font-size: 14px; }
       .metrics { gap: 6px; }
       .card-top { gap: 8px; }
       .model-icon { width: 34px; height: 34px; }
@@ -1205,18 +1249,14 @@
       .settings-sheet { padding: 12px; }
     }
     @media (max-width: 280px) {
-      .title-bar { gap: 6px; }
-      .panel-brand { gap: 2px; }
-      .panel-title, .panel-title-link { gap: 4px; font-size: 15px; }
-      .panel-logo { width: 24px; height: 24px; }
-      .panel-version { font-size: 11px; }
-      .panel-star-link { width: 20px; height: 20px; }
-      .panel-star-svg { width: 15px; height: 15px; }
-      .title-actions { gap: 4px; }
-      .settings-toggle { width: 28px; height: 28px; }
-      .language-toggle { column-gap: 3px; min-height: 28px; padding-inline: 4px; }
       .war-period-tabs { grid-template-columns: minmax(0, .85fr) repeat(2, minmax(0, 1fr)) minmax(0, 1.15fr); gap: 2px; }
       .war-period-tabs .war-tab { padding-inline: 1px; font-size: 10px; }
+    }
+    @media (max-width: 239px) {
+      .title-bar { position: relative; row-gap: 0; }
+      .panel-brand { display: contents; }
+      .panel-title { white-space: normal; overflow-wrap: anywhere; }
+      .panel-release { grid-row: 2; grid-column: 1 / -1; }
     }
     html.is-motion-paused *, html.is-motion-paused *::before, html.is-motion-paused *::after {
       animation-play-state: paused !important;
@@ -1229,6 +1269,7 @@
       .panel-title-link, .panel-star-link, .settings-toggle, .settings-toggle svg, .settings-close { transition: none; }
       .panel-star-link:hover { transform: none; }
       .panel-star-svg .star-core, .panel-star-svg .star-spark { animation: none; }
+      .update-ribbon, .update-fold-left, .update-fold-right { animation: none; }
       .heat-cell, .stacked-seg { transition: none; }
       .heat-cell, .heat-cell:hover::before, .heat-cell:hover::after, .heat-star-grid.is-waking .heat-cell { animation: none !important; }
       .heat-cell::after, .war-delta, .war-row-flash, .war-row-flash::before { animation: none !important; opacity: 0; }
@@ -1251,17 +1292,45 @@
              href="https://github.com/jecyxyf/Orca-TPS-Plugin" target="_blank" rel="noopener noreferrer" data-i18n-title="open-repository">
             <img class="panel-logo" src="panel-logo.png" alt="">TPS Plugin
           </a>
-          <span id="panel-version" class="panel-version" hidden></span>
         </h1>
-        <a class="panel-star-link" id="panel-star-link" data-testid="panel-star-link"
-           href="https://github.com/jecyxyf/Orca-TPS-Plugin" target="_blank" rel="noopener noreferrer"
-           data-i18n-title="star-repository" data-i18n-aria-label="star-repository">
-          <svg class="panel-star-svg" viewBox="0 0 24 24" aria-hidden="true">
-            <path class="star-core" d="M12 3.2 14.6 8.5l5.9.8-4.3 4.1 1 5.8L12 16.4l-5.2 2.8 1-5.8-4.3-4.1 5.9-.8Z"/>
-            <path class="star-spark star-spark-a" d="M19.5 2.5v3M18 4h3"/>
-            <path class="star-spark star-spark-b" d="M4.5 17.5v2.6M3.2 18.8h2.6"/>
-          </svg>
-        </a>
+        <div class="panel-release">
+          <span id="panel-version" class="panel-version" hidden></span>
+          <span class="panel-update" id="panel-update" role="status" tabindex="0" aria-labelledby="panel-update-note" hidden>
+            <svg viewBox="0 0 84 52" aria-hidden="true">
+              <defs>
+                <linearGradient id="update-satin" x1=".3" y1="0" x2=".6" y2="1">
+                  <stop stop-color="#ff7338"/><stop offset=".34" stop-color="#ff572a"/><stop offset="1" stop-color="#da261d"/>
+                </linearGradient>
+              </defs>
+              <g transform="rotate(-7 42 26)">
+                <g class="update-fold-left">
+                  <path fill="#e32d18" d="M2 18H20V44H2L9 31Z"/><path fill="#991f29" d="M12 36 20 44V33Z"/>
+                </g>
+                <g class="update-fold-right">
+                  <path fill="#ef391e" d="M64 18H82L75 31 82 44H64Z"/><path fill="#a12021" d="M64 44 72 36 64 33Z"/>
+                </g>
+                <g class="update-ribbon">
+                  <rect x="12" y="8" width="60" height="28" rx="2.7" fill="url(#update-satin)"/>
+                  <path d="M14 9.5H70" stroke="#ffb381" stroke-linecap="round" opacity=".75"/>
+                  <path d="M14 34H70" stroke="#b71919" opacity=".6"/>
+                  <!-- Outline NEW so it stays legible at 42 × 26 regardless of the system font. -->
+                  <path fill="white" transform="translate(17.5 13.5) scale(.84 .96)"
+                        d="M0 18V0H4.6L11.7 10.4V0H16V18H11.5L4.3 7.5V18ZM19 0H32V3.85H23.6V7H31V10.8H23.6V14.1H32V18H19ZM33.2 0H38L40.7 11.7 43.8 0H47.9L51 11.7 53.65 0H58.3L53.45 18H48.9L45.8 7.15 42.7 18H38.1Z"/>
+                </g>
+              </g>
+            </svg>
+            <span class="panel-update-note" id="panel-update-note" role="tooltip" data-localized-text></span>
+          </span>
+          <a class="panel-star-link" id="panel-star-link" data-testid="panel-star-link"
+             href="https://github.com/jecyxyf/Orca-TPS-Plugin" target="_blank" rel="noopener noreferrer"
+             data-i18n-title="star-repository" data-i18n-aria-label="star-repository">
+            <svg class="panel-star-svg" viewBox="0 0 24 24" aria-hidden="true">
+              <path class="star-core" d="M12 3.2 14.6 8.5l5.9.8-4.3 4.1 1 5.8L12 16.4l-5.2 2.8 1-5.8-4.3-4.1 5.9-.8Z"/>
+              <path class="star-spark star-spark-a" d="M19.5 2.5v3M18 4h3"/>
+              <path class="star-spark star-spark-b" d="M4.5 17.5v2.6M3.2 18.8h2.6"/>
+            </svg>
+          </a>
+        </div>
       </div>
       <div class="title-actions">
         <div class="language-picker" id="language-picker" hidden>
@@ -1294,7 +1363,6 @@
       <button class="panel-tab" id="tab-usage" type="button" role="tab" aria-controls="usage" aria-selected="false" tabindex="-1"><span data-i18n="personal-stats"></span></button>
       <button class="panel-tab" id="tab-leaderboard" type="button" role="tab" aria-controls="leaderboard" aria-selected="false" tabindex="-1"><span data-i18n="leaderboard"></span></button>
     </div>
-    <div id="version-notices" class="message message-warning" role="status" hidden></div>
     <section class="panel-view" id="leaderboard" role="tabpanel" aria-labelledby="tab-leaderboard" tabindex="0" hidden>
       <div class="ladder-card" id="ladder-controls" hidden>
         <div class="ladder-controls-head">
@@ -2789,17 +2857,16 @@
         cancelAnimationFrame(currentFrame);
         cancelAnimationFrame(usageFrame);
       }
-      function renderVersionNotices() {
-        const { pluginVersion, serviceVersion } = versionStatus ?? {};
-        const notices = serviceVersion ? [t('notice.service-version-newer', serviceVersion, pluginVersion)] : [];
-        const messages = notices.filter(Boolean).map(text => el('p', { text }));
-        const container = byId('version-notices');
-        container.replaceChildren(...messages);
-        container.hidden = messages.length === 0;
+      function renderUpdateBadge() {
+        // The worker only sends a serviceVersion when it is newer than this plugin.
+        const serviceVersion = versionStatus?.serviceVersion;
+        const message = serviceVersion ? t('notice.service-version-newer', serviceVersion) : '';
+        byId('panel-update-note').textContent = message;
+        byId('panel-update').hidden = !message;
       }
 
       document.addEventListener('tps-language-changed', () => {
-        renderVersionNotices();
+        renderUpdateBadge();
         suppressInsertAnimation = suppressUsageDelta = true;
         stopUsageAnimations(false);
         drawnRecords = '';
@@ -2815,13 +2882,13 @@
           if (disposed) return;
           versionRevision += 1;
           versionStatus = next;
-          renderVersionNotices();
+          renderUpdateBadge();
         }));
         const requestedVersionRevision = versionRevision;
         void bridge.request('tps.versions', undefined, { signal: lifetime.signal, timeoutMs: 5000 }).then(next => {
           if (disposed || versionRevision !== requestedVersionRevision) return;
           versionStatus = next;
-          renderVersionNotices();
+          renderUpdateBadge();
         }).catch(() => {});
         subscriptions.push(bridge.on('tps.changed', next => {
           if (!disposed && accept(next, 'push')) { revision += 1; scheduleCurrent(); }

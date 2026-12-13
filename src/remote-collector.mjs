@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, unlink } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
@@ -8,8 +8,9 @@ import {
   CHANNEL_DETAILS, cleanupLegacyManager, createSchema, exportConnectionDeviceBatch, exportDatabaseDeviceBatch,
   legacyDatabasePath, pluginDatabasePath, PRUNE_DETAILS_SQL, readConnectionSyncManifest,
   readDatabaseSyncManifest, readDeviceGuid, refreshSyncStateConfig, replicaDatabasePath,
-  SYNC_TABLES, syncStateFingerprint
+  SYNC_TABLES, syncStateFingerprint, TOKENS_ROOT
 } from './database.mjs';
+import { prepareStorageMigration } from './storage-migration.mjs';
 import { HarnessParser, enrichChannelRecords } from './harness_parser.mjs';
 import { prepareDetailPruning } from './request-store.mjs';
 import { validInstallationId } from './leaderboard_stats.mjs';
@@ -17,7 +18,6 @@ import {
   checkpointWithoutWaiting, openReadonlyDatabase, openWalDatabase, sealSnapshot, snapshotDatabase, withTransaction
 } from './sqlite.mjs';
 
-const root = () => process.env.ORCA_TPS_TOKENS_ROOT || path.join(homedir(), '.orca', 'tpsplugin');
 const missing = error => error.code === 'ENOENT' ? null : Promise.reject(error);
 const RESERVED_SETTINGS = new Set(['primaryId', 'version', 'revision', 'syncCursor', 'syncBase', 'generation']);
 const VALID_TABLES = new Set(SYNC_TABLES);
@@ -169,7 +169,7 @@ async function removeDatabaseFiles(filename) {
   for (const suffix of ['', '-wal', '-shm']) await unlinkIfPresent(filename + suffix);
 }
 
-export function createRemoteOperations(directory = root(), { staleStageMs = STALE_STAGE_MS, parser = new HarnessParser() } = {}) {
+export function createRemoteOperations(directory = TOKENS_ROOT, { staleStageMs = STALE_STAGE_MS, parser = new HarnessParser() } = {}) {
   const temporary = new Map();
   const syncSessions = new Map();
   const readSnapshots = new Map();
@@ -177,6 +177,7 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
   const sentUnits = new Map();
   let retained = 0;
   let stamps = new Map();
+  let checkedStorage = false;
   const replicaPath = owner => replicaDatabasePath(directory, owner);
 
   function newRecords(unit) {
@@ -338,13 +339,20 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
   }
 
   const handlers = {
-    async identify({ owner = null } = {}) {
+    async identify({ owner = null, checkStorage = true } = {}) {
       await mkdir(directory, { recursive: true, mode: 0o700 });
-      await cleanupLegacyManager(directory);
+      const first = checkStorage && !checkedStorage;
+      checkedStorage = true;
+      let migration, deferred = false;
+      if (first) {
+        await cleanupLegacyManager(directory);
+        migration = await prepareStorageMigration(directory, { log() { deferred = true; } });
+        await migration?.applyRemote();
+      }
       await cleanupStaleStages(path.join(directory, 'sync'));
       await cleanupStaleStages(path.join(directory, 'sync', 'replicas'));
-      const old = legacyDatabasePath(directory);
-      const exists = (await lstat(old).catch(missing))?.isFile() === true;
+      const old = first && legacyDatabasePath(directory);
+      const exists = old && (await lstat(old).catch(missing))?.isFile() === true;
       let legacyGuid, hasHistory = false;
       if (exists) {
         let db;
@@ -360,7 +368,9 @@ export function createRemoteOperations(directory = root(), { staleStageMs = STAL
         finally { db?.close(); }
       }
       const syncState = await remoteSyncSummary(owner);
-      return { guid: readDeviceGuid(directory, legacyGuid), platform: process.platform, hasHistory, syncState };
+      const guid = readDeviceGuid(directory, migration?.deviceGuid ?? legacyGuid);
+      migration?.finish();
+      return { guid, platform: process.platform, hasHistory, syncState, ...(deferred && { storageDeferred: true }) };
     },
     async history({ key }) {
       const destination = await allocate(key, tmpdir());

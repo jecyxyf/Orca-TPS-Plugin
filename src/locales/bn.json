@@ -209,7 +209,7 @@
   "notice.remote-usage-list-failed": "দূরবর্তী ব্যবহারের উৎসের তালিকা পাওয়া যায়নি। শেষ পরিসংখ্যান দেখানো হচ্ছে।",
   "notice.remote-usage-partial": "দূরবর্তী ব্যবহারের কিছু ডেটা পাওয়া যাচ্ছে না। শেষ পরিসংখ্যান দেখানো হচ্ছে।",
   "notice.leaderboard-url-invalid": "লিডারবোর্ডের URL বৈধ নয়। সেটিংস দেখুন।",
-  "notice.service-version-newer": "লিডারবোর্ড সার্ভারের সংস্করণ {0} এবং প্লাগইনের সংস্করণ {1}। প্লাগইনটি আপডেট করুন।",
+  "notice.service-version-newer": "নতুন সংস্করণ v{0} এসেছে। আপডেট করার পরামর্শ দেওয়া হচ্ছে।",
   "notice.panel-view-save-failed": "বেছে নেওয়া ট্যাব সেভ করা যায়নি।",
   "notice.usage-refresh-failed": "পরিসংখ্যান রিফ্রেশ করা যায়নি: {0}",
   "notice.usage-index-read-failed": "ব্যবহারের সূচি পড়া যায়নি: {0}",

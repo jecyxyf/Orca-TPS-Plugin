@@ -1508,6 +1508,37 @@ const syncDay = at => new Date(at).toISOString().slice(0, 10);
 const syncRecord = (id, at, tokens = 100) => ({ ...request(tokens, at), id });
 const miniOnlyRoute = [{ id: 'ssh:mini', name: 'mini', aliases: [], destination: { host: 'mini.local', port: 22, username: 'u' } }];
 
+test('each SSH host checks for old storage once per activation, not on a reconnect or switch toggle', async t => {
+  const base = await directory(t);
+  const local = path.join(base, 'desktop'), mini = path.join(base, 'mini'), mac = path.join(base, 'mac');
+  const requests = [];
+  const store = new Map([['tps:replica-sync-enabled', true]]);
+  const launch = () => makeTestCollection(local, {
+    store, routes: [...miniOnlyRoute, { id: 'ssh:mac', name: 'mac', aliases: [],
+      destination: { host: 'mac.local', port: 22, username: 'u' } }],
+    hosts: { 'mini.local': mini, 'mac.local': mac }, replicaEvery: 0,
+    onRemoteCall(host, method, data) {
+      if (method === 'identify') requests.push([host, data.checkStorage]);
+    }
+  });
+  const first = await launch();
+  try {
+    first.start();
+    await waitFor(() => requests.length === 2);
+    await first.setReplicaSyncEnabled(false);
+    await first.setReplicaSyncEnabled(true);
+    await waitFor(() => requests.length === 4);
+  } finally { await first.close(); }
+  const second = await launch();
+  try {
+    second.start();
+    await waitFor(() => requests.length === 6);
+    for (const host of ['mini.local', 'mac.local']) {
+      assert.deepEqual(requests.filter(([name]) => name === host).map(([, check]) => check), [true, false, true]);
+    }
+  } finally { await second.close(); }
+});
+
 function deviceSeenIds(root, guid) {
   const raw = new DatabaseSync(pluginDatabasePath(root), { readOnly: true });
   try {

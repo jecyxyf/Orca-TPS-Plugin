@@ -1,6 +1,4 @@
-import { lstatSync } from 'node:fs';
 import { readFile, rm } from 'node:fs/promises';
-import path from 'node:path';
 import { parseEnv } from 'node:util';
 import manifest from '../orca-plugin.json' with { type: 'json' };
 import { createLocalePreferences } from './locales.mjs';
@@ -10,6 +8,7 @@ import { createChannelCache } from './channel-cache.mjs';
 import { TOKENS_ROOT } from './database.mjs';
 import { openLocalUsageDb } from './local-usage-db.mjs';
 import { legacyLocalUsageDatabasePath, localUsageDatabasePath } from './harnesses.mjs';
+import { prepareStorageMigration } from './storage-migration.mjs';
 import { startLeaderboard } from './leaderboard.mjs';
 import { compareReleaseVersions, releaseVersionFromManifest, validInstallationId } from './leaderboard_stats.mjs';
 import { createPluginCollection } from './plugin-collection.mjs';
@@ -29,26 +28,12 @@ const pluginVersion = releaseVersionFromManifest(manifest.version);
 let controller, collection, stopLeaderboard, stopPanelView, db, locales;
 let registrations = [];
 
-async function migrateLegacyPanelCache(currentPath) {
-  const legacyPath = legacyLocalUsageDatabasePath();
-  if (legacyPath === currentPath || !lstatSync(legacyPath, { throwIfNoEntry: false })?.isFile()) return undefined;
-  let guid;
-  let legacyDb;
-  try {
-    legacyDb = openLocalUsageDb(legacyPath);
-    guid = legacyDb.legacyDeviceGuid();
-  } catch { /* Ignore unreadable legacy cache. */ }
-  finally { legacyDb?.close(); }
-  await rm(path.dirname(legacyPath), { recursive: true, force: true }).catch(() => {});
-  return guid;
-}
-
 export default async function activate(orca) {
   await deactivate();
+  const migration = await prepareStorageMigration(TOKENS_ROOT, { log: message => orca.log?.(message) });
   const cachePath = localUsageDatabasePath();
-  const migratedLegacyGuid = await migrateLegacyPanelCache(cachePath);
   db = openLocalUsageDb(cachePath);
-  const migrationGuid = db.legacyDeviceGuid() ?? migratedLegacyGuid;
+  const migrationGuid = migration?.deviceGuid ?? db.legacyDeviceGuid();
   const deviceGuid = validInstallationId(migrationGuid) ? migrationGuid : await orca.storage.get(INSTALLATION_KEY);
   const language = locales = await createLocalePreferences(orca.storage);
   const icons = readFile(new URL('./harness-icons.svg', import.meta.url), 'utf8')
@@ -78,7 +63,7 @@ export default async function activate(orca) {
   registrations.push(orca.panels.handle('tps.versions', versionStatus));
   const setZoneFromSettings = () => orca.settings?.get('timeZone').catch(() => undefined);
   const client = collection = await createPluginCollection(orca, {
-    endpoint, deviceGuid, initialZone: await setZoneFromSettings(), releaseVersion: pluginVersion,
+    endpoint, deviceGuid, migration, initialZone: await setZoneFromSettings(), releaseVersion: pluginVersion,
     onServerVersion: updateServiceVersion,
     onPeersChanged() { void controller?.checkActive({ force: true }); },
     onChange(summary) {
@@ -119,7 +104,7 @@ export default async function activate(orca) {
     orca.commands.register('tps.removeLocalData', async () => {
       await deactivate();
       await rm(TOKENS_ROOT, { recursive: true, force: true }).catch(() => {});
-      await rm(path.dirname(legacyLocalUsageDatabasePath()), { recursive: true, force: true }).catch(() => {});
+      await rm(legacyLocalUsageDatabasePath(), { force: true }).catch(() => {});
       const storageKeys = new Set(STORAGE_KEYS);
       const secretKeys = new Set([LEADERBOARD_SECRET]);
       if (endpointOrigin && endpointOrigin !== DEFAULT_LEADERBOARD_ENDPOINT) {
@@ -158,6 +143,7 @@ export default async function activate(orca) {
     });
   } catch { orca.log(language.t('notice.leaderboard-url-invalid')); }
   client.start();
+  migration?.finish();
 }
 
 function registerPanelView(orca, t) {

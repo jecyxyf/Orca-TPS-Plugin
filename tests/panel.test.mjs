@@ -6,30 +6,45 @@ import { fileURLToPath } from 'node:url';
 
 const panelPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'panel.html');
 
-test('version notices identify a newer leaderboard server above every tab', async () => {
-  const [html, dictionary] = await Promise.all([
-    readFile(panelPath, 'utf8'),
-    readFile(new URL('../src/locales/en.json', import.meta.url), 'utf8').then(JSON.parse)
-  ]);
-  assert.match(html, /id="panel-tabs"[\s\S]*?<\/div>\s*<div id="version-notices"[^>]+role="status"[^>]+hidden/);
-  const source = /function renderVersionNotices\(\) \{[\s\S]*?\n      \}/.exec(html)?.[0];
-  assert.ok(source);
-  const container = { hidden: true, replaceChildren(...messages) { this.messages = messages; } };
-  const render = new Function('byId', 'el', 't', `
-    let versionStatus;
-    ${source}
-    return status => { versionStatus = status; renderVersionNotices(); };
-  `)(() => container, (_tag, { text }) => text, (key, ...values) =>
-    dictionary[key].replace(/\{(\d+)\}/g, (_, index) => values[index]));
+test('the update ribbon sits between the version and star without taking a notice row', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const release = /<div class="panel-release">([\s\S]*?)<\/div>/.exec(html)?.[1] ?? '';
+  assert.match(release, /id="panel-version"[\s\S]*?id="panel-update"[^>]+role="status"[^>]+tabindex="0"[^>]+aria-labelledby="panel-update-note"[^>]+hidden/);
+  assert.match(release, /class="update-ribbon"[\s\S]*?id="panel-update-note" role="tooltip"[\s\S]*?id="panel-star-link"/);
+  assert.doesNotMatch(html, /version-notices/);
+  assert.match(html, /\.panel-update:is\(:hover, :focus-visible\) \.panel-update-note \{ opacity: 1; \}/);
+  assert.match(html, /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.update-ribbon, \.update-fold-left, \.update-fold-right \{ animation: none; \}/);
+});
 
-  render({ pluginVersion: '1.6.9', serviceVersion: '1.7.0' });
-  assert.equal(container.hidden, false);
-  assert.deepEqual(container.messages, [
-    'The leaderboard server is version 1.7.0 and the plugin is 1.6.9. Update the plugin.'
+test('the update ribbon recommends updating to the latest version in the selected language', async () => {
+  const [html, english, chinese] = await Promise.all([
+    readFile(panelPath, 'utf8'),
+    readFile(new URL('../src/locales/en.json', import.meta.url), 'utf8').then(JSON.parse),
+    readFile(new URL('../src/locales/zh-CN.json', import.meta.url), 'utf8').then(JSON.parse)
   ]);
-  render({ pluginVersion: '1.6.9', serviceVersion: null });
-  assert.equal(container.hidden, true);
-  assert.deepEqual(container.messages, []);
+  const source = /function renderUpdateBadge\(\) \{[\s\S]*?\n      \}/.exec(html)?.[0];
+  assert.ok(source);
+  const badge = {}, note = {};
+  const nodes = { 'panel-update': badge, 'panel-update-note': note };
+  const run = new Function('byId', 't', 'versionStatus', `${source}\nrenderUpdateBadge();`);
+  const render = (status, dictionary = english) => run(id => nodes[id], (key, ...values) =>
+    dictionary[key]?.replace(/\{(\d+)\}/g, (_, index) => values[index]) ?? '', status);
+
+  const newer = { pluginVersion: '1.6.9', serviceVersion: '1.7.0' };
+  render(undefined);
+  assert.equal(badge.hidden, true);
+  render(newer, {}); // Version information can arrive before the locale.
+  assert.equal(badge.hidden, true);
+  render(newer);
+  assert.equal(badge.hidden, false);
+  assert.equal(note.textContent, 'v1.7.0 is available. We recommend updating.');
+  render(newer, chinese);
+  assert.equal(note.textContent, '有新版 v1.7.0，建议更新');
+  render({ ...newer, serviceVersion: '1.7.0.1' }, chinese);
+  assert.equal(note.textContent, '有新版 v1.7.0.1，建议更新');
+  render({ pluginVersion: '1.7.0.1', serviceVersion: null });
+  assert.equal(badge.hidden, true);
+  assert.equal(note.textContent, '');
 });
 
 test('personal stats places a default-off SSH data sync toggle with hover popover beside the mode switch', async () => {
