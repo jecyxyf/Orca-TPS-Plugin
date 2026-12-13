@@ -17,6 +17,99 @@
       ],
       "releases": [
         {
+          "version": "1.7.0",
+          "commit": "45245271fa543c5866ee4a1e79fb541e947aa3b7",
+          "contentHash": "a8390fefb2bb8448a1b1bcdad6d52ead6efb6b3b79c769089a720f2947887335",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.260",
+          "name": "TPS Plugin",
+          "license": "MIT",
+          "repository": "https://github.com/jecyxyf/Orca-TPS-Plugin",
+          "homepage": "https://github.com/jecyxyf/Orca-TPS-Plugin#readme",
+          "updatedAt": "2026-12-13",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "TPS Plugin"
+            },
+            {
+              "kind": "commands",
+              "name": "Refresh TPS Data"
+            },
+            {
+              "kind": "commands",
+              "name": "Remove TPS Data from SSH Hosts"
+            },
+            {
+              "kind": "commands",
+              "name": "Remove Local TPS Data"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "workspace:read",
+            "agent:read",
+            "secrets:own",
+            "settings:own"
+          ],
+          "images": {
+            "icon": {
+              "path": "assets/1.6.3/icon.png",
+              "alt": "TPS Plugin",
+              "sha256": "1472b8516e267e29fa651aa50c600eb1f7739610463137237cbd9f147abac353",
+              "width": 128,
+              "height": 128
+            },
+            "cover": {
+              "path": "assets/1.7.0/cover.jpg",
+              "alt": "TPS Plugin overview with Current Data, Personal Stats, and Leaderboard in the Orca sidebar",
+              "sha256": "84e3e8e6c8b7efb4e72db3c39a27a1c199a16b44d959a0d0a07f25a2277f9a32",
+              "width": 800,
+              "height": 500
+            },
+            "screenshots": [
+              {
+                "path": "assets/1.7.0/current-data.jpg",
+                "alt": "Current Data shows tokens, requests, total time, average speed, cache hit rate and the Reset button",
+                "sha256": "f481d0baa7528cc6e4df7af956cdf6bf89102160c22ad6a105036c7c82e12e38",
+                "width": 1280,
+                "height": 800
+              },
+              {
+                "path": "assets/1.7.0/personal-stats.jpg",
+                "alt": "Personal Stats shows usage totals, segmented model share bar, average generation speeds, and a 365-day activity star map",
+                "sha256": "0a18ff6efbdc4088677c1616f06b2ff091cd585cd3c1d7d8b96c41a60435e0e4",
+                "width": 1280,
+                "height": 800
+              },
+              {
+                "path": "assets/1.7.0/leaderboard.jpg",
+                "alt": "Three flags show your ranks for 1, 7, and 30 days above the daily leaderboard and the Speed tab",
+                "sha256": "1d2171df54bcda9f13b6abd1b65c9c4a005037face23b4e8f8fb284d4509b92f",
+                "width": 1280,
+                "height": 800
+              }
+            ]
+          },
+          "changelog": "Reset the active channel to track token usage for a coding task across the last 100 requests. Compare 1-day, 7-day and 30-day ranks on tier-colored flags and see updates on the NEW ribbon. Compacts local storage, verifies old data before cleanup and improves SQLite sync and leaderboard uploads."
+        },
+        {
           "version": "1.6.11",
           "commit": "5a2c1f49cf54e0bdfd68f0423b25d97f44f0c554",
           "contentHash": "2e7303d0d586f25b83ab8499c6295582d6ff28de6688a6bf41cf3ad140204488",
