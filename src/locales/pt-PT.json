@@ -97,7 +97,7 @@
   "heatmap-day-empty": "{0} · Sem utilização registada",
   "current-channel": "Canal atual",
   "channel-stats": "Últimos 100 pedidos",
-  "clear-channel": "Repor estatísticas",
+  "clear-channel": "Reponha as estatísticas para medir o consumo de tokens de uma única tarefa de desenvolvimento.",
   "channel-reset": "Repor",
   "channel-duration": "Tempo total",
   "channel-hit-rate": "Taxa média de acertos da cache",

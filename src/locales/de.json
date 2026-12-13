@@ -97,7 +97,7 @@
   "heatmap-day-empty": "{0} · Kein Verbrauch erfasst",
   "current-channel": "Aktueller Kanal",
   "channel-stats": "Letzte 100 Anfragen",
-  "clear-channel": "Zurücksetzen",
+  "clear-channel": "Statistik zurücksetzen, um den Token-Verbrauch für eine einzelne Programmieraufgabe zu messen.",
   "channel-reset": "Zurücksetzen",
   "channel-duration": "Gesamtdauer",
   "channel-hit-rate": "Durchschnittliche Cache-Trefferquote",

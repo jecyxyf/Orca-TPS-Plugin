@@ -206,7 +206,7 @@ test('Current Data puts reset in the title row, then three totals and two averag
   const messages = JSON.parse(await readFile(new URL('../src/locales/zh-CN.json', import.meta.url), 'utf8'));
   assert.equal(messages['channel-stats'], '近100次统计');
   assert.equal(messages['channel-reset'], '重置');
-  assert.equal(messages['clear-channel'], '清除统计信息');
+  assert.equal(messages['clear-channel'], '清除统计信息，可用于统计单次开发消耗的 Token 数量。');
   const [header, first, second] = panel.split('<div class="war-totals">');
   assert.match(header, /id="channel-heading" data-i18n="channel-stats"[\s\S]*?id="channel-clear" data-i18n-title="clear-channel"[\s\S]*?<svg[\s\S]*?data-i18n="channel-reset"/);
   assert.equal((panel.match(/id="channel-clear"/g) ?? []).length, 1);

@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "tps-plugin",
   "name": "TPS Plugin",
-  "version": "1.6.12",
+  "version": "1.7.0",
   "description": "Track task tokens and speed in Orca. Usage is stored in local SQLite. SSH collection and sync (passwordless keys only) and the itps8.com leaderboard are optional.",
   "author": {
     "name": "jecyxyf",

@@ -97,7 +97,7 @@
   "heatmap-day-empty": "{0} · No recorded usage",
   "current-channel": "Current channel",
   "channel-stats": "Last 100",
-  "clear-channel": "Clear stats",
+  "clear-channel": "Clear stats to track how many tokens you use for one coding task.",
   "channel-reset": "Reset",
   "channel-duration": "Total time",
   "channel-hit-rate": "Average cache hit rate",

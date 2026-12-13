@@ -97,7 +97,7 @@
   "heatmap-day-empty": "{0} · 사용 기록 없음",
   "current-channel": "현재 채널",
   "channel-stats": "최근 100건 통계",
-  "clear-channel": "통계 초기화",
+  "clear-channel": "통계를 초기화하면 한 번의 개발 작업에 사용한 토큰 수를 확인할 수 있습니다.",
   "channel-reset": "초기화",
   "channel-duration": "총 소요 시간",
   "channel-hit-rate": "평균 캐시 적중률",

@@ -97,7 +97,7 @@
   "heatmap-day-empty": "{0} · 使用量の記録なし",
   "current-channel": "現在のチャンネル",
   "channel-stats": "直近100件の統計",
-  "clear-channel": "統計をクリア",
+  "clear-channel": "統計をクリアすると、1回の開発作業で消費したトークン数を確認できます。",
   "channel-reset": "リセット",
   "channel-duration": "合計時間",
   "channel-hit-rate": "平均キャッシュヒット率",

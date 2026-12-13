@@ -97,7 +97,7 @@
   "heatmap-day-empty": "{0} · कोई उपयोग दर्ज नहीं",
   "current-channel": "मौजूदा चैनल",
   "channel-stats": "पिछले 100 अनुरोध",
-  "clear-channel": "आँकड़े साफ़ करें",
+  "clear-channel": "कोडिंग के एक काम में कितने टोकन खर्च होते हैं, यह जानने के लिए आँकड़े साफ़ करें।",
   "channel-reset": "रीसेट करें",
   "channel-duration": "कुल समय",
   "channel-hit-rate": "औसत कैश हिट दर",

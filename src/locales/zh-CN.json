@@ -97,7 +97,7 @@
   "heatmap-day-empty": "{0} · 无用量记录",
   "current-channel": "当前频道",
   "channel-stats": "近100次统计",
-  "clear-channel": "清除统计信息",
+  "clear-channel": "清除统计信息，可用于统计单次开发消耗的 Token 数量。",
   "channel-reset": "重置",
   "channel-duration": "总耗时",
   "channel-hit-rate": "平均命中率",

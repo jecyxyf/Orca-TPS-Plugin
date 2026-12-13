@@ -97,7 +97,7 @@
   "heatmap-day-empty": "{0} · কোনো ব্যবহার রেকর্ড হয়নি",
   "current-channel": "বর্তমান চ্যানেল",
   "channel-stats": "শেষ ১০০টি অনুরোধ",
-  "clear-channel": "পরিসংখ্যান মুছুন",
+  "clear-channel": "একটি কোডিং কাজে কত টোকেন খরচ হয় তা জানতে পরিসংখ্যান মুছুন।",
   "channel-reset": "রিসেট",
   "channel-duration": "মোট সময়",
   "channel-hit-rate": "ক্যাশে হিটের গড় হার",

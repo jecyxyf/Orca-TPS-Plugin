@@ -97,7 +97,7 @@
   "heatmap-day-empty": "{0} · لا يوجد استخدام مسجّل",
   "current-channel": "القناة الحالية",
   "channel-stats": "آخر 100 طلب",
-  "clear-channel": "مسح الإحصاءات",
+  "clear-channel": "امسح الإحصاءات لتتبّع عدد الرموز المستهلكة في مهمة برمجية واحدة.",
   "channel-reset": "إعادة ضبط",
   "channel-duration": "الوقت الإجمالي",
   "channel-hit-rate": "متوسط معدل إصابة ذاكرة التخزين المؤقت",

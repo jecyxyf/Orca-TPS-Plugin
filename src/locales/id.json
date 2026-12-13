@@ -97,7 +97,7 @@
   "heatmap-day-empty": "{0} · Tidak ada penggunaan tercatat",
   "current-channel": "Kanal saat ini",
   "channel-stats": "100 permintaan terakhir",
-  "clear-channel": "Hapus statistik",
+  "clear-channel": "Hapus statistik untuk mengukur penggunaan token dalam satu tugas pemrograman.",
   "channel-reset": "Atur ulang",
   "channel-duration": "Total waktu",
   "channel-hit-rate": "Rata-rata rasio hit cache",
