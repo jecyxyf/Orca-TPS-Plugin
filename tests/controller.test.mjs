@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createTpsController, publicChannelId } from '../src/controller.mjs';
+import { CHANNEL_RESETS_KEY, createTpsController, publicChannelId } from '../src/controller.mjs';
 import { createChannelCache } from '../src/channel-cache.mjs';
 import { openLocalUsageDb } from '../src/local-usage-db.mjs';
 import { createLocalePreferences } from '../src/locales.mjs';
@@ -23,6 +23,147 @@ const result = (id, speed = 10, cache = 0.75, estimated = true) => ({ session: {
 }, warnings: [] });
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 const settle = () => new Promise(resolve => setImmediate(resolve));
+
+const clearTarget = ({ instanceId, generation, activeSession }) => ({ instanceId, generation, channelId: activeSession.id });
+const emptyStats = { requests: 0, tokens: 0, durationMs: 0, averageTps: 0, averageCacheHitRate: 0, estimated: false };
+
+function channelFixture(t) {
+  const db = openLocalUsageDb(':memory:');
+  t.after(() => db.close());
+  const saved = new Map();
+  const fixture = {
+    saved, now: 1000, channel: 'a', rows: [],
+    async start() {
+      const host = fakeHost();
+      host.orca.storage = {
+        get: async key => structuredClone(saved.get(key)),
+        set: async (key, value) => { saved.set(key, structuredClone(value)); }
+      };
+      const clock = () => fixture.now;
+      const controller = createTpsController(host.orca, {
+        now: clock, focusPollMs: 0, cache: createChannelCache(db, { now: clock }),
+        readActive: async () => ({ target: {
+          key: fixture.channel, worktreeId: fixture.channel, worktreePath: '/private/repo', sessions: []
+        } }),
+        readSession: async target => ({ session: {
+          id: 'channel:' + target.worktreeId, provider: 'channel', records: await fixture.rows
+        } })
+      });
+      t.after(controller.stop);
+      await controller.start();
+      return { ...controller, ...host, clear: (state = controller.state()) =>
+        host.handlers.get('tps.clear-channel')(clearTarget(state)) };
+    }
+  };
+  return fixture;
+}
+
+test('channel stats follow the 100 visible requests, including cache tokens and only valid speeds', async t => {
+  const f = channelFixture(t);
+  const row = i => ({ id: String(i), provider: 'codex', completedAt: i,
+    freshInputTokens: i, outputTokens: 10, cacheReadTokens: 20, cacheCreationTokens: 5 });
+  f.rows = Array.from({ length: 100 }, (_, i) => row(i + 1));
+  Object.assign(f.rows[0], { tokensPerSecond: 120, durationMs: 2175, cacheHitRate: 0 });
+  Object.assign(f.rows[1], { tokensPerSecond: 80, isEstimatedSpeed: true, durationMs: 2020, cacheHitRate: 0.75 });
+  Object.assign(f.rows[2], { tokensPerSecond: 0 });
+  Object.assign(f.rows[3], { tokensPerSecond: NaN });
+  const c = await f.start();
+  assert.deepEqual(c.state().channelStats, {
+    requests: 100, tokens: 8550, durationMs: 4195, averageTps: 100, averageCacheHitRate: 0.375, estimated: true
+  });
+  f.rows.push({ ...row(101), tokensPerSecond: 101, durationMs: 3400, cacheHitRate: 1 });
+  const next = await c.refresh();
+  assert.equal(next.records.at(-1).completedAt, 2);
+  assert.deepEqual(next.channelStats, {
+    requests: 100, tokens: 8650, durationMs: 5420, averageTps: 90.5, averageCacheHitRate: 0.875, estimated: true
+  });
+  assert.equal(f.saved.size, 0, 'ordinary refreshes must not persist counters');
+  assert.deepEqual((await c.clear()).channelStats, emptyStats);
+  f.rows.push(...Array.from({ length: 101 }, (_, i) => row(1001 + i)));
+  const rolled = await c.refresh();
+  assert.equal(rolled.records.at(-1).completedAt, 1002);
+  assert.deepEqual(rolled.channelStats, { ...emptyStats, requests: 100, tokens: 108650, averageCacheHitRate: null });
+});
+
+test('channel duration adds parallel requests and the mean counts zero hits but skips missing or invalid rates', async t => {
+  const f = channelFixture(t);
+  const row = (id, durationMs, cacheHitRate) => ({ id, provider: 'codex', completedAt: 999, durationMs, cacheHitRate });
+  f.rows = [row('a', 110, 0), row('b', 800, 0.25), row('c', 5000, undefined),
+    row('d', null, 1.1), row('e', -5, -0.5), row('f', NaN, NaN)];
+  const c = await f.start();
+  assert.deepEqual(c.state().channelStats, { ...emptyStats, requests: 6, durationMs: 5910, averageCacheHitRate: 0.125 });
+  f.rows[1] = row('b', 1000, 0.5);
+  assert.deepEqual((await c.refresh()).channelStats,
+    { ...emptyStats, requests: 6, durationMs: 6110, averageCacheHitRate: 0.25 });
+  assert.deepEqual((await c.clear()).channelStats, emptyStats);
+});
+
+test('clearing one channel survives cached reads, late scans and a restart without changing another channel', async t => {
+  const f = channelFixture(t);
+  const row = i => ({ id: String(i), provider: 'codex', completedAt: i, outputTokens: 23, tokensPerSecond: 91,
+    durationMs: 350, cacheHitRate: 0.5 });
+  const old = [row(100), row(1000)];
+  f.rows = old;
+  const c = await f.start();
+  const before = c.state(), pending = deferred();
+  f.rows = pending.promise;
+  const reading = c.refresh();
+  await settle();
+  const cleared = await c.clear();
+  assert.deepEqual(cleared.channelStats, emptyStats);
+  assert.deepEqual(cleared.records, []);
+  assert.deepEqual(c.posts.at(-1).data.channelStats, emptyStats);
+  assert.deepEqual(f.saved.get(CHANNEL_RESETS_KEY), { [before.activeSession.id]: 1000 });
+  pending.resolve([...old, row(999)]);
+  await reading;
+  assert.deepEqual(c.state().records, []);
+  f.rows = old;
+  f.channel = 'b';
+  const second = await c.refresh();
+  assert.equal(second.records.length, 2);
+  await c.clear(before);
+  assert.equal(c.state().channelStats.requests, 2, 'stale clicks cannot clear another channel');
+  f.channel = 'a';
+  await c.refresh();
+  assert.deepEqual(c.state().channelStats, emptyStats);
+  f.now++;
+  f.rows = [...old, row(f.now)];
+  const next = await c.refresh();
+  assert.deepEqual(next.channelStats, { ...emptyStats, requests: 1, tokens: 23, durationMs: 350, averageTps: 91, averageCacheHitRate: 0.5 });
+  await c.clear(before);
+  assert.equal(c.state().records.length, 1, 'old generations must be ignored even on the same channel');
+  await c.stop();
+  const restarted = await f.start();
+  assert.equal(restarted.state().records.length, 1);
+  assert.deepEqual(restarted.state().channelStats, next.channelStats);
+  assert.ok(restarted.posts.every(p => p.data.records.every(r => r.completedAt > 1000)));
+  await restarted.clear(next);
+  assert.equal(restarted.state().records.length, 1, 'stale plugin instances must be ignored');
+  f.channel = 'b';
+  assert.equal((await restarted.refresh()).channelStats.requests, 3);
+  await restarted.clear();
+  f.channel = 'a';
+  assert.equal((await restarted.refresh()).channelStats.requests, 1);
+  assert.equal(Object.keys(f.saved.get(CHANNEL_RESETS_KEY)).length, 2);
+});
+
+test('a failed reset keeps the cards and a slow reset cannot erase later completions', async t => {
+  const f = channelFixture(t);
+  f.rows = [{ id: 'old', provider: 'codex', completedAt: 1000, outputTokens: 5 }];
+  const c = await f.start();
+  const original = c.state();
+  c.orca.storage.set = async () => { throw new Error('storage busy'); };
+  await assert.rejects(c.clear(), /storage busy/);
+  assert.deepEqual(c.state(), original);
+  const write = deferred();
+  c.orca.storage.set = () => write.promise;
+  const clearing = c.clear();
+  f.now++;
+  f.rows.push({ id: 'new', provider: 'codex', completedAt: f.now, outputTokens: 7 });
+  await c.refresh();
+  write.resolve();
+  assert.deepEqual((await clearing).channelStats, { ...emptyStats, requests: 1, tokens: 7, averageCacheHitRate: null });
+});
 
 test('follows the active target, publishes panel records, and never updates a status bar', async () => {
   const host = fakeHost();

@@ -200,6 +200,70 @@ test('the panel title has a logo and Current Data shows the countdown icon and u
   assert.doesNotMatch(html, /recent-requests|request-speed-note/);
 });
 
+test('Current Data puts reset in the title row, then three totals and two averages in aligned columns', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const panel = /<section class="channel-summary"[\s\S]*?<\/section>/.exec(html)?.[0] ?? '';
+  const messages = JSON.parse(await readFile(new URL('../src/locales/zh-CN.json', import.meta.url), 'utf8'));
+  assert.equal(messages['channel-stats'], '近100次统计');
+  assert.equal(messages['channel-reset'], '重置');
+  assert.equal(messages['clear-channel'], '清除统计信息');
+  const [header, first, second] = panel.split('<div class="war-totals">');
+  assert.match(header, /id="channel-heading" data-i18n="channel-stats"[\s\S]*?id="channel-clear" data-i18n-title="clear-channel"[\s\S]*?<svg[\s\S]*?data-i18n="channel-reset"/);
+  assert.equal((panel.match(/id="channel-clear"/g) ?? []).length, 1);
+  const values = row => [...row.matchAll(/id="channel-(tokens|requests|duration|tps|hit-rate)"/g)].map(m => m[1]);
+  assert.deepEqual(values(first), ['tokens', 'requests', 'duration']);
+  assert.deepEqual(values(second), ['tps', 'hit-rate']);
+  assert.match(html, /\.channel-heading \{[^}]*justify-content: space-between/);
+  assert.match(html, /\.channel-summary \.war-totals \{[^}]*grid-template-columns: repeat\(3, minmax\(0, 1fr\)\)/);
+  assert.match(html, /request\('tps.clear-channel', clearTarget\)/);
+});
+
+test('channel average and request cache hits share a gold bullseye with accessible labels', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const icon = /<svg id="cache-hit-icon"[\s\S]*?<\/svg>/.exec(html)?.[0] ?? '';
+  assert.equal((html.match(/id="cache-hit-icon"/g) ?? []).length, 1);
+  assert.equal((icon.match(/<circle cx="12" cy="12"/g) ?? []).length, 3);
+  assert.match(icon, /fill="currentColor"/);
+  assert.match(html, /data-i18n-aria-label="channel-hit-rate">\s*<svg id="cache-hit-icon"/);
+  assert.match(html, /data-i18n-aria-label="cache-hit">\s*<svg[^>]*><use href="#cache-hit-icon"/);
+  const css = cascadeTopLevelCss(html.match(/<style>([\s\S]*?)<\/style>/)[1]);
+  assert.match(css.get('.channel-summary .war-stat-icon.hit').color, /var\(--cache\)/);
+  assert.equal(css.get('.cache').color, 'var(--cache)');
+});
+
+test('channel values keep exact tokens on hover and distinguish missing data, no hits and reset', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const render = /function channelDuration\(ms\) \{[\s\S]*?function renderChannelStats\(stats\) \{[\s\S]*?\n      \}/.exec(html)?.[0];
+  const format = /const formatMillionTokens = tokens => \{[\s\S]*?\n    \};/.exec(html)?.[0];
+  assert.ok(render && format);
+  const keys = ['channel-tokens', 'channel-requests', 'channel-duration', 'channel-tps', 'channel-hit-rate'];
+  const ui = { 'channel-tps-unit': {} };
+  for (const key of keys) {
+    const cell = { querySelector: () => ui[key] };
+    ui[key] = { classList: { toggle() {} }, closest: () => cell };
+  }
+  const locale = { number: (n, options) => n.toLocaleString('en-US', options) };
+  const percent = (n, digits) => locale.number(n, { style: 'percent', minimumFractionDigits: digits, maximumFractionDigits: digits });
+  const draw = new Function('ui', 'locale', 'number', 'positive', 'numeric', 't', 'percent',
+    format + '\n' + render + '\nreturn renderChannelStats;')(
+      ui, locale, locale.number, n => n > 0, n => Number.isFinite(n) && n >= 0, key => key, percent);
+  const values = () => keys.map(key => ui[key].textContent);
+  draw({ requests: 100, tokens: 12345678, durationMs: 992000, averageTps: 93.25, estimated: true, averageCacheHitRate: 0.986 });
+  assert.deepEqual(values(), ['12.35 M', '100', '16:32', '93.3', '98.6%']);
+  assert.match(ui['channel-tokens'].closest().title, /12,345,678/);
+  assert.match(ui['channel-tps'].closest().title, /estimated/);
+  draw({ requests: 1, tokens: 87, durationMs: 0, averageTps: 0, averageCacheHitRate: null });
+  assert.deepEqual(values(), ['87', '1', '—', '—', '—']);
+  assert.equal(ui['channel-tps-unit'].hidden, true);
+  draw({ requests: 2, tokens: 34025, durationMs: 3661000, averageTps: 117, averageCacheHitRate: 0 });
+  assert.deepEqual(values(), ['34 K', '2', '1:01:01', '117', '0%']);
+  draw({ requests: 1, tokens: 3, durationMs: 300, averageTps: 3, averageCacheHitRate: 1 });
+  assert.deepEqual(values(), ['3', '1', '300 ms', '3', '100%']);
+  draw({ requests: 0, tokens: 0, durationMs: 0, averageTps: 0, averageCacheHitRate: 0 });
+  assert.deepEqual(values(), ['0', '0', '00:00', '0', '0%']);
+  assert.equal(ui['channel-tps-unit'].hidden, false);
+});
+
 test('Personal Stats and the Leaderboard show calendar mode first and select it by default', async () => {
   const html = await readFile(panelPath, 'utf8');
   const toolbar = /<section class="war" id="war"[^>]*>\s*<div class="war-controls">([\s\S]*?)<div class="war-tabs war-period-tabs"/.exec(html)?.[1];
@@ -653,10 +717,74 @@ test('leaderboard ranks assign royal tier badges and speed tab marks top three w
   assert.equal(css.get('.rank-badge').height, '18px');
   assert.equal(css.get('.rank-badge')['justify-content'], 'center');
   assert.equal(css.get('.rank-badge')['min-width'], 'var(--ladder-badge-width, 0px)');
-  assert.equal(css.get('.ladder-user-stat .ladder-badge-slot .rank-badge').height, '20px');
+  assert.equal(css.get('.ladder-user-stats')['grid-template-columns'], 'repeat(3, minmax(0, 1fr))');
+  assert.equal(css.get('.ladder-user-stat')['align-items'], 'center');
+  assert.equal(css.get('.ladder-user-rank').order, '-1');
+  assert.match(css.get('.ladder-user-rank')['clip-path'], /polygon\(.*50% 84%/);
+  assert.equal(css.get('.war-tabs.ladder-tabs')['grid-template-columns'], 'repeat(4, minmax(0, 1fr))');
+  assert.doesNotMatch(html, /:lang\(zh-TW\)\) \.ladder-tabs/);
   assert.match(html, /function alignLadderBadges\(container\)/);
   assert.match(html, /alignLadderBadges\(element\('rows'\)\)/);
-  assert.match(html, /alignLadderBadges\(element\('personal-ranks'\)\)/);
+  assert.doesNotMatch(html, /alignLadderBadges\(element\('personal-ranks'\)\)/);
+});
+
+test('personal flags follow the seven leaderboard tiers and clear stale ranks without losing localization', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const tiers = /const ROYAL_TIERS = \[[\s\S]*?\];/.exec(html)?.[0];
+  const tierOf = /const royalTierOf = [^\n]+;/.exec(html)?.[0];
+  const paint = /function renderPersonalRank\([\s\S]*?\n      \}/.exec(html)?.[0];
+  assert.ok(tiers && tierOf && paint);
+  const nodes = new Map();
+  const element = id => {
+    if (!nodes.has(id)) {
+      const range = { 1: 'daily', 7: 'weekly', 30: 'monthly' }[id.split('-').at(-1)];
+      nodes.set(id, { dataset: { i18nTitle: range + '-ranked-usage' }, setAttribute(k, v) { this[k] = v; } });
+    }
+    return nodes.get(id);
+  };
+  const locale = { number: String };
+  let messages = JSON.parse(await readFile(new URL('../src/locales/zh-CN.json', import.meta.url), 'utf8'));
+  const render = new Function('element', 'locale', 't', 'formatMillionTokens',
+    `${tiers}\n${tierOf}\n${paint}\nreturn renderPersonalRank;`)(element, locale,
+      (key, rank) => messages[key].replace('{0}', rank), value => value == null ? '—' : value / 1e6 + ' M');
+  const flag = element('user-rank-1'), name = element('user-tier-1'), tokens = element('user-tokens-1');
+  for (const [ranks, tier, label] of [
+    [[1], 1, '最强王者'], [[2], 2, '傲世宗师'], [[3], 3, '超凡大师'],
+    [[4, 10], 4, '璀璨钻石'], [[11, 30], 5, '华贵翡翠'],
+    [[31, 60], 6, '流光铂金'], [[61, 66, 100], 7, '荣耀黄金']
+  ]) {
+    for (const rank of ranks) {
+      render(1, { rank, tokens: 683350000 }, false);
+      assert.equal(flag.className, 'ladder-user-rank rk-' + tier);
+      assert.equal(flag.textContent, '#' + rank);
+      assert.equal(flag['aria-label'], '第 ' + rank + ' 名');
+      assert.equal(flag.title, flag['aria-label']);
+      assert.equal(name.textContent, label);
+      assert.equal(tokens.textContent, '683.35 M');
+      assert.equal(tokens.title, '今日榜单用量 · 683.35 M');
+    }
+  }
+  render(7, { rank: 3, tokens: 0 }, false);
+  render(30, { rank: 1, tokens: 12e9 }, false);
+  render(1, undefined, true);
+  assert.equal(flag.className, 'ladder-user-rank');
+  assert.equal(flag.textContent, '—');
+  assert.equal(flag.title, '未上榜');
+  assert.equal(name.textContent, '未上榜');
+  assert.equal(tokens.textContent, '—');
+  assert.equal(tokens.title, '今日榜单用量');
+  assert.equal(element('user-rank-7').textContent, '#3');
+  assert.equal(element('user-tokens-7').textContent, '0 M');
+  assert.equal(element('user-tier-30').textContent, '最强王者');
+  render(1, undefined, false);
+  assert.equal(name.textContent, '—');
+  render(1, { rank: 0 }, true);
+  assert.equal(flag.className, 'ladder-user-rank');
+  messages = JSON.parse(await readFile(new URL('../src/locales/en.json', import.meta.url), 'utf8'));
+  render(30, { rank: 1, tokens: 12e9 }, false);
+  assert.equal(element('user-rank-30').title, 'Rank 1');
+  assert.equal(element('user-tokens-30').title, messages['monthly-ranked-usage'] + ' · 12000 M');
+  assert.equal(element('user-tier-30').textContent, messages['tier-challenger']);
 });
 
 test('non-interactive transfer indicators sit beside the last successful times', async () => {
@@ -673,7 +801,7 @@ test('non-interactive transfer indicators sit beside the last successful times',
   assert.equal(css.get('.ladder-toolbar-value')['grid-area'], 'last');
   assert.match(html, /\.ladder-rank-toolbar\.is-off :is\(\.ladder-transfer, \.ladder-toolbar-value\) \{ display: none; \}/);
   assert.equal(css.get('.ladder-user-stat').display, 'flex');
-  assert.equal(css.get('.ladder-user-stat').background, 'transparent');
+  assert.match(css.get('.ladder-user-stat').background, /currentColor/);
   assert.equal(css.get('.ladder-controls-actions').display, 'flex');
   assert.equal(css.get('.ladder-upload-sub').display, 'inline-flex');
   assert.equal(css.get('.ladder-logout-btn').width, '28px');
@@ -1145,7 +1273,7 @@ test('top-right header places language picker beside settings gear and modal off
   assert.match(template, /data-testid="proxy-badge"[\s\S]*?<svg\b/);
   assert.match(template, /<dl class="metrics">[\s\S]*?data-testid="output-value"[\s\S]*?class="metric ttft" data-testid="ttft"[\s\S]*?data-testid="ttft-value"[\s\S]*?data-testid="duration-value"[\s\S]*?data-testid="cache-value"/);
   assert.match(template, /class="metric output"[\s\S]*?M12 15V3m-4 4 4-4 4 4/);
-  assert.match(template, /class="metric cache"[\s\S]*?M3 5v14a9 3 0 0 0 18 0V5/);
+  assert.match(template, /class="metric cache"[\s\S]*?<use href="#cache-hit-icon"/);
   assert.equal((template.match(/class="metric-icon"/g) ?? []).length, 4);
   assert.doesNotMatch(template, /🤖|📦|⏳|🍪|metric-label/);
   assert.equal(css.get('.record-card').position, 'relative');

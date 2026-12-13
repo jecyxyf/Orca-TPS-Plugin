@@ -3,7 +3,7 @@ import { parseEnv } from 'node:util';
 import manifest from '../orca-plugin.json' with { type: 'json' };
 import { createLocalePreferences } from './locales.mjs';
 import { createHostConversationReader } from './active-conversation.mjs';
-import { createTpsController } from './controller.mjs';
+import { CHANNEL_RESETS_KEY, createTpsController } from './controller.mjs';
 import { createChannelCache } from './channel-cache.mjs';
 import { TOKENS_ROOT } from './database.mjs';
 import { openLocalUsageDb } from './local-usage-db.mjs';
@@ -21,7 +21,7 @@ const DEFAULT_LEADERBOARD_ENDPOINT = 'https://itps8.com';
 const LEADERBOARD_SECRET = 'leaderboard-session';
 const LEADERBOARD_ACCOUNT_KEY = 'leaderboard:account';
 const STORAGE_KEYS = [
-  PANEL_VIEW_KEY, 'panel-language', 'tps:database-primary', 'tps:replica-sync-enabled',
+  PANEL_VIEW_KEY, CHANNEL_RESETS_KEY, 'panel-language', 'tps:database-primary', 'tps:replica-sync-enabled',
   'leaderboard:ranking-enabled', LEADERBOARD_ACCOUNT_KEY, INSTALLATION_KEY
 ];
 const pluginVersion = releaseVersionFromManifest(manifest.version);
@@ -171,9 +171,9 @@ function registerPanelView(orca, t) {
 export async function deactivate() {
   for (const registration of registrations) registration.dispose();
   registrations = [];
-  controller?.stop();
+  const pendingClear = controller?.stop();
   controller = undefined;
-  const closings = [locales?.flush(), stopPanelView?.(), stopLeaderboard?.(), collection?.close()];
+  const closings = [pendingClear, locales?.flush(), stopPanelView?.(), stopLeaderboard?.(), collection?.close()];
   locales = stopPanelView = stopLeaderboard = collection = undefined;
   const database = db;
   db = undefined;

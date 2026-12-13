@@ -4,7 +4,7 @@
   "id": "tps-plugin",
   "name": "TPS Plugin",
   "version": "1.6.12",
-  "description": "Track request speed in Orca, store usage in local SQLite, optionally collect and sync SSH hosts (passwordless key-based SSH only), and optionally join the live leaderboard at itps8.com.",
+  "description": "Track task tokens and speed in Orca. Usage is stored in local SQLite. SSH collection and sync (passwordless keys only) and the itps8.com leaderboard are optional.",
   "author": {
     "name": "jecyxyf",
     "url": "https://github.com/jecyxyf"
@@ -20,8 +20,8 @@
   "screenshots": [
     {
       "path": "assets/1.6.7/current-data.jpg",
-      "alt": "Orca sidebar request cards showing generation speed, first-token latency, output, and cache hit rate across 16 harnesses",
-      "caption": "Current Data · Check how each AI request ran",
+      "alt": "Current Data shows tokens, requests, total time, average speed, cache hit rate and the Reset button",
+      "caption": "Current Data · Track the last 100 requests per channel",
       "theme": "dark"
     },
     {
@@ -32,7 +32,7 @@
     },
     {
       "path": "assets/1.6.7/leaderboard.jpg",
-      "alt": "Orca sidebar showing 1-day royal tier badges and live ECG heartbeat waves alongside the Speed tab",
+      "alt": "Three flags show your ranks for 1, 7, and 30 days above the daily leaderboard and the Speed tab",
       "caption": "Leaderboard · Live heartbeat ECGs, usage curves, and speed ranks",
       "theme": "dark"
     }

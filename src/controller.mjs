@@ -1,6 +1,34 @@
 import { sourceMessage, sourceNotice } from './locales.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { harnessFamily } from './harnesses.mjs';
+import { countUsageRecord, emptyUsageCounters, usageCounterTokens, USAGE_COUNTER, isUsageTime } from './leaderboard_stats.mjs';
+
+export const CHANNEL_RESETS_KEY = 'tps:channel-resets';
+
+function summarizeChannel(records) {
+  const totals = emptyUsageCounters();
+  let durationMs = 0, hitSum = 0, hitSamples = 0;
+  for (const record of records) {
+    countUsageRecord(totals, record);
+    const { durationMs: elapsed, cacheHitRate: hit } = record;
+    if (Number.isFinite(elapsed) && elapsed > 0) durationMs += elapsed;
+    // A reported 0% is a measurement. A missing rate isn't.
+    if (Number.isFinite(hit) && hit >= 0 && hit <= 1) {
+      hitSum += hit;
+      hitSamples++;
+    }
+  }
+  const samples = totals[USAGE_COUNTER.speedSamples];
+  return {
+    requests: records.length,
+    tokens: usageCounterTokens(totals),
+    durationMs,
+    averageTps: samples ? totals[USAGE_COUNTER.speedSum] / samples : 0,
+    averageCacheHitRate: hitSamples ? hitSum / hitSamples : records.length ? null : 0,
+    estimated: totals[USAGE_COUNTER.estimatedSpeedSamples] > 0
+  };
+}
+
 const cleanText = (value, limit = 160) => String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, limit);
 const routineWarningCodes = ['notice.recent-files-limit', 'notice.codex-large-session'];
 const HIDDEN_ROUTINE_WARNINGS = new Set([...routineWarningCodes, ...routineWarningCodes.map(code => sourceMessage(code))]);
@@ -82,15 +110,23 @@ export function createTpsController(orca, {
   let contextDueAt = -Infinity, nextContext = false;
   let lastReadAt = -Infinity;
   let holdUntil = -Infinity, dataStamp = '';
+  let channelResets, pendingClear;
   let openTargets = [];
   const projectReads = new Map(), channelReadAt = new Map(), backgroundReads = new Set();
   const registrations = [];
 
   function state() {
+    const channelId = isChannelTarget(target) ? publicChannelId(target) : null;
+    const clearedAt = channelId ? channelResets?.[channelId] : undefined;
+    const after = isUsageTime(clearedAt) ? clearedAt : null;
+    // Apply the same boundary to cached, live and late-arriving records. The
+    // underlying history remains available to personal stats and the leaderboard.
+    const recent = session?.records?.slice(0, 100) ?? [];
+    const records = after === null ? recent : recent.filter(row => row.completedAt > after);
     return {
       instanceId, generation,
-      activeSession: target ? (isChannelTarget(target) ? {
-        id: publicChannelId(target),
+      activeSession: target ? (channelId ? {
+        id: channelId,
         title: cleanText(target.title || session?.title || t('current-channel')),
         provider: 'channel'
       } : {
@@ -98,8 +134,8 @@ export function createTpsController(orca, {
         title: cleanText(target.title || session?.title || t('current-conversation')),
         provider: target.provider
       }) : null,
-      records: session?.records?.slice(0, 100) ?? [],
-      loading, updatedAt,
+      records, channelStats: summarizeChannel(records),
+      loading, updatedAt: after === null ? updatedAt : Math.max(updatedAt ?? 0, after),
       warnings: warnings.map(value => cleanText(translateNotice(value), 500)).filter(Boolean),
       emptyMessage: cleanText(translateNotice(emptyNotice), 300)
     };
@@ -117,6 +153,37 @@ export function createTpsController(orca, {
   const publish = createControllerPublisher(orca, {
     state, t, isStopped: () => stopped, noteFreshRecords
   });
+
+  async function readResets() {
+    const saved = await orca.storage.get(CHANNEL_RESETS_KEY);
+    return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+  }
+
+  function clearChannel(input) {
+    if (stopped || !isChannelTarget(target) || input?.instanceId !== instanceId ||
+        input.generation !== generation || input.channelId !== publicChannelId(target)) return state();
+    // A second panel can switch channels while the first write is pending.
+    if (pendingClear) return pendingClear.then(() => clearChannel(input));
+    const id = input.channelId;
+    const { records } = state();
+    if (!records.length) return state();
+    // A remote clock may be ahead. Include every completed request already shown.
+    const cutoff = records.reduce((at, row) => isUsageTime(row.completedAt) ? Math.max(at, row.completedAt) : at, now());
+    pendingClear = (async () => {
+      const next = { ...(channelResets ?? await readResets()), [id]: cutoff };
+      await orca.storage.set(CHANNEL_RESETS_KEY, next);
+      channelResets = next;
+      if (!stopped && isChannelTarget(target) && publicChannelId(target) === id) {
+        generation++;
+        loading = false;
+        holdUntil = -Infinity;
+        dataStamp = '';
+        void publish();
+      }
+      return state();
+    })().finally(() => { pendingClear = undefined; });
+    return pendingClear;
+  }
 
   function rememberOpenTargets(context, current) {
     if (!Array.isArray(context?.openTargets)) return;
@@ -288,8 +355,15 @@ export function createTpsController(orca, {
   async function start({ background = false } = {}) {
     if (started) return;
     started = true;
+    if (orca.storage?.get) {
+      // Restore before the first cached snapshot can be displayed.
+      try { channelResets = await readResets(); }
+      catch { /* Retry before writing so a failed read cannot erase other channels. */ }
+      if (stopped) return;
+    }
     registrations.push(
       orca.panels.handle('tps.state', state),
+      orca.panels.handle('tps.clear-channel', clearChannel),
       orca.panels.handle('tps.refresh', refresh),
       orca.commands.register('tps.refresh', refresh)
     );
@@ -320,6 +394,7 @@ export function createTpsController(orca, {
     stopped = true;
     clearInterval(timer);
     for (const entry of registrations) entry.dispose();
+    return pendingClear;
   }
   return { start, stop, refresh, checkActive, state, refreshLocale: () => publish(true) };
 }

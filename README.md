@@ -31,7 +31,7 @@ Open **TPS Plugin** in Orca’s right sidebar to switch between **Current Data**
 <table>
   <tr>
     <td width="33%" align="center">
-      <img src="./assets/readme/en/current-data.gif" width="100%" alt="Current Data animated preview showing new card stardust burst and real-time metrics"><br>
+      <img src="./assets/readme/en/current-data.gif" width="100%" alt="Resetting channel stats and counting new requests from zero"><br>
       <sub><b>Current Data</b></sub>
     </td>
     <td width="33%" align="center">
@@ -51,13 +51,16 @@ Open **TPS Plugin** in Orca’s right sidebar to switch between **Current Data**
 
 ### 3.1 Current Data
 
-- Follow the active Orca channel and view up to 100 recent requests with Harness icons, proxy/subagent badges, and live update timestamps.
-- See the model, output in Tokens, generation speed in tokens per second, request duration, time to first token (TTFT) when available, and cache hit rate.
+- **Last 100** shows total tokens (including cache reads and writes), request count, total time, average speed, and average cache hit rate for the active channel. Hover for details and exact token counts.
+- Total time adds up individual request durations. Each average uses requests that report that metric, including 0% cache hits.
+- Select **Reset** at the top right before starting a task. All five values return to zero and earlier cards disappear. The panel remembers the reset across restarts and counts up to 100 recent requests since then. Other channels, Personal Stats, and the Leaderboard stay unchanged.
+- Request cards show Harness icons, proxy/subagent badges, and live update timestamps.
+- Each card shows the model, output tokens, generation speed (tokens/s), duration, and time to first token when available. The bullseye marks the cache hit rate for each request and the average in the summary.
 - New incoming requests trigger an aurora border sweep and rainbow stardust burst, while visible Harness icons perform periodic idle animations.
-- Open or star the GitHub repository right from the header; log-estimated generation speeds are marked with `≈`.
+- Open or star the GitHub repository from the header. Hover over a speed to check how it was measured or estimated.
 
 <p align="center">
-  <img src="./assets/readme/en/current-data.jpg" width="270" alt="English Current Data tab showing request cards for Codex, Claude, Hermes, OpenCode, and Pi">
+  <img src="./assets/readme/en/current-data.jpg" width="270" alt="Current Data showing the Last 100 summary, Reset button, and request cards">
 </p>
 
 ### 3.2 Personal Stats
@@ -74,7 +77,8 @@ Open **TPS Plugin** in Orca’s right sidebar to switch between **Current Data**
 
 ### 3.3 Leaderboard
 
-- View your signed-in account, sync status, and **1 day / 7 days / 30 days** rankings in one summary card with 7 royal tier badges (Challenger, Grandmaster, Master, Diamond, Emerald, Platinum, Gold).
+- After signing in, check your account and sync status, then compare your rank, token usage, and tier over **1 day, 7 days, and 30 days**. Each flag shows your rank in the same colors as your tier badge.
+- The seven tiers, from highest to lowest, are Challenger, Grandmaster, Master, Diamond, Emerald, Platinum, and Gold.
 - **1 day** calculates live activity BPM from uploads in the last 5 minutes, pairing animated royal characters (rocket, sports car, sprinting, panting, flatline) with tier-colored live ECG heartbeat waves.
 - **7 days** draws tier-colored glowing curves with a light sweep and pulsing tip; **30 days** displays a tier-colored animated dot-matrix equalizer.
 - **Speed** compares each account’s best average generation speed, marks the top three with `S` tier badges, and shows the model, Harness icon, and token count.
@@ -82,7 +86,7 @@ Open **TPS Plugin** in Orca’s right sidebar to switch between **Current Data**
 - Once you sign in or enable the leaderboard, the plugin checks the server version. An animated **NEW** ribbon appears beside the sidebar version when a newer release is available. Hover over the ribbon or focus it with Tab to see the latest version number and an update recommendation.
 
 <p align="center">
-  <img src="./assets/readme/en/leaderboard.jpg" width="270" alt="English Leaderboard tab showing royal tier badges, character poses, and live ECG heartbeat waves">
+  <img src="./assets/readme/en/leaderboard.jpg" width="270" alt="Three flags show personal ranks above the usage leaderboard and live ECG waves">
 </p>
 
 ### 3.4 Theme Customization
