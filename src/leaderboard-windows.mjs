@@ -1,11 +1,13 @@
 import { HOUR_MS, RANKING_HOURS, RANKING_REFRESH_MS, SPEED_MIN_DELTA, isUsageTime, leaderboardDay,
-  leaderboardDayStart, TOKENS_LEADERBOARD, validStatsLabel } from './leaderboard_stats.mjs';
+  leaderboardDayStart, TOKENS_LEADERBOARD, validLeaderboardNote, validLeaderboardNoteColor, validStatsLabel } from './leaderboard_stats.mjs';
 
 const dayMs = 24 * HOUR_MS;
 const validUsername = value => typeof value === 'string' && value.length > 0 && value.length <= 39;
 const validTokens = value => Number.isInteger(value) && value >= 0 && value <= 720 * Number.MAX_SAFE_INTEGER;
 const validRows = rows => Array.isArray(rows) && rows.length <= 100 && rows.every((row, index) =>
-  row && validUsername(row.username) && row.rank === index + 1 && isUsageTime(row.submittedAt));
+  row && validUsername(row.username) && row.rank === index + 1 && isUsageTime(row.submittedAt) &&
+  (row.note === undefined || validLeaderboardNote(row.note)) &&
+  (row.noteColor === undefined || (row.note !== undefined && validLeaderboardNoteColor(row.noteColor))));
 const unavailable = reply => ['not_found', 'login_required', 'server_update_required'].includes(reply.code)
   ? 'server_update_required' : 'unavailable';
 
@@ -43,7 +45,17 @@ function normalizeUsageBoards(boards) {
   return normalized;
 }
 
-function validSnapshot({ cutoffAt, nextAt, boards, refreshAt, mode } = {}, expectedMode = 'hourly') {
+function stripSnapshotNotes(snapshot) {
+  const { notesEnabled: _ignored, ...rest } = snapshot;
+  const boards = Object.fromEntries(Object.entries(snapshot.boards).map(([key, board]) => [
+    key,
+    { ...board, rows: board.rows.map(({ note: _note, noteColor: _noteColor, ...row }) => row) }
+  ]));
+  return { ...rest, boards };
+}
+
+function validSnapshot({ cutoffAt, nextAt, boards, refreshAt, mode, notesEnabled } = {}, expectedMode = 'hourly') {
+  if (notesEnabled !== undefined && typeof notesEnabled !== 'boolean') return false;
   if (expectedMode === 'calendar' ? mode !== 'calendar' : (mode !== undefined && mode !== 'hourly')) return false;
   if (!isUsageTime(cutoffAt)) return false;
   const midnight = mode === 'calendar' && isUsageTime(cutoffAt + 8 * HOUR_MS)
@@ -70,7 +82,8 @@ export function createWindowViews({ origin, request, now, panels, scope = () => 
   const cacheScope = calendar ? () => `calendar/${scope()}` : scope;
   let current, currentScope, pending;
   const view = (snapshot, hours) => ({ ...snapshot.boards[hours], cutoffAt: snapshot.cutoffAt, nextAt: snapshot.nextAt,
-    boards: snapshot.boards, updatedAt: snapshot.updatedAt, refreshAt: snapshot.refreshAt });
+    boards: snapshot.boards, updatedAt: snapshot.updatedAt, refreshAt: snapshot.refreshAt,
+    ...(typeof snapshot.notesEnabled === 'boolean' ? { notesEnabled: snapshot.notesEnabled } : {}) });
   function clear() { current = currentScope = undefined; }
   function known(key) {
     return Object.values(current?.boards ?? {}).some(board => board.rows.some(row => row.username.toLowerCase() === key));
@@ -101,11 +114,12 @@ export function createWindowViews({ origin, request, now, panels, scope = () => 
     const boards = normalizeUsageBoards(reply.boards);
     const clockOffset = isUsageTime(reply.serverTime) ? reply.serverTime - updatedAt : 0;
     const snapshot = { origin, cutoffAt, nextAt, boards: { ...boards, 0: { ...boards[0], clockOffset } }, updatedAt,
+      ...(typeof reply.notesEnabled === 'boolean' ? { notesEnabled: reply.notesEnabled } : {}),
       ...(calendar ? { mode } : {}),
       ...(isUsageTime(reply.refreshAt) ? { refreshAt: Math.max(updatedAt + 1000, reply.refreshAt - clockOffset) } : {}) };
     current = snapshot;
     currentScope = requestedScope;
-    await Promise.resolve().then(() => panels?.publishPanel('leaderboard', requestedScope, snapshot, updatedAt)).catch(() => {});
+    await Promise.resolve().then(() => panels?.publishPanel('leaderboard', requestedScope, stripSnapshotNotes(snapshot), updatedAt)).catch(() => {});
     return snapshot;
   }
 

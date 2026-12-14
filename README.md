@@ -22,11 +22,11 @@
 
 TPS Plugin shows token usage and generation speed for each AI request in the Orca sidebar. To measure one coding task, reset the channel stats before you start and check the total when you finish.
 
-Compare models by usage or speed, explore a 365-day activity star map, customize the panel, or join the leaderboard with GitHub. The plugin supports local and remote workspaces and remembers which of the 17 interface languages you selected.
+Compare models by usage or speed in **Personal Stats** and explore a 365-day activity star map. Sign in with GitHub to leave a note on your leaderboard card. The plugin supports local and remote workspaces and offers 17 interface languages.
 
 ## 2. Interface overview
 
-Open **TPS Plugin** in Orca’s right sidebar and use the tabs to switch views. These previews show **v1.7.0** with sample data.
+Open **TPS Plugin** in Orca’s right sidebar and use the tabs to switch views. All three views adapt to the sidebar’s width and height. These demos show the compact layout in **v1.7.1** with sample data.
 
 <table>
   <tr>
@@ -35,17 +35,17 @@ Open **TPS Plugin** in Orca’s right sidebar and use the tabs to switch views. 
       <sub><b>Current Data</b></sub>
     </td>
     <td width="33%" align="center" valign="top">
-      <a href="./assets/readme/en/personal-stats.gif"><img src="./assets/readme/en/personal-stats.gif" width="100%" alt="New usage is highlighted, then the model list switches from usage to speed"></a><br>
+      <a href="./assets/readme/en/personal-stats.gif"><img src="./assets/readme/en/personal-stats.gif" width="100%" alt="Switch between usage and speed rankings, collapse the activity star map to see more models, then reopen it"></a><br>
       <sub><b>Personal Stats</b></sub>
     </td>
     <td width="33%" align="center" valign="top">
-      <a href="./assets/readme/en/leaderboard.gif"><img src="./assets/readme/en/leaderboard.gif" width="100%" alt="Three tier flags above the daily heartbeat, 7-day curves, and 30-day activity charts"></a><br>
+      <a href="./assets/readme/en/leaderboard.gif"><img src="./assets/readme/en/leaderboard.gif" width="100%" alt="Open the note editor, add a rocket emoji, choose a three-color gradient and post the note to your ranking card"></a><br>
       <sub><b>Leader<wbr>board</b></sub>
     </td>
   </tr>
 </table>
 
-*Click any screenshot in the feature descriptions to open the full-size image.*
+*Click a demo to enlarge it or a screenshot below to open the full-size image.*
 
 ## 3. Features
 
@@ -56,7 +56,7 @@ Open **TPS Plugin** in Orca’s right sidebar and use the tabs to switch views. 
 1. Before you start, click **Reset** beside **Last 100**. All five metrics return to zero and earlier request cards disappear.
 2. Finish the task in the same channel, then check the total at the top left. Hover over it for the exact count.
 
-In this example, five requests used about **115.8 K** tokens, including input, output, cache reads, and cache writes.
+In this example, five requests used about **115.8 K** tokens, including input, output, cache reads, and cache writes. In Compact mode the summary and request cards share the same margins so you can scan the list more easily.
 
 <p align="center">
   <a href="./assets/readme/en/current-data.png"><img src="./assets/readme/en/current-data.webp" width="270" alt="Reset button and channel totals for five requests using 115.8 K tokens in 1 minute 12 seconds"></a>
@@ -73,7 +73,7 @@ After a reset, the summary includes **up to 100 of the channel’s most recent r
 
 - **Time range** — Switch between calendar days and rolling hours. Compare token and request totals over 1, 7, 30, or 365 days. Select today or the last 24 hours to see the fastest single request.
 - **Model data** — The colored bar shows each model’s share of usage. Click the cube to sort by usage or the lightning bolt to sort by average speed. Highlights show how much each total increased.
-- **Activity star map** — Each star represents one day. Hover over it to see the date, token usage, and request count.
+- **Activity star map** — Each star represents one day. Hover over it to see the date, token usage, and request count. Click the heading to collapse the map for more model rows or to expand it again.
 - **SSH data sync** — Turn on the switch at the top right to collect usage and sync database replicas with connected SSH hosts. It defaults to off and requires passwordless SSH keys.
 
 <p align="center">
@@ -90,14 +90,24 @@ Turn on **Rankings** to view the boards. Sign in with GitHub and confirm in your
 - **Speed** ranks each account by its best average generation speed and shows the model, tool, and token count. The top three earn an `S` badge.
 - **Updates** — Once you sign in or enable rankings, the plugin checks the server version. If the server has a newer version, a **NEW** flag appears beside the version number. Hover over it or focus it with Tab to see the latest version and update advice.
 
+**Post a note on your ranking card**
+
+1. When the server allows notes, sign in to use the editor below your profile. In Compact mode, click the speech bubble beside your account to open it.
+2. Write up to 40 visible characters within 256 bytes. You can add emoji and choose a three-color gradient. Some combined emoji use several bytes per character.
+3. Click **Post**. The server keeps only your latest note. It appears publicly on the usage and speed boards where you rank. To remove it, clear the input and post again.
+
+If an administrator turns off notes, everyone’s notes are hidden.
+
 <p align="center">
-  <a href="./assets/readme/en/leaderboard.png"><img src="./assets/readme/en/leaderboard.webp" width="270" alt="Three flags show the sample account’s daily, weekly, and 30-day ranks above the daily usage board"></a>
+  <a href="./assets/readme/en/leaderboard.png"><img src="./assets/readme/en/leaderboard.webp" width="270" alt="The sample account ranks second, third and first over 1, 7 and 30 days. Two daily ranking cards show gradient notes."></a>
 </p>
 
 ### 3.4 Theme Customization
 
-Click the palette at the top right to open **Theme** and preview changes as you make them. The example pairs a starry background with navy cards at 64% opacity.
+Click the palette at the top right to open **Theme** and preview changes as you make them. On a 1080p display or in a narrow sidebar, try **Compact** or select **Custom** and set **Panel zoom** to 90%.
 
+- **Settings opacity** defaults to 50%. The first slider adjusts the Theme dialog background from fully transparent (0%) to opaque (100%). The plugin saves the setting when you release the slider. Card opacity stays unchanged.
+- **Display density** — Auto adapts all three tabs to the sidebar’s width and height. Choose Comfortable, Standard, or Compact to keep a fixed layout, or select Custom for 70–120% zoom. The plugin remembers your choice and zoom level on this device. The Theme dialog stays at its original size so you can always switch back to Auto.
 - **Background** — Choose an SVG, JPG, PNG, WebP, or GIF up to 2 MB. Drag to reposition, zoom, or reset the image.
 - **Colors** — Set the text, selection, icon, and card colors independently. Adjust card opacity from 0% to 100% or restore the defaults.
 - **Motion** — Adjust the share of twinkling stars (0–100%), their speed (0–2×), and the interval between tool icon animations (0–10 seconds). Set the interval to zero to turn off icon motion.
@@ -105,12 +115,12 @@ Click the palette at the top right to open **Theme** and preview changes as you 
 <table>
   <tr>
     <td width="50%" align="center" valign="top">
-      <a href="./assets/readme/en/theme-settings.png"><img src="./assets/readme/en/theme-settings.webp" width="270" alt="Theme controls for the background, colors, cards, star map, and icon motion"></a><br>
+      <a href="./assets/readme/en/theme-settings.png"><img src="./assets/readme/en/theme-settings.webp" width="270" alt="Theme dialog with settings opacity at 50% and custom panel zoom at 90%"></a><br>
       <sub><b>Theme settings panel</b></sub>
     </td>
     <td width="50%" align="center" valign="top">
       <a href="./assets/readme/en/theme-preview.png"><img src="./assets/readme/en/theme-preview.webp" width="270" alt="Current Data with a starry background, cyan accent, and translucent navy cards"></a><br>
-      <sub><b>Custom background &amp; translucent cards</b></sub>
+      <sub><b>Starry background and navy cards at 64% opacity</b></sub>
     </td>
   </tr>
 </table>
@@ -132,7 +142,8 @@ Click the palette at the top right to open **Theme** and preview changes as you 
 - Each remote replica uses `sync/replicas/<primaryId>.db` so different sources cannot overwrite each other. Sync supports compressed batches, incremental updates, resumable transfers, interrupted rebuilds and optional `replicaHosts` filtering. Turning it off immediately closes all SSH collectors.
 - A computer running an older version may recreate a replica in the old directory. The plugin keeps that replica while the new copy is incomplete or behind. Once the sender upgrades and sync catches up, the next startup can verify and remove the old copy.
 - The optional leaderboard uses `https://itps8.com` by default. You can view rankings without signing in. Signing in enables usage uploads. When signed out with rankings off, the plugin skips both ranking downloads and version checks. Remote SSH hosts never contact the leaderboard or receive your sign-in token. See the [server guide](./server/README.md).
-- Signed-in devices send request timestamps, token counts, generation speeds, model and tool names, the reporting time zone, and a device ID. Prompts, code, file paths, and raw transcripts stay off the leaderboard. The server calculates rankings in memory and keeps only GitHub account IDs, usernames, sign-in sessions, and ban states in `leaderboard.bin`.
+- Signed-in devices send request timestamps, token counts, generation speeds, model and tool names, the reporting time zone, and a device ID. Prompts, code, file paths, and raw transcripts stay off the leaderboard. The server calculates rankings in memory and keeps GitHub account IDs, usernames, sign-in sessions and ban states in `leaderboard.bin`.
+- The plugin sends your note and color only when you click **Post** or press Enter. The server stores notes and the global switch in `notes.json`. Starting with v1.7.1, the plugin removes notes and colors before writing rankings to the local cache.
 - For manual cleanup, **Remove Local TPS Data** deletes the current local data directory, plugin storage and saved leaderboard tokens. **Remove TPS Data from SSH Hosts** turns off SSH sync and clears the default data directory on connected hosts.
 
 ## 6. Installation
@@ -147,5 +158,15 @@ Click the palette at the top right to open **Theme** and preview changes as you 
 - **Orca plugin directory** — Open **Settings → Plugins**, search for **TPS** by **jecyxyf**, and review the permissions when installing. [View the listing](https://api.onorca.dev/plugins/jecyxyf/orca-tps-plugin)
 - **GitHub** — Open the [latest release](https://github.com/jecyxyf/Orca-TPS-Plugin/releases/latest), download **Source code (zip)** under **Assets**, and extract it. In Orca, open **Settings → Plugins → Development folders…**, add the folder containing `orca-plugin.json`, and enable the plugin. The released version may differ from the preview above.
 - **First use** — Open **TPS Plugin** in the right sidebar. If you need remote usage, turn on **SSH data sync** in **Personal Stats**. To limit replica sync to specific hosts, enter their names or SSH IDs in **Token database replica hosts**, separated by commas.
+
+## 7. Version history
+
+### 🆕 v1.7.1
+
+- **Adaptive layout** — All three views adjust to the sidebar’s width and height.
+- **Display density** — Choose Comfortable, Standard or Compact, or set a custom zoom level from 70% to 120%.
+- **Settings opacity** — Adjust the Theme dialog background from 0% to 100% opacity. The default is 50%.
+- **Collapsible activity star map** — Click the map heading to collapse it and see more models.
+- **Leaderboard notes** — Add emoji and a three-color gradient. The server keeps only your latest note and shows it on the boards where you rank.
 
 [MIT License](./LICENSE) · [Third-party notices](./THIRD_PARTY_NOTICES.md)
