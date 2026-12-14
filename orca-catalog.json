@@ -17,6 +17,99 @@
       ],
       "releases": [
         {
+          "version": "1.7.2",
+          "commit": "05c413076e51d85ce7730a840959384b3fe3b06f",
+          "contentHash": "4707123010955990e9a1c3c44b718232ccdf2991ec36c534fe462a64a9283ef7",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.260",
+          "name": "TPS Plugin",
+          "license": "MIT",
+          "repository": "https://github.com/jecyxyf/Orca-TPS-Plugin",
+          "homepage": "https://github.com/jecyxyf/Orca-TPS-Plugin#readme",
+          "updatedAt": "2026-12-14",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "TPS Plugin"
+            },
+            {
+              "kind": "commands",
+              "name": "Refresh TPS Data"
+            },
+            {
+              "kind": "commands",
+              "name": "Remove TPS Data from SSH Hosts"
+            },
+            {
+              "kind": "commands",
+              "name": "Remove Local TPS Data"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "workspace:read",
+            "agent:read",
+            "secrets:own",
+            "settings:own"
+          ],
+          "images": {
+            "icon": {
+              "path": "assets/1.6.3/icon.png",
+              "alt": "TPS Plugin",
+              "sha256": "1472b8516e267e29fa651aa50c600eb1f7739610463137237cbd9f147abac353",
+              "width": 128,
+              "height": 128
+            },
+            "cover": {
+              "path": "assets/1.7.2/cover.jpg",
+              "alt": "TPS Plugin v1.7.2 in Compact mode with request cards, model statistics and leaderboard notes",
+              "sha256": "8dbf171afdbf9d9017f87a10d1bf9bc64432808232cd3de2df31a63aa1d48caa",
+              "width": 800,
+              "height": 500
+            },
+            "screenshots": [
+              {
+                "path": "assets/1.7.2/current-data.jpg",
+                "alt": "Current Data shows five requests using 115.8 K tokens and the Reset button for the active channel",
+                "sha256": "8c2f0df9dd420c9d5571477dfd45dc946e47407477a8005fc78860d405dea2c4",
+                "width": 1280,
+                "height": 800
+              },
+              {
+                "path": "assets/1.7.2/personal-stats.jpg",
+                "alt": "Personal Stats shows models sorted by token use above a collapsible 365-day activity star map",
+                "sha256": "a5af1da45f4f67aeecd34e10295289c7df2209a088fb6e51c4da6297c6da4407",
+                "width": 1280,
+                "height": 800
+              },
+              {
+                "path": "assets/1.7.2/leaderboard.jpg",
+                "alt": "Flags show the sample account’s 1-day, 7-day and 30-day ranks above two cards with gradient notes and emoji",
+                "sha256": "d50a7e043e042b792b89186b42c16781debd18291c6740ac26679171e2c10467",
+                "width": 1280,
+                "height": 800
+              }
+            ]
+          },
+          "changelog": "Smaller download with the same screenshot dimensions. Includes adaptive sidebar layouts, 70% to 120% zoom, theme dialog opacity, a collapsible activity star map, and leaderboard notes with emoji and three-color gradients."
+        },
+        {
           "version": "1.7.1",
           "commit": "40c5da8f4cfcae8d7690dd7703fa36a14605f47d",
           "contentHash": "a916b3f1c149b6559943c88c684aa2088fe45ed9d7347d55b55c7b127a70b1b2",
