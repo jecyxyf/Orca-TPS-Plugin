@@ -1,16 +1,19 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
   chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  rmSync, unlinkSync, writeFileSync
+  renameSync, rmSync, unlinkSync, writeFileSync
 } from 'node:fs';
 import path from 'node:path';
+import { Worker, parentPort, workerData } from 'node:worker_threads';
 import {
-  adoptLocalPrimaryId, cleanupLegacyManager, openPluginDatabase, pluginDatabasePath,
-  readRemoteDeviceCache, replicaDatabasePath, syncPeersPath, syncStatePath
+  addBucket, adoptLocalPrimaryId, cleanupLegacyManager, openPluginDatabase, pluginDatabasePath,
+  readRemoteDeviceCache, replicaDatabasePath, serializedMerge, syncPeersPath, syncStatePath
 } from './database.mjs';
 import { legacyLocalUsageDatabasePath, storageRoots } from './harnesses.mjs';
-import { validInstallationId } from './leaderboard_stats.mjs';
-import { openReadonlyDatabase, sealSnapshot, snapshotDatabase } from './sqlite.mjs';
+import { USAGE_COUNTER, validInstallationId } from './leaderboard_stats.mjs';
+import { calendarFor } from './personal_stats.mjs';
+import { openReadonlyDatabase, openWalDatabase, sealSnapshot, snapshotDatabase } from './sqlite.mjs';
 
 const stat = file => lstatSync(file, { bigint: true, throwIfNoEntry: false });
 const regular = file => stat(file)?.isFile() === true;
@@ -46,9 +49,9 @@ function fingerprint(file) {
   return main + '/' + (stat(wal)?.size ? stamp(wal) : '');
 }
 
-function read(file, fn) {
+function read(file, fn, busyMs = 250) {
   if (!regular(file)) throw new Error('Database unavailable');
-  const db = openReadonlyDatabase(file, 250);
+  const db = openReadonlyDatabase(file, busyMs);
   try { return fn(db); }
   finally { db.close(); }
 }
@@ -115,10 +118,11 @@ async function copyDatabase(entry) {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-function validateIdentity(entry, db) {
+function validateIdentity(entry, deviceGuid, owner) {
   if (entry.type === 'manager') {
-    if (entry.guid && entry.guid !== db.deviceGuid) throw new Error('Different manager device');
-  } else if (entry.primary !== db.setting('primaryId') || entry.guid !== db.deviceGuid) {
+    if (entry.guid && entry.guid !== deviceGuid) throw new Error('Different manager device');
+    entry.guid = deviceGuid;
+  } else if (entry.primary !== owner || entry.guid !== deviceGuid) {
     throw new Error('Different primary database');
   }
 }
@@ -127,18 +131,23 @@ function includesCounters(value, before) {
   if (!value) return false;
   const after = JSON.parse(value);
   if (!Array.isArray(before) || !Array.isArray(after) || before.length !== after.length) return false;
-  return before.every((count, i) => Number.isFinite(count) && Number.isFinite(after[i]) &&
-    (after[0] > before[0] ? after[i] >= count : after[i] === count));
+  return before.every((count, i) => {
+    if (!Number.isFinite(count) || !Number.isFinite(after[i])) return false;
+    // Re-batching can change the order of floating point speed additions. Counts
+    // and tokens still have to match exactly unless live requests were added.
+    const tolerance = i === USAGE_COUNTER.speedSum ? Math.abs(count) * 1e-10 : 0;
+    return after[0] > before[0] ? after[i] + tolerance >= count : Math.abs(after[i] - count) <= tolerance;
+  });
 }
 
 // In a split (v3) store daily.db can be behind its pending journal. Verify the
 // committed totals including those deltas, even if an earlier import already ran.
-function checkSplitTotals(old, prefix) {
+function splitTotals(old) {
   const state = old.prepare('SELECT value FROM daily.settings WHERE key=?');
   const applied = Number(state.get('applied')?.value);
   const latest = old.prepare("SELECT seq FROM main.sqlite_sequence WHERE name='pending'").get()?.seq ?? 0;
   if (state.get('generation')?.value !== setting(old, 'generation') ||
-      !Number.isSafeInteger(applied) || applied < 0 || applied > latest) return false;
+      !Number.isSafeInteger(applied) || applied < 0 || applied > latest) throw new Error('Invalid daily journal');
   const totals = new Map();
   for (const row of old.prepare('SELECT kind,day,at,project,provider,model,counters FROM daily.buckets').iterate()) {
     totals.set(JSON.stringify([row.kind, row.day, row.at, row.project, row.provider, row.model]), JSON.parse(row.counters));
@@ -149,8 +158,12 @@ function checkSplitTotals(old, prefix) {
       totals.set(key, values.map((v, i) => v + delta[i]));
     }
   }
+  return totals;
+}
+
+function checkSplitTotals(old, prefix) {
   const find = old.prepare('SELECT counters FROM newer.buckets WHERE kind=? AND day=? AND at=? AND project=? AND provider=? AND model=?');
-  for (const [key, expected] of totals) {
+  for (const [key, expected] of splitTotals(old)) {
     const fields = JSON.parse(key);
     fields[3] = prefix + fields[3];
     if (expected[0] > 0 && !includesCounters(find.get(...fields)?.counters, expected)) return false;
@@ -158,11 +171,164 @@ function checkSplitTotals(old, prefix) {
   return true;
 }
 
+// Keep at most one batch outstanding. Reading/verification never blocks Orca's event
+// loop and the reader cannot build a queue ahead of scans or interactive requests.
+async function runMigration(db, paths, { signal, log = () => {} } = {}) {
+  signal?.throwIfAborted();
+  const generation = db.ensureCurrent();
+  const identity = { deviceGuid: db.deviceGuid, owner: db.setting('primaryId') };
+  const reader = new Worker(new URL(import.meta.url), {
+    workerData: { tpsMigration: { ...paths, identity } }, execArgv: []
+  });
+  const restore = db.deferHistoryCheckpoints();
+  const stop = () => { void reader.terminate(); };
+  signal?.addEventListener('abort', stop, { once: true });
+  let failure;
+  reader.on('message', batch => {
+    if (signal?.aborted) return;
+    if (batch.warning) return log(batch.warning);
+    void serializedMerge(db, () => {
+      signal?.throwIfAborted();
+      db.ensureCurrent(generation);
+      if (batch.kind === 'archive') db.retainArchive(batch.packet, batch.relays);
+      else db.mergeHistoryBatch(batch, generation);
+      reader.postMessage(true);
+    }).catch(error => { failure = error; stop(); });
+  });
+  try {
+    const [code] = await once(reader, 'exit');
+    signal?.throwIfAborted();
+    if (failure) throw failure;
+    if (code !== 0) throw new Error('History reader stopped before completion');
+  } finally {
+    signal?.removeEventListener('abort', stop);
+    restore();
+  }
+}
+
+async function sendBatch(batch) {
+  parentPort.postMessage(batch);
+  await once(parentPort, 'message');
+}
+
+const BATCH_LIMIT = 128;
+
+async function streamHistory(entry) {
+  const old = openReadonlyDatabase(entry.file);
+  let checkpoint;
+  try {
+    if (!regular(entry.target)) throw new Error('Migration target unavailable');
+    checkpoint = openWalDatabase(entry.target, 0);
+    let batches = 0;
+    old.prepare('ATTACH DATABASE ? AS newer').run(entry.target);
+    if (entry.daily) old.prepare('ATTACH DATABASE ? AS daily').run(entry.daily);
+    const manager = entry.type === 'manager';
+    const sources = manager ? { [entry.guid]: { platform: process.platform, timeZone: setting(old, 'timeZone') } }
+      : setting(old, 'sources') ?? {};
+    const synced = setting(old, 'syncedDevices') ?? [];
+    for (const id of setting(old, 'archivedDevices') ?? []) {
+      if (!validInstallationId(id) || setting(old, 'imported:' + id)) continue;
+      const packet = setting(old, 'archive:' + id);
+      const relays = new Map(Object.entries(setting(old, 'archiveRelays:' + id) ?? {}));
+      if (packet) await sendBatch({ kind: 'archive', packet, relays });
+    }
+    const compact = old.prepare("SELECT type FROM sqlite_schema WHERE name='details'").get().type === 'view';
+    const table = compact ? 'request_rows' : 'details';
+    const day = compact ? 'detail_day' : 'day';
+    for (const [guid, source] of Object.entries(sources)) {
+      if (!validInstallationId(guid)) continue;
+      const metadata = {
+        ...source, direct: !synced.includes(guid),
+        publishedAt: setting(old, manager ? 'lastPublishedAt' : 'published:' + guid),
+        accountId: setting(old, manager ? 'githubAccountId' : 'account:' + guid)
+      };
+      const prefix = manager ? guid + '\x1f' : '';
+      const range = manager ? ['', '\u{10ffff}'] : [guid + '\x1f', guid + '\x20'];
+      const send = async (kind, rows) => {
+        await sendBatch({ kind, guid, metadata, rows });
+        if (++batches % 16 === 0) checkpoint.exec('PRAGMA wal_checkpoint(PASSIVE)');
+      };
+      // Keyset reads end each SQLite statement before yielding, so a live WAL
+      // checkpoint is never held back by the entire import. Committed IDs are
+      // the resume point even when the previous process was killed mid-batch.
+      async function stream(kind, sql, tuple, byRowId = false) {
+        const query = old.prepare(sql);
+        let cursor = byRowId ? 0 : range[0];
+        const bounds = byRowId ? range : [range[1]];
+        for (;;) {
+          const rows = query.all(cursor, ...bounds, prefix, BATCH_LIMIT);
+          if (!rows.length) break;
+          await send(kind, rows.map(tuple));
+          cursor = rows.at(-1).cursor ?? rows.at(-1).id;
+          if (rows.length < BATCH_LIMIT) break;
+        }
+      }
+      // Physical order keeps adjacent turns of the same session together. Sorting
+      // random request IDs dirties most time and channel index pages on every batch.
+      await stream('details', `SELECT rowid AS cursor, id, ${day} AS day, at, record FROM main.${table} o
+        WHERE rowid>? AND +id>=? AND +id<? AND ${day} IS NOT NULL AND
+          NOT EXISTS (SELECT 1 FROM newer.details n WHERE n.id=(? || o.id)) ORDER BY rowid LIMIT ?`,
+        row => [prefix + row.id, row.day, row.at, row.record], true);
+      await stream('markers', 'SELECT id, day FROM main.seen o WHERE id>? AND id<? AND ' +
+        'NOT EXISTS (SELECT 1 FROM newer.seen n WHERE n.id=(? || o.id)) ORDER BY id LIMIT ?',
+        row => [prefix + row.id, row.day]);
+      await streamTotals(old, entry, guid, metadata, prefix, range, send);
+      if (entry.version !== 4) await stream('cursors',
+        'SELECT source AS id, stamp, scanned_at FROM main.scan_progress o WHERE source>? AND source<? AND ' +
+        'NOT EXISTS (SELECT 1 FROM newer.scan_progress n WHERE n.source=(? || o.source)) ORDER BY source LIMIT ?',
+        row => [prefix + row.id, row.stamp, row.scanned_at]);
+      await send('metadata');
+    }
+    checkpoint.exec('PRAGMA wal_checkpoint(PASSIVE)');
+  } finally { old.close(); checkpoint?.close(); }
+}
+
+// Detailed requests already updated both rollups. Only days with expired details
+// need the old totals. Include live requests absent from the source, and never
+// overwrite a counter that changed between this read and the foreground commit.
+async function streamTotals(old, entry, guid, metadata, prefix, range, send) {
+  const days = new Set(old.prepare("SELECT DISTINCT day FROM main.seen s WHERE id>=? AND id<? AND day NOT LIKE '%~' " +
+    'AND NOT EXISTS (SELECT 1 FROM main.details d WHERE d.id=s.id)').all(...range).map(row => row.day));
+  if (!days.size) return;
+  const live = [guid + '\x1f', guid + '\x20'];
+  const extra = old.prepare("SELECT d.record FROM newer.seen n LEFT JOIN newer.details d ON n.id=d.id " +
+    "WHERE n.day=? AND n.id>=? AND n.id<? AND NOT EXISTS (SELECT 1 FROM main.seen o WHERE o.id=substr(n.id,?))");
+  const current = old.prepare('SELECT counters FROM newer.buckets WHERE kind=? AND day=? AND at=? AND project=? AND provider=? AND model=?');
+  const calendar = calendarFor(metadata.timeZone || undefined);
+  const daily = entry.daily && splitTotals(old);
+  const totals = !daily && old.prepare('SELECT kind,day,at,project,provider,model,counters FROM main.buckets ' +
+    'WHERE kind IN (0,1) AND day=? AND project>=? AND project<?');
+  let batch = [];
+  for (const day of days) {
+    const additional = new Map();
+    for (const row of extra.iterate(day, ...live, prefix.length + 1)) {
+      if (!row.record) throw new Error('Cannot combine two partial historical days');
+      addBucket(additional, calendar, JSON.parse(row.record), 1, live[0]);
+    }
+    const rows = daily ? [...daily].map(([key, values]) => [...JSON.parse(key), JSON.stringify(values)])
+      .filter(row => row[1] === day) : totals.all(day, ...range).map(row => Object.values(row));
+    for (const row of rows) {
+      row[3] = prefix + row[3];
+      const dims = row.slice(0, 6);
+      const delta = additional.get(JSON.stringify(dims))?.counters;
+      const counts = JSON.parse(row[6]);
+      if (delta) row[6] = JSON.stringify(counts.map((n, i) => n + delta[i]));
+      const before = current.get(...dims)?.counters ?? null;
+      if (before === row[6] || !counts[0]) continue;
+      if (before && !includesCounters(row[6], JSON.parse(before))) throw new Error('Conflicting historical totals');
+      batch.push([row, before]);
+      if (batch.length === BATCH_LIMIT) { await send('totals', batch); batch = []; }
+    }
+  }
+  if (batch.length) await send('totals', batch);
+}
+
 // The old manager used unscoped keys. New primary files already contain the device prefix.
 function covered(entry, target) {
   const prefix = entry.type === 'manager' ? entry.guid + '\x1f' : '';
   return read(entry.file, old => {
     old.prepare('ATTACH DATABASE ? AS newer').run(target);
+    old.exec('BEGIN');
     // An SSH host can also store a primary written by a different installation.
     // Only an unchanged copy can stand in for that installation's private state.
     if (entry.readOnly && entry.type === 'primary') {
@@ -235,7 +401,7 @@ function fillGaps(entry, db, target) {
   });
 }
 
-function verifyCache(entry, deviceGuid, primary) {
+function verifyCache(entry, deviceGuid, primary, discardSnapshots = false) {
   return read(entry.file, old => {
     if (entry.guid && entry.guid !== deviceGuid) return false;
     // The oldest caches also held a copy of usage records. Never discard an unverified
@@ -257,6 +423,8 @@ function verifyCache(entry, deviceGuid, primary) {
           "OR json_extract(d.record,'$.cacheReadTokens') IS NOT o.cache_read_tokens " +
           "OR json_extract(d.record,'$.cacheCreationTokens') IS NOT o.cache_write_tokens LIMIT 1").get()) return false;
     }
+    // Local panels are populated from the live database, never from the old snapshot.
+    if (discardSnapshots) return true;
     old.prepare('ATTACH DATABASE ? AS newer').run(entry.target);
     return !old.prepare("SELECT 1 FROM main.panel_cache o LEFT JOIN newer.panel_cache n USING(panel) " +
       "WHERE o.panel IN ('current-data','leaderboard') AND (n.current_at IS NULL OR n.current_at<o.current_at " +
@@ -276,9 +444,12 @@ function prepareRemoval(file, signature) {
   if (!after?.isFile() || after.ino !== before.ino || after.dev !== before.dev ||
       after.nlink !== 1n || sidecars.some(s => exists(file + s))) throw new Error('Source still in use');
   const sealed = fingerprint(file);
-  return () => {
+  return destination => {
     if (fingerprint(file) !== sealed || sidecars.some(s => exists(file + s))) throw new Error('Source reopened');
-    unlinkSync(file);
+    if (destination) {
+      if (exists(destination) || sidecars.some(s => exists(destination + s))) throw new Error('Migration source already exists');
+      renameSync(file, destination);
+    } else unlinkSync(file);
   };
 }
 
@@ -298,16 +469,78 @@ function copyMetadata(file, target, validate, pending) {
   }
 }
 
+const pendingPrimary = root => pluginDatabasePath(root) + '.migrating';
+const managerFiles = root => [path.join(root, 'database', 'tpslugin.db'), path.join(root, 'tpslugin.db')];
+
+// During activation only look up the identity needed to open the live store. In particular,
+// don't scan tables, run integrity_check or wait for a lock on an old database here.
+export function localStorageMigration(root, {
+  owner, previous = root === storageRoots().root ? storageRoots().previous : null,
+  legacyCache = previous ? legacyLocalUsageDatabasePath() : null
+} = {}) {
+  if (!plainPath(root)) return null;
+  if (previous && (path.resolve(previous) === path.resolve(root) || !plainPath(previous))) previous = null;
+  const primary = pluginDatabasePath(root);
+  const pending = pendingPrimary(root);
+  // A timed-out 1.7.0 upgrade may already have placed the old three-table store at
+  // the live path. Move that file once, without copying, so startup creates empty views.
+  if (regular(primary)) {
+    const legacy = read(primary, db => {
+      if (db.prepare("SELECT type FROM sqlite_schema WHERE name='seen'").get()?.type !== 'table') return false;
+      const id = setting(db, 'primaryId');
+      return setting(db, 'version') === 5 && validInstallationId(id) && (!validInstallationId(owner) || id === owner)
+        && validInstallationId(setting(db, 'deviceGuid')) && !setting(db, 'syncCursor');
+    }, 0);
+    if (legacy) prepareRemoval(primary, fingerprint(primary))(pending);
+  }
+  const candidates = [pending, ...(previous ? [pluginDatabasePath(previous), ...managerFiles(previous)] : []),
+    ...managerFiles(root)];
+  const oldFiles = previous && ['device-guid', 'panel-cache.sqlite', 'sync/replicas', 'sync/sync-peers.json',
+    'sync/sync-state.json', 'remote_device'].some(file => exists(path.join(previous, file)));
+  if (!candidates.some(regular) && !(legacyCache && regular(legacyCache)) && !oldFiles) return null;
+  let deviceGuid, timeZone, sourceZone, primaryId;
+  for (const dir of [root, previous]) {
+    if (!dir) continue;
+    const file = path.join(dir, 'device-guid');
+    if (!regular(file)) continue;
+    try {
+      const saved = readFileSync(file, 'utf8').trim();
+      if (validInstallationId(saved)) { deviceGuid = saved; break; }
+    } catch { /* The primary also records this identity. */ }
+  }
+  for (const file of candidates) {
+    if (!regular(file) || !plainPath(file)) continue;
+    try {
+      read(file, db => {
+        const guid = setting(db, 'deviceGuid');
+        if (!validInstallationId(guid) || (deviceGuid && deviceGuid !== guid)) return;
+        const id = setting(db, 'primaryId');
+        if (id && (setting(db, 'version') !== 5 || !validInstallationId(id) || setting(db, 'syncCursor'))) return;
+        deviceGuid ??= guid;
+        primaryId ??= id;
+        timeZone ??= setting(db, 'timeZone');
+        const zone = setting(db, 'sources')?.[guid]?.timeZone ?? timeZone;
+        if (zone) sourceZone ??= calendarFor(zone).timeZone;
+      }, 0);
+    } catch { /* A locked or unreadable source is handled by the background job. */ }
+    if (primaryId) break;
+  }
+  return {
+    deviceGuid, timeZone, sourceZone, owner: primaryId,
+    run: (db, options) => runMigration(db, { root, previous, legacyCache }, options)
+  };
+}
+
 // One object per activation, never per scan. No writes until the old file has been recognized.
 // Deployment overrides and injected fixture roots are independent of the user's default store.
 export async function prepareStorageMigration(root, {
   previous = root === storageRoots().root ? storageRoots().previous : null,
   legacyCache = previous ? legacyLocalUsageDatabasePath() : null,
-  log = () => {}
+  log = () => {}, local = false
 } = {}) {
-  if (!previous || path.resolve(previous) === path.resolve(root)) return null;
-  if (!exists(previous) && !(legacyCache && regular(legacyCache))) return null;
-  if (!plainPath(previous) || !plainPath(root)) return null;
+  if (!local && (!previous || (!exists(previous) && !(legacyCache && regular(legacyCache))))) return null;
+  if (previous && (path.resolve(previous) === path.resolve(root) || !plainPath(previous))) return null;
+  if (!plainPath(root)) return null;
   const entries = [], metadata = [];
   const primary = pluginDatabasePath(root);
   const cache = path.join(root, 'panel-cache.sqlite');
@@ -330,50 +563,54 @@ export async function prepareStorageMigration(root, {
           entry.dailySignature = fingerprint(entry.daily);
           read(entry.daily, check);
         }
-      } else await copyDatabase(entry);
+      } else if (!local || type === 'replica') await copyDatabase(entry);
       entries.push(entry);
       if (!owner && validInstallationId(info.guid)) deviceGuid ??= info.guid;
     } catch (error) { warn(error); }
   };
 
-  await cleanupLegacyManager(previous).catch(warn);
-  attempt(() => copyMetadata(path.join(previous, 'device-guid'), path.join(root, 'device-guid'),
-    text => validInstallationId(text.trim()), metadata));
   const guidFile = path.join(root, 'device-guid');
+  if (previous) {
+    await cleanupLegacyManager(previous).catch(warn);
+    attempt(() => copyMetadata(path.join(previous, 'device-guid'), guidFile,
+      text => validInstallationId(text.trim()), metadata));
+  }
   attempt(() => {
     const saved = regular(guidFile) && readFileSync(guidFile, 'utf8').trim();
     if (validInstallationId(saved)) deviceGuid = saved;
   });
-  attempt(() => copyMetadata(syncPeersPath(previous), syncPeersPath(root), text => {
-    const data = JSON.parse(text);
-    return data?.version === 1 && data.peers && typeof data.peers === 'object';
-  }, metadata));
-  await add(pluginDatabasePath(previous), primary, 'primary');
-  for (const dir of [path.join(previous, 'database'), previous]) {
-    await add(path.join(dir, 'tpslugin.db'), primary, 'manager');
-  }
-  const replicas = path.join(previous, 'sync', 'replicas');
-  let replicaNames = [];
-  attempt(() => {
-    if (stat(replicas)?.isDirectory() && plainPath(replicas)) replicaNames = readdirSync(replicas);
-  });
-  for (const name of replicaNames) {
-    const owner = name.slice(0, -3);
-    if (name.endsWith('.db') && validInstallationId(owner)) {
-      await add(path.join(replicas, name), replicaDatabasePath(root, owner), 'replica', owner);
-    }
-  }
-  await add(path.join(previous, 'panel-cache.sqlite'), cache, 'cache');
-  if (legacyCache && legacyCache !== cache) await add(legacyCache, cache, 'cache');
-  const oldState = syncStatePath(previous);
-  attempt(() => {
-    if (!regular(oldState)) return;
-    const signature = stamp(oldState);
-    const data = JSON.parse(readFileSync(oldState, 'utf8'));
-    if (data?.version === 1 && data.files) metadata.push(() => {
-      if (regular(syncStatePath(root)) && stamp(oldState) === signature) unlinkSync(oldState);
+  if (local) await add(pendingPrimary(root), primary, 'primary');
+  if (previous) {
+    attempt(() => copyMetadata(syncPeersPath(previous), syncPeersPath(root), text => {
+      const data = JSON.parse(text);
+      return data?.version === 1 && data.peers && typeof data.peers === 'object';
+    }, metadata));
+    await add(pluginDatabasePath(previous), primary, 'primary');
+    for (const file of managerFiles(previous)) await add(file, primary, 'manager');
+    const replicas = path.join(previous, 'sync', 'replicas');
+    let replicaNames = [];
+    attempt(() => {
+      if (stat(replicas)?.isDirectory() && plainPath(replicas)) replicaNames = readdirSync(replicas);
     });
-  });
+    for (const name of replicaNames) {
+      const owner = name.slice(0, -3);
+      if (name.endsWith('.db') && validInstallationId(owner)) {
+        await add(path.join(replicas, name), replicaDatabasePath(root, owner), 'replica', owner);
+      }
+    }
+    await add(path.join(previous, 'panel-cache.sqlite'), cache, 'cache');
+    const oldState = syncStatePath(previous);
+    attempt(() => {
+      if (!regular(oldState)) return;
+      const signature = stamp(oldState);
+      const data = JSON.parse(readFileSync(oldState, 'utf8'));
+      if (data?.version === 1 && data.files) metadata.push(() => {
+        if (regular(syncStatePath(root)) && stamp(oldState) === signature) unlinkSync(oldState);
+      });
+    });
+  }
+  if (local) for (const file of managerFiles(root)) await add(file, primary, 'manager');
+  if (legacyCache && legacyCache !== cache) await add(legacyCache, cache, 'cache');
 
   return {
     deviceGuid,
@@ -381,21 +618,28 @@ export async function prepareStorageMigration(root, {
       if (applied) return;
       applied = true;
       if (db) {
-        const cached = await readRemoteDeviceCache(previous).catch(warn);
-        if (cached) for (const packet of cached.personal.values()) db.retainArchive(packet, cached.relays.get(packet.deviceGuid));
+        const cached = previous && await readRemoteDeviceCache(previous).catch(warn);
+        if (cached) for (const packet of cached.personal.values()) {
+          const relays = cached.relays.get(packet.deviceGuid);
+          if (local) await sendBatch({ kind: 'archive', packet, relays });
+          else db.retainArchive(packet, relays);
+        }
       }
-      for (const entry of entries) attempt(() => {
+      for (const entry of entries) try {
         if (!entry.readOnly && (entry.type === 'primary' || entry.type === 'manager')) {
           if (!db) throw new Error('Local primary unavailable');
-          validateIdentity(entry, db);
-          if (entry.type === 'manager') {
-            entry.guid = db.deviceGuid;
-            if (!db.view(entry.guid)) db.importHistory(entry.guid, entry.file, process.platform, entry.daily, db.generation);
+          validateIdentity(entry, db.deviceGuid, local ? db.owner : db.setting('primaryId'));
+          if (local) {
+            await streamHistory(entry);
+          } else {
+            if (entry.type === 'manager' && !db.view(entry.guid)) {
+              db.importHistory(entry.guid, entry.file, process.platform, entry.daily, db.generation);
+            }
+            if (!entry.copied && !covered(entry, primary)) fillGaps(entry, db, primary);
           }
-          if (!entry.copied && !covered(entry, primary)) fillGaps(entry, db, primary);
         }
         entry.applied = true;
-      });
+      } catch (error) { warn(error); }
     },
     async applyRemote() {
       let db;
@@ -426,16 +670,20 @@ export async function prepareStorageMigration(root, {
         if (!entry.applied) return;
         const { target, type } = entry;
         if (!regular(target) || !plainPath(target)) throw new Error('Migration target unavailable');
+        const live = local && (type === 'primary' || type === 'manager');
         const verified = fingerprint(target);
+        const original = stat(target);
+        let generation;
         if (checked.get(target) !== verified) {
           read(target, check);
           checked.set(target, verified);
         }
         if (type === 'cache') {
-          if (!verifyCache(entry, guid, primary)) throw new Error('Unverified panel cache');
+          if (!verifyCache(entry, guid, primary, local)) throw new Error('Unverified panel cache');
         } else {
           const match = read(target, db => {
             if (setting(db, 'version') !== 5) return false;
+            if (live) generation = setting(db, 'generation');
             if (type === 'replica') {
               const revision = setting(db, 'revision');
               if (setting(db, 'syncCursor') !== null || !Number.isSafeInteger(revision) || revision < entry.revision) {
@@ -458,11 +706,28 @@ export async function prepareStorageMigration(root, {
         // A split manager store needs both files available before either can be removed.
         const remove = prepareRemoval(entry.file, entry.signature);
         const removeDaily = entry.daily && prepareRemoval(entry.daily, entry.dailySignature);
-        if (fingerprint(target) !== verified) throw new Error('Target changed during verification');
+        // covered() verified one consistent SQLite snapshot. Normal writes can
+        // keep advancing its WAL. A reset or replaced database must never pass.
+        if (fingerprint(target) !== verified) {
+          const current = stat(target);
+          if (!live || original.ino !== current.ino || original.dev !== current.dev || !generation ||
+              !read(target, db => setting(db, 'generation') === generation && setting(db, 'deviceGuid') === guid)) {
+            throw new Error('Target changed during verification');
+          }
+        }
         remove();
         removeDaily?.();
       });
       if (!failed) for (const remove of metadata) attempt(remove);
     }
   };
+}
+
+if (workerData?.tpsMigration) {
+  const { root, previous, legacyCache, identity } = workerData.tpsMigration;
+  const migration = await prepareStorageMigration(root, {
+    previous, legacyCache, local: true, log: warning => parentPort.postMessage({ warning })
+  });
+  await migration?.apply(identity);
+  migration?.finish();
 }

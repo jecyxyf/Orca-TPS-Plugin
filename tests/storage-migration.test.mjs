@@ -8,15 +8,18 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import {
   createSchema, openPluginDatabase, pluginDatabasePath, readDeviceGuid,
   refreshSyncStateConfig, replicaDatabasePath, syncPeersPath, syncStatePath
 } from '../src/database.mjs';
 import { localUsageDatabasePath, storageRoots } from '../src/harnesses.mjs';
 import { openLocalUsageDb } from '../src/local-usage-db.mjs';
-import { prepareStorageMigration } from '../src/storage-migration.mjs';
+import { localStorageMigration, prepareStorageMigration } from '../src/storage-migration.mjs';
+import { restoreLegacyRequestStore } from '../src/restore-legacy-database.mjs';
 import { openRemoteCollector } from '../src/collection-transport.mjs';
+import { createPluginCollection } from '../src/plugin-collection.mjs';
 
 function fixture(t) {
   const dir = mkdtempSync(path.join(tmpdir(), 'tps-migration-'));
@@ -118,6 +121,208 @@ test('existing current and old data are combined without duplicates, then the ol
     assert(!existsSync(pluginDatabasePath(f.previous)));
     f.check(db, ['old', 'common', 'new']);
   } finally { db.close(); }
+});
+
+test('local history yields between small commits, permits live writes and resumes without replaying committed IDs', async t => {
+  const f = fixture(t);
+  const ids = Array.from({ length: 1250 }, (_, i) => 'old-' + i);
+  f.create(f.previous, ids).close();
+  const source = pluginDatabasePath(f.previous);
+  const plan = () => localStorageMigration(f.root, f);
+  const migration = plan();
+  assert.equal(migration.owner, f.owner);
+  assert.equal(migration.deviceGuid, f.deviceGuid);
+  assert(!existsSync(pluginDatabasePath(f.root)), 'no snapshot or initial copy');
+  const stop = new AbortController();
+  const first = f.create(f.root, ['live']);
+  let committed;
+  try {
+    f.check(first, ['live']);
+    const write = first.mergeHistoryBatch;
+    first.mergeHistoryBatch = (batch, generation) => {
+      write(batch, generation);
+      if (batch.kind !== 'details') return;
+      committed = batch.rows.length;
+      assert(committed > 0 && committed <= 500);
+      assert.equal(first.view(f.deviceGuid).details().length, committed + 1);
+      f.add(first, ['during', ids.at(-1)]);
+      stop.abort();
+    };
+    await assert.rejects(migration.run(first, { signal: stop.signal }), { name: 'AbortError' });
+    assert(existsSync(source));
+  } finally { first.close(); }
+  const second = f.open(f.root);
+  try {
+    const write = second.mergeHistoryBatch;
+    let resumed = 0;
+    second.mergeHistoryBatch = (batch, generation) => {
+      if (batch.kind === 'details') {
+        assert(batch.rows.length <= 500);
+        resumed += batch.rows.length;
+      }
+      write(batch, generation);
+    };
+    await plan().run(second, { log: msg => f.warnings.push(msg) });
+    assert.deepEqual(f.warnings, []);
+    assert.equal(resumed, ids.length - committed - 1);
+    f.check(second, [...ids, 'live', 'during']);
+    assert(!existsSync(source));
+    assert.equal(second.view(f.deviceGuid).sourceStamp('fixture'), 'during,' + ids.at(-1));
+  } finally { second.close(); }
+});
+
+test('Orca activation exposes the empty live database and event handlers before history starts', async t => {
+  const f = fixture(t);
+  const original = f.open(f.previous);
+  try {
+    original.register(f.deviceGuid, process.platform);
+    const completedAt = Date.now() - 5000;
+    original.view(f.deviceGuid).commitSource('test', '1', Array.from({ length: 650 }, (_, i) => ({
+      id: 'id-' + i, provider: 'codex', completedAt, model: 'test', outputTokens: 15
+    })));
+  } finally { original.close(); }
+  const env = { ...process.env, HOME: f.dir, USERPROFILE: f.dir, APPDATA: f.dir, LOCALAPPDATA: f.dir,
+    ORCA_USER_DATA_PATH: f.dir, XDG_DATA_HOME: f.dir, XDG_CONFIG_HOME: f.dir,
+    ORCA_TPS_LEADERBOARD_URL: 'https://test.itps8.com' };
+  for (const key of ['ORCA_TPS_TOKENS_ROOT', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CC_SWITCH_DB_PATH',
+    'OPENCODE_DB', 'PI_CODING_AGENT_DIR', 'HERMES_HOME']) delete env[key];
+  const worker = new URL('../src/worker.mjs', import.meta.url).href;
+  await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { existsSync } from 'node:fs';
+    import { DatabaseSync } from 'node:sqlite';
+    import { setTimeout as delay } from 'node:timers/promises';
+    import activate, { deactivate } from '${worker}';
+    globalThis.fetch = async () => { throw new Error('offline'); };
+    const handlers = new Map(), store = new Map();
+    const register = (key, handler) => { handlers.set(key, handler); return { dispose() {} }; };
+    const host = {
+      storage: { get: async k => store.get(k), set: async (k, v) => store.set(k, v) },
+      settings: { get: async () => '', onDidChange: register },
+      events: { on: register }, commands: { register }, panels: { handle: register, post() {} },
+      host: { has: () => false, call: async () => [] }, grantedCapabilities: [], log: console.warn
+    };
+    const old = ${JSON.stringify(pluginDatabasePath(f.previous))};
+    const live = ${JSON.stringify(pluginDatabasePath(f.root))};
+    const start = performance.now();
+    try {
+      await activate(host);
+      assert(performance.now() - start < 10000);
+      assert(existsSync(old));
+      assert.equal(store.get('tps:database-primary'), '${f.owner}');
+      const db = new DatabaseSync(live, { readOnly: true });
+      try { assert.equal(db.prepare('SELECT count(*) AS n FROM details').get().n, 0); }
+      finally { db.close(); }
+      assert.equal(handlers.get('tps.summary')().updatedAt, null);
+      assert.equal(typeof handlers.get('tps.state'), 'function');
+      assert.equal(typeof handlers.get('tps.refresh'), 'function');
+      handlers.get('agent.status.changed')({});
+      handlers.get('workspace.changed')({});
+      while (existsSync(old) || !handlers.get('tps.summary')()?.windows?.past365?.requests) await delay(25);
+      assert.equal(handlers.get('tps.summary')().windows.past365.requests, 650);
+    } finally { await deactivate(); }
+  `], { env, windowsHide: true, timeout: 20000 });
+});
+
+test('an existing live database is visible without waiting for the first log scan', async t => {
+  const f = fixture(t);
+  const now = Date.UTC(2026, 9, 8, 13);
+  const initial = f.create(f.root, ['visible']);
+  initial.close();
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  const client = await createPluginCollection({
+    storage: { get: async () => undefined, set: async () => {} },
+    settings: { get: async () => '' }
+  }, {
+    root: f.root, endpoint: 'https://example.invalid', clock: () => now,
+    parser: { async *readSince() { await wait; } }
+  });
+  try {
+    client.start();
+    assert.equal(client.summary().windows.past365.requests, 1);
+  } finally {
+    release();
+    await client.close();
+  }
+});
+
+test('an interrupted 1.7.0 copy at the live path becomes a background source, not a blocking schema conversion', async t => {
+  const f = fixture(t);
+  f.create(f.root, ['old']).close();
+  const file = pluginDatabasePath(f.root);
+  const old = new DatabaseSync(file);
+  try { assert(restoreLegacyRequestStore(old)); }
+  finally { old.close(); }
+  const migration = localStorageMigration(f.root, f);
+  assert.equal(migration.deviceGuid, f.deviceGuid);
+  assert.equal(migration.owner, f.owner);
+  assert(existsSync(file + '.migrating'));
+  const current = f.create(f.root, ['live']);
+  try {
+    f.check(current, ['live']);
+    await migration.run(current, { log: msg => f.warnings.push(msg) });
+    assert.deepEqual(f.warnings, []);
+    f.check(current, ['old', 'live']);
+    assert(!existsSync(file + '.migrating'));
+  } finally { current.close(); }
+});
+
+test('background import keeps pruned totals alongside live requests and duplicate markers', async t => {
+  const f = fixture(t);
+  f.create(f.previous, ['pruned', 'kept']).close();
+  const file = pluginDatabasePath(f.previous);
+  const old = new DatabaseSync(file);
+  try { old.exec("DELETE FROM details WHERE id LIKE '%pruned%'"); }
+  finally { old.close(); }
+  const db = f.create(f.root, ['live']);
+  try {
+    await localStorageMigration(f.root, f).run(db, { log: msg => f.warnings.push(msg) });
+    assert.deepEqual(f.warnings, []);
+    assert(!existsSync(file));
+    assert.equal(db.view(f.deviceGuid).buckets(0)[0].counters[0], 3);
+    f.add(db, ['pruned', 'live']);
+    f.check(db, ['pruned', 'live', 'kept']);
+  } finally { db.close(); }
+});
+
+test('a failed background write keeps the source, rolls back its batch and leaves live collection usable', async t => {
+  const f = fixture(t);
+  f.create(f.previous, ['first', 'rejected']).close();
+  const source = pluginDatabasePath(f.previous);
+  const db = f.create(f.root, ['live']);
+  const inspector = new DatabaseSync(pluginDatabasePath(f.root));
+  try {
+    inspector.exec(`CREATE TRIGGER fail_history BEFORE INSERT ON request_rows
+      WHEN NEW.id LIKE '%rejected%' BEGIN SELECT RAISE(ABORT, 'test interrupted write'); END`);
+    await assert.rejects(localStorageMigration(f.root, f).run(db), /test interrupted write/);
+    assert(existsSync(source));
+    f.check(db, ['live']);
+    f.add(db, ['later']);
+    inspector.exec('DROP TRIGGER fail_history');
+    await localStorageMigration(f.root, f).run(db);
+    f.check(db, ['first', 'rejected', 'live', 'later']);
+    assert(!existsSync(source));
+  } finally { inspector.close(); db.close(); }
+});
+
+test('unreadable history and a conflicting older record never overwrite new data or get deleted', async t => {
+  for (const damaged of [true, false]) {
+    const f = fixture(t);
+    f.create(f.previous, ['same']).close();
+    const file = pluginDatabasePath(f.previous);
+    if (damaged) writeFileSync(file, 'invalid SQLite file');
+    const db = f.create(f.root, ['same']);
+    try {
+      db.view(f.deviceGuid).commitSource('fresh', '1', [{
+        id: 'same', provider: 'codex', completedAt: Date.UTC(2026, 9, 8, 12), outputTokens: 999
+      }], Date.UTC(2026, 9, 8, 13));
+      await localStorageMigration(f.root, f).run(db, { log: msg => f.warnings.push(msg) });
+      assert.equal(db.view(f.deviceGuid).details()[0].outputTokens, 999);
+      assert(existsSync(file));
+      assert(f.warnings.length);
+    } finally { db.close(); }
+  }
 });
 
 test('an active WAL is copied, but the old store is only retired on the next activation after unlocking', async t => {

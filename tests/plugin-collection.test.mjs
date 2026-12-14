@@ -200,7 +200,7 @@ test('plugin removes legacy manager files while keeping old databases, collects 
   await seedLegacyManagerFiles(remote);
   await writeCodexLog(remote, { sessionId: 'session', cwd: '/project', input: 350, output: 600, at: now });
   const localRecord = { ...request(150), id: 'local-request' };
-  const store = new Map(), packets = [], errors = [], syncLog = [], configCalls = [];
+  const store = new Map(), packets = [], errors = [], syncLog = [], configCalls = [], uploadVersions = [];
   const selected = { id: 'ssh:fixture', name: 'fixture', aliases: ['runtime:fixture'], destination: { host: 'fixture', port: 22, username: 'test' } };
   const orca = {
     storage: { get: async key => store.get(key), set: async (key, value) => store.set(key, value) },
@@ -232,6 +232,7 @@ test('plugin removes legacy manager files while keeping old databases, collects 
         configCalls.push(url);
         return Response.json({ speedSampleWindowMs: 90_000_000 });
       }
+      uploadVersions.push(options.headers['X-TPS-Release-Version']);
       const packet = validatePacket(options.body, 47, Date.now(), 1_000_000);
       assert.ok(packet);
       packets.push(packet);
@@ -304,6 +305,7 @@ test('plugin removes legacy manager files while keeping old databases, collects 
     plugin.setCredential({ accountId: 47, token: randomBytes(32).toString('base64url') });
     await waitFor(() => packets.some(packet => packet.deviceGuid === localGuid) && packets.some(packet => packet.deviceGuid === remoteGuid));
     assert.ok(configCalls.length >= 1, 'signing in should fetch leaderboard /config');
+    assert.deepEqual([...new Set(uploadVersions)], ['1.6.9']);
     const { session } = await plugin.read({ executionHostId: 'runtime:fixture', worktreeId: 'fixture', worktreePath: '/project',
       sessions: [{ provider: 'codex', sessionId: 'session' }] });
     assert.equal(session.records[0].freshInputTokens, 350);
@@ -3039,6 +3041,112 @@ test('calendarFor caches formatters and makeLeaderboardPacket uses hourly bucket
     }, 99, publishedAt);
     assert.deepEqual(laDirectPacket, laRefPacket);
     assert.deepEqual(laDirectPacket.daily, [['2026-12-09', 150 + 600 + 250 + 600]]);
+  } finally { db.close(); }
+});
+
+test('retention yields to live writes, preserves both channel limits and reaches the replica by delta', async t => {
+  const root = await directory(t), owner = randomUUID();
+  const local = path.join(root, 'local'), remote = path.join(root, 'peer');
+  const db = openPluginDatabase(local, { owner, timeZone: 'UTC' });
+  const modes = [], errors = [];
+  const collector = createInProcessCollector(remote, (method, data) => {
+    if (method === 'replicaBegin') modes.push(data.mode);
+  });
+  const sync = createReplicaSync({
+    db, every: 0, targets: () => [{ id: 'peer', collector }], onError: (_, error) => errors.push(error)
+  });
+  const catchUp = () => waitFor(async () => {
+    if (errors.length) throw errors[0];
+    if ((await completedReplica(remote, owner))?.revision === db.setting('revision')) return true;
+    sync.tick();
+  });
+  try {
+    const guid = db.deviceGuid;
+    db.register(guid, 'linux');
+    const view = db.view(guid);
+    const expired = now - 371 * 86_400_000, old = now - 32 * 86_400_000;
+    view.commitSource('expired', '1', Array.from({ length: 400 }, (_, i) => syncRecord('expired-' + i, expired)), expired);
+    const history = Array.from({ length: 500 }, (_, i) => syncRecord('old-' + String(i).padStart(3, '0'), old));
+    history[498].cwd = '/separate';
+    history[499].sessionId = 'separate';
+    view.commitSource('retained', '1', history, now);
+    await catchUp();
+    const revision = db.setting('revision');
+    const task = db.finishScanInBackground(now, db.generation);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(db.setting('revision') > revision);
+    const partial = db.readSyncBatch('seen', null, 1000).rows.length;
+    assert.ok(partial > 500 && partial < 900);
+    assert.ok(view.details().length > 102, 'cleanup still in progress');
+    view.commitSource('live', '1', [syncRecord('live', now)], now);
+    assert.equal(view.channelDetails('/project', [])[0].id, 'live');
+    assert.equal(await task, true);
+    const expected = ['live', ...history.slice(0, 99).map(row => row.id), 'old-498', 'old-499'];
+    assert.deepEqual(view.details().map(row => row.id).sort(), expected);
+    assert.equal(view.sourceStamp('expired'), undefined);
+    assert.equal(view.sourceStamp('retained'), '1');
+    assert.equal(view.buckets(0).reduce((sum, row) => sum + row.counters[0], 0), 501);
+    const changes = db.changesSince(revision);
+    assert.ok(changes.length <= 4, 'consecutive cleanup batches share a single prune per sequence');
+    assert.equal(changes.at(-1).revision, db.setting('revision'));
+    assert.equal(await db.finishScanInBackground(now), false);
+    await catchUp();
+    assert.equal(modes[0], 'create');
+    assert.ok(modes.length > 1 && modes.slice(1).every(mode => mode === 'delta'));
+    const rows = file => {
+      const sql = openReadonlyDatabase(file);
+      try {
+        return ['seen', 'details', 'detail_channels', 'buckets', 'scan_progress'].map(table =>
+          sql.prepare('SELECT * FROM ' + table + ' ORDER BY 1,2').all());
+      } finally { sql.close(); }
+    };
+    assert.deepEqual(rows(replicaDatabasePath(remote, owner)), rows(pluginDatabasePath(local)));
+  } finally {
+    await sync.close();
+    await collector.close();
+    db.close();
+  }
+});
+
+test('interrupted cleanup resumes on the same day without discarding newly collected records', async t => {
+  const root = await directory(t);
+  const db = openPluginDatabase(root, { owner: randomUUID(), timeZone: 'UTC' });
+  try {
+    db.register(db.deviceGuid, 'linux');
+    const view = db.view(db.deviceGuid), old = now - 40 * 86_400_000;
+    view.commitSource('old', '1', Array.from({ length: 500 }, (_, i) => syncRecord('old-' + i, old + i)), now);
+    const abort = new AbortController(), revision = db.setting('revision');
+    let pending = true;
+    const task = db.finishScanInBackground(now, db.generation, abort.signal).finally(() => { pending = false; });
+    const aborted = assert.rejects(task, { name: 'AbortError' });
+    while (pending && db.setting('revision') === revision) await new Promise(resolve => setImmediate(resolve));
+    abort.abort();
+    await aborted;
+    const partial = view.details().length;
+    assert.ok(partial > 100 && partial < 500);
+    view.commitSource('new', '1', [syncRecord('new', now)], now);
+    assert.equal(await db.finishScanInBackground(now), true);
+    assert.equal(view.details().length, 100);
+    assert.equal(view.channelDetails('/project', [])[0].id, 'new');
+    assert.equal(await db.finishScanInBackground(now), false);
+  } finally { db.close(); }
+});
+
+test('a live rewrite during the retention lookup supersedes the pending delete', async t => {
+  const root = await directory(t);
+  const db = openPluginDatabase(root, { owner: randomUUID(), timeZone: 'UTC' });
+  try {
+    db.register(db.deviceGuid, 'linux');
+    const view = db.view(db.deviceGuid), old = now - 40 * 86_400_000;
+    view.commitSource('old', '1', Array.from({ length: 200 }, (_, i) => syncRecord('id-' + i, old + i)), now);
+    const pruning = db.finishScanInBackground(now);
+    await new Promise(resolve => setImmediate(resolve));
+    view.commitSource('old', '2', [syncRecord('id-0', now, 500)], now);
+    assert.equal(await pruning, true);
+    assert.equal(view.details().length, 100);
+    const latest = view.channelDetails('/project', [])[0];
+    assert.equal(latest.id, 'id-0');
+    assert.equal(latest.freshInputTokens, 500);
   } finally { db.close(); }
 });
 
