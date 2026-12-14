@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-14
+
 ### Added
 
 - The first slider in Theme adjusts the dialog background from 0% to 100% opacity. It defaults to 50% and remembers your choice independently of card opacity.
