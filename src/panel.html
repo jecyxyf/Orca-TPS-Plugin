@@ -67,7 +67,7 @@
     body {
       margin: 0;
       min-width: 0;
-      padding: 16px;
+      block-size: 100dvh;
       color: var(--ink);
       background: var(--page);
       font-family: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont,
@@ -171,8 +171,9 @@
     .settings-toggle:focus-visible, .settings-close:focus-visible {
       outline: 2px solid var(--blue); outline-offset: 2px;
     }
-    /* No blur or dimming behind the settings sheet, so theme changes can be judged live on the panel. */
+    /* Keep the area outside the settings sheet clear for live previews. */
     .settings-backdrop {
+      --settings-opacity: 50%;
       position: fixed; inset: 0; z-index: 20;
       display: grid; align-items: start; justify-items: center;
       padding: 16px; overflow-y: auto;
@@ -192,8 +193,28 @@
       overflow-y: auto; scrollbar-width: thin;
       padding: 14px 16px 16px;
       border: 1px solid var(--line); border-radius: 20px;
-      background: var(--surface); color: var(--ink);
+      background: color-mix(in srgb, var(--surface) var(--settings-opacity), transparent); color: var(--ink);
+      backdrop-filter: blur(6px);
       box-shadow: 0 12px 36px rgb(0 0 0 / 28%);
+    }
+    html:not(.dark) .settings-sheet { backdrop-filter: blur(6px) brightness(.42); }
+    /* At zero, let the page show through the sheet, dividers and density selector. */
+    .settings-backdrop[data-transparent] .settings-sheet {
+      --surface: transparent;
+      --line: transparent;
+      --ink: inherit;
+      --muted: var(--ink);
+      --blue: inherit;
+      --error: inherit;
+      --icon-color: var(--ink);
+      color-scheme: inherit;
+      backdrop-filter: none;
+      box-shadow: none;
+    }
+    /* Keep labels legible over page text without painting a panel behind them. */
+    .settings-backdrop[data-transparent] :is(h2, p, label, .settings-color-value, .density-options button[aria-pressed="false"]) {
+      -webkit-text-stroke: 2px var(--page);
+      paint-order: stroke fill;
     }
     .settings-head {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -203,6 +224,18 @@
     .settings-close { width: 28px; height: 28px; border-color: transparent; background: transparent; }
     .settings-body { display: grid; gap: 14px; margin-top: 12px; }
     .settings-section { display: grid; gap: 6px; min-width: 0; }
+    .density-options {
+      display: flex; flex-wrap: wrap; gap: 3px; padding: 3px;
+      border-radius: 10px; background: var(--surface);
+    }
+    .density-options button {
+      flex: 1 0 auto; max-width: 100%; padding: 5px 4px; border: 0; border-radius: 7px;
+      background: transparent; color: var(--muted); font-size: 12px; font-weight: 600;
+      overflow-wrap: anywhere; cursor: pointer;
+    }
+    .density-options button:hover { background: var(--line); }
+    .density-options button[aria-pressed="true"] { color: #fff; background: #0066d6; }
+    .density-options button:focus-visible, .heat-toggle:focus-visible { outline: 2px solid var(--blue); }
     .panel-bg-layer {
       position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden;
     }
@@ -220,7 +253,12 @@
     main#panel { position: relative; z-index: 1; }
     .settings-bg-card {
       display: grid; gap: 6px; padding: 11px 12px;
-      border: 1px solid var(--line); border-radius: 14px; background: var(--speed-bg);
+      border: 1px solid var(--line); border-radius: 14px;
+      background: color-mix(in srgb, var(--speed-bg) var(--settings-opacity), transparent);
+    }
+    .settings-opacity-row {
+      grid-template-columns: fit-content(48%) minmax(0, 1fr) 3.2em;
+      align-items: center; column-gap: 8px;
     }
     .settings-bg-row {
       display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0;
@@ -376,11 +414,23 @@
     .panel-tab { min-width: 0; padding: 8px 2px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--tab-unselected, var(--muted)); font-weight: 650; cursor: pointer; }
     .panel-tab[aria-selected="true"] { border-bottom-color: var(--tab-selected, var(--blue)); color: var(--tab-selected, var(--blue)); }
     .panel-tab:focus-visible, .panel-view:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
-    .panel-view { margin-top: 12px; }
-    #panel:has(> :is(#usage, #current-data, #leaderboard):not([hidden])) {
-      display: grid; grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr);
-      block-size: calc(100dvh - 32px);
+    /* Let both the view and its list scroll in the panel margins. Content
+       stays aligned with the tab strip even when scrollbars come and go. */
+    .panel-view {
+      margin: 12px calc(-1 * var(--panel-pad)) 0;
+      padding-inline-start: var(--panel-pad);
+      overflow-y: auto;
     }
+    #panel {
+      --panel-pad: 16px;
+      container: panel / inline-size;
+      zoom: var(--panel-zoom, 1);
+      padding: var(--panel-pad);
+      display: grid; grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr);
+      block-size: 100%;
+    }
+    .panel-tab, .timestamp { overflow: hidden; text-overflow: ellipsis; }
+    .panel-tab { overflow-wrap: anywhere; }
     #current-data { display: grid; grid-template: auto minmax(96px, 1fr) / minmax(0, 1fr); min-block-size: 0; }
     .channel-summary { padding: 8px 14px 10px; container-type: inline-size; }
     .channel-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -390,7 +440,8 @@
     .channel-title .panel-header {
       position: absolute; z-index: 2; top: calc(100% + 5px); inset-inline-start: 0;
       padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px;
-      background: var(--surface); box-shadow: var(--shadow); white-space: nowrap; visibility: hidden;
+      width: max-content; max-width: 100cqi; overflow-wrap: anywhere;
+      background: var(--surface); box-shadow: var(--shadow); visibility: hidden;
     }
     .channel-title:is(:hover, :focus-within) .panel-header { visibility: visible; }
     .channel-heading .refresh {
@@ -418,7 +469,9 @@
     .channel-summary .war-value.hit { color: var(--cache); }
     #usage {
       display: grid;
-      grid-template-rows: auto minmax(150px, 1fr) auto;
+      container-type: size;
+      grid-template-columns: minmax(0, 100cqi);
+      grid-template-rows: max-content minmax(150px, 1fr) max-content;
       gap: 8px;
       min-block-size: 0;
     }
@@ -427,11 +480,28 @@
       padding: 10px 16px; min-block-size: 0;
     }
     .usage-breakdown { display: contents; }
-    .usage-ranking { display: flex; flex-direction: column; min-inline-size: 0; min-block-size: 0; }
-    .heat { position: relative; display: flex; flex-direction: column; height: clamp(220px, 32dvh, 296px); min-inline-size: 0; min-block-size: 0; }
-    .usage-scroll, #current-scroll, .ladder-ranking-scroll { min-inline-size: 0; overflow-y: auto; scrollbar-width: thin; }
-    .usage-scroll { flex: 1; min-block-size: 0; }
-    #current-scroll { scrollbar-gutter: stable; padding-inline-end: 6px; }
+    .usage-ranking { display: flex; flex-direction: column; min-inline-size: 0; min-block-size: 0; container-type: inline-size; }
+    .heat {
+      position: relative; display: flex; flex-direction: column;
+      height: clamp(220px, 32dvh, 296px); min-inline-size: 0; min-block-size: 0;
+      /* Leave room for the overview, gaps and a scrollable list even at high zoom. */
+      max-height: max(136px, 100cqh - 332px);
+    }
+    .usage-scroll, #current-scroll, .ladder-ranking-scroll { min-inline-size: 0; overflow-y: auto; }
+    :is(.panel-view, .usage-scroll, #current-scroll, .ladder-ranking-scroll)::-webkit-scrollbar { width: 4px; }
+    :is(.panel-view, .usage-scroll, #current-scroll, .ladder-ranking-scroll)::-webkit-scrollbar-thumb {
+      background: color-mix(in srgb, var(--muted) 60%, transparent); border-radius: 4px;
+    }
+    .usage-scroll { flex: 1; min-block-size: 0; margin-inline-end: -8px; }
+    /* The model list uses its card's inner width. Other lists use the panel's. */
+    .channel-summary, #current-scroll > *, .usage-scroll > *, #leaderboard .ladder-card,
+    .ladder-toolbar, #ladder-ranking-notice, #ladder-ranking-content > :not(.ladder-ranking-scroll),
+    .ladder-ranking-scroll > * { max-inline-size: 100cqi; }
+    #current-scroll {
+      margin-inline-start: calc(-1 * var(--panel-pad));
+      padding-inline-start: var(--panel-pad);
+      overflow-x: hidden;
+    }
     :is(.usage-scroll, #current-scroll, .ladder-ranking-scroll):focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
     .section-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; }
     .section-title { margin: 0; color: var(--ink); font-size: 13px; line-height: 1.6; font-weight: 700; }
@@ -517,7 +587,7 @@
       align-items: center; column-gap: var(--ladder-toolbar-gap);
       font-variant-numeric: tabular-nums;
     }
-    html:is(:lang(zh-CN), :lang(zh-TW)) .ladder-toolbar { --ladder-toolbar-title-width: 4em; }
+    html:is(:lang(zh-CN), :lang(zh-TW)) .ladder-toolbar { --ladder-toolbar-title-width: 52px; }
     .ladder-rank-toolbar {
       grid-template-areas: "title toggle action last";
     }
@@ -1013,7 +1083,13 @@
     @keyframes ch-wind-streak { 0% { opacity: .9; transform: translateX(0); } 100% { opacity: 0; transform: translateX(-6px); } }
     @keyframes ch-float-zzz { 0% { opacity: 0; transform: translate(0, 2px) scale(.75); } 35% { opacity: 1; } 100% { opacity: 0; transform: translate(3px, -7px) scale(1.08); } }
     @keyframes heart-beat { 0%, 100% { transform: scale(1); } 20% { transform: scale(1.32); } 40% { transform: scale(.96); } 60% { transform: scale(1.2); } }
-    @keyframes ecg-sweep { 0% { stroke-dashoffset: 220; } 100% { stroke-dashoffset: 0; } }
+    /* Reveal the fixed trace without recalculating the SVG stroke on each frame. */
+    @keyframes ecg-sweep {
+      0% { clip-path: inset(0 100% 0 0); }
+      40% { clip-path: inset(0 33% 0 0); }
+      60% { clip-path: inset(0 0 0 33%); }
+      100% { clip-path: inset(0 0 0 100%); }
+    }
     .ladder-transfer .ladder-transfer-spinner,
     .ladder-transfer .ladder-transfer-error,
     .ladder-transfer.is-spinning .ladder-transfer-icon,
@@ -1028,7 +1104,7 @@
     .message-error { color: var(--error); background: var(--error-bg); }
     .message-warning { color: var(--orange); background: var(--warning-bg); }
     .loading { margin: 12px 2px 0; color: var(--muted); font-size: 12px; }
-    .records { display: grid; justify-items: center; gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
+    .records { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
     .record-card, .war, .heat, .ladder-card, .empty, .channel-summary {
       min-width: 0; border: 1px solid var(--line); border-radius: 20px;
       background: color-mix(in srgb, var(--record-card-bg, var(--surface)) var(--record-card-opacity, 100%), transparent);
@@ -1037,7 +1113,7 @@
     }
     .record-card {
       position: relative;
-      width: 95%;
+      width: 100%;
       padding: 10px 12px;
     }
     .record-card.is-entering {
@@ -1231,16 +1307,16 @@
     .usage-sync-tip:hover, .usage-sync-tip:focus-visible { opacity: 1; color: var(--ink); }
     .usage-sync-tip svg { width: 13px; height: 13px; display: block; }
     .usage-sync-popover {
-      position: absolute; top: calc(100% + 6px); inset-inline-end: 0; z-index: 6;
-      width: max-content; max-width: min(240px, calc(100vw - 44px));
+      display: none;
+      position: absolute; top: calc(100% + 6px); right: 0; z-index: 6;
+      width: max-content; max-width: min(240px, calc(100cqi - 44px));
       padding: 6px 9px; border-radius: 8px;
       background: var(--ink); color: var(--surface);
       font-size: 11px; font-weight: 500; line-height: 1.45;
       white-space: normal; text-align: start;
       box-shadow: var(--shadow); pointer-events: none;
-      opacity: 0; visibility: hidden; transition: opacity .12s ease;
     }
-    .usage-sync-tip:is(:hover, :focus-visible) .usage-sync-popover { opacity: 1; visibility: visible; }
+    .usage-sync-tip:is(:hover, :focus-visible) .usage-sync-popover { display: block; }
     #war:has(.usage-sync-tip:is(:hover, :focus-visible)) { position: relative; z-index: 3; }
     .war-period-tabs { width: 100%; min-width: 0; grid-template-columns: repeat(4, minmax(0, 1fr)); }
     .war-tab { min-width: 0; padding: 5px 4px; border: 0; border-radius: 10px; background: transparent; color: var(--tab-unselected, var(--muted)); font-size: 11px; font-weight: 650; cursor: pointer; }
@@ -1385,6 +1461,14 @@
     .rank-tps svg { width: 13px; height: 13px; align-self: center; flex: none; color: var(--icon-color, currentColor); }
     .rank-tps small { margin-inline-start: 1px; color: var(--muted); font-size: 11px; font-weight: 600; }
     .heat-head { flex: none; padding-bottom: 5px; border-bottom: 1px solid var(--line); align-items: center; }
+    .heat-toggle {
+      display: flex; align-items: center; gap: 5px; padding: 0; border: 0;
+      font: inherit; color: inherit; background: none; cursor: pointer;
+    }
+    .heat-toggle svg { width: 14px; height: 14px; color: var(--muted); }
+    .heat-toggle[aria-expanded="false"] svg { transform: rotate(-90deg); }
+    .heat:has(.heat-toggle[aria-expanded="false"]) { height: auto; }
+    .heat:has(.heat-toggle[aria-expanded="false"]) .heat-head { padding-bottom: 0; border: 0; }
     .heat-active { color: var(--muted); font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums; }
     .heat-star-box {
       flex: 1; min-block-size: 0; margin-top: 8px;
@@ -1413,16 +1497,13 @@
       animation: star-twinkle-bright calc(var(--star-dur, 2.8s) / var(--star-speed, 1)) ease-in-out calc(var(--star-delay, 0s) / var(--star-speed, 1)) infinite;
     }
     .heat-cell.is-still { animation: none; }
-    /* The twinkle's peak glow is a fixed layer whose opacity follows the twinkle, so no frame repaints a shadow. */
+    /* The star and its halo share one brightness and scale animation. */
     .heat-cell.lv2::after, .heat-cell.lv3::after, .heat-cell.lv4::after {
-      content: ""; position: absolute; inset: 0; border-radius: 50%; pointer-events: none; opacity: 0;
+      content: ""; position: absolute; inset: 0; border-radius: 50%; pointer-events: none; opacity: .65;
       box-shadow: 0 0 8px rgb(96 165 250 / 85%);
-      animation: star-glow calc(var(--star-dur, 3.6s) / var(--star-speed, 1)) ease-in-out calc(var(--star-delay, 0s) / var(--star-speed, 1)) infinite;
     }
-    .heat-cell.lv3::after { animation-duration: calc(var(--star-dur, 3.2s) / var(--star-speed, 1)); }
     .heat-cell.lv4::after {
       box-shadow: 0 0 11px rgb(125 211 252 / 98%), 0 0 18px rgb(56 189 248 / 75%);
-      animation-duration: calc(var(--star-dur, 2.8s) / var(--star-speed, 1));
     }
     .heat-cell.is-still::after, .heat-star-grid.is-waking .heat-cell::after { animation: none; opacity: 0; }
     html:not(.dark) .heat-cell { background: var(--heat-0); }
@@ -1457,23 +1538,106 @@
       0%, 100% { opacity: .45; transform: scale(.86); }
       50% { opacity: 1; transform: scale(1.2); }
     }
-    @keyframes star-glow {
-      0%, 100% { opacity: 0; }
-      50% { opacity: 1; }
-    }
     @keyframes star-ripple {
       0% { opacity: .95; transform: scale(.85); }
       100% { opacity: 0; transform: scale(2.4); }
     }
     .heat-tip { position: absolute; z-index: 5; width: max-content; max-width: calc(100% - 8px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 5px 8px; border-radius: 8px; background: var(--ink); color: var(--surface); font-size: 11px; line-height: 1.4; pointer-events: none; transform: translate(-50%, -100%); box-shadow: var(--shadow); }
     .heat-tip[hidden] { display: none; }
-    @media (max-width: 405px) {
+    /* Comfortable is the original layout. Custom zoom scales that same baseline. */
+    #panel[data-density="custom"] .heat:has(.heat-toggle[aria-expanded="true"]) {
+      height: clamp(140px, 32dvh / var(--panel-zoom), 296px);
+    }
+    #panel[data-density="standard"] {
+      --space: 6px; --inset: 10px; --radius: 16px; --value-size: 18px;
+      --tool-size: 34px; --chart-height: 36px; --map-height: clamp(180px, 26dvh, 240px);
+    }
+    #panel[data-density="compact"] {
+      --space: 4px; --inset: 7px; --radius: 12px; --value-size: 16px;
+      --tool-size: 28px; --chart-height: 30px; --map-height: clamp(136px, 24dvh, 196px);
+      font-size: 12px;
+    }
+    #panel:is([data-density="standard"], [data-density="compact"]) {
+      --panel-pad: calc(2 * var(--space));
+      & .panel-tabs { margin-top: var(--space); }
+      & .panel-tab { padding-block: calc(var(--space) + 1px); }
+      & .panel-view { margin-top: calc(var(--space) + 2px); }
+      & :is(.channel-summary, .record-card, .war, .heat, .ladder-card, .ladder-rows li) {
+        padding: var(--inset) calc(var(--inset) + 2px);
+        border-radius: var(--radius);
+      }
+      & :is(#usage, #leaderboard, .ladder-rows, .records, #war, .war-controls) { gap: var(--space); }
+      & :is(.war-totals, .metrics, .ladder-user-stats) { margin-top: var(--space); padding-top: var(--space); }
+      & :is(.war-value:not(.is-long, .is-very-long), .speed-value:not(.is-long, .is-very-long)) {
+        font-size: var(--value-size);
+      }
+      & .records { margin-top: var(--space); padding-block: 3px; }
+      & .card-aurora { border-radius: calc(var(--radius) + 1.5px); }
+      & .card-aurora-glow { border-radius: calc(var(--radius) + 3px); }
+      & :is(.card-top, .identity, .ladder-account-name) { column-gap: var(--space); }
+      & .model-icon { width: var(--tool-size); height: var(--tool-size); }
+      & .model-icon svg { width: calc(var(--tool-size) - 2px); height: auto; aspect-ratio: 1; }
+      & .war-row { padding-block: var(--space); }
+      & .heat:has(.heat-toggle[aria-expanded="true"]) { height: var(--map-height); }
+      & .heat-star-grid { gap: 2px; }
+      & .stacked-bar { height: 9px; margin-block: var(--space); }
+      & :is(.war-period-tabs, .ladder-tabs) .war-tab { padding-block: var(--space); font-size: 12px; }
+      & .ladder-account-name { min-height: 30px; }
+      & .ladder-account-name .ladder-avatar { width: 30px; height: 30px; }
+      & .ladder-user-stats { gap: var(--space); }
+      & .ladder-user-stat { gap: 2px; padding-bottom: var(--space); }
+      & .ladder-user-rank { min-height: calc(20px + 2 * var(--space)); font-size: 16px; }
+      & :is(.ladder-tabs, .ladder-rows, .ladder-row-note) { margin-top: var(--space); }
+      & .ladder-row-note { padding: var(--space) var(--inset); }
+      & .ladder-rows li { row-gap: 2px; --ladder-row-size: 24px; }
+      & .ladder-chart { height: var(--chart-height); }
+      & .ladder-recent-meta { margin-bottom: 0; }
+      & .ladder-transfer { min-height: 30px; }
+      & .ladder-upload-sub .ladder-transfer { min-height: 14px; }
+      & .hb-stage { padding: 0; }
+    }
+    #ladder-note-toggle { display: none; }
+    #panel[data-density="compact"] {
+      & .title-bar { min-height: 28px; }
+      & .panel-logo { width: 24px; height: 24px; }
+      & .panel-title-link { font-size: 15px; }
+      & .identity { row-gap: 0; }
+      & :is(.model, .ladder-name, .ladder-total, .war-model, .war-amount, .rank-tps) { font-size: 13px; }
+      & .metric-value:not(.is-long, .is-very-long) { font-size: 13px; }
+      & .metrics { gap: 4px; }
+      & .metric { gap: 2px; }
+      & :is(.usage-mode-tabs, .model-sort-tabs) .war-tab { width: 28px; height: 24px; }
+      & :is(.model-dist-head, .heat-head) { padding-bottom: 3px; }
+      & .heat-star-box { margin-top: 4px; }
+      & .ladder-user-stat dt { font-size: 12px; }
+      & .ladder-user-tier { font-size: 11px; }
+      & .ladder-controls-actions { gap: 4px; }
+      & .hb-runner-box { width: 36px; height: 30px; }
+      & .ladder-rows li { padding-block: 5px; }
+      & #leaderboard:has(#ladder-note-editor:not([hidden])) #ladder-note-toggle { display: inline-grid; }
+      & #ladder-note-toggle[aria-expanded="true"] { background: var(--button-bg); color: var(--blue); }
+      & #leaderboard:has(#ladder-note-toggle[aria-expanded="false"]) #ladder-note-editor { display: none; }
+    }
+    #war-max-speed-unit .short-unit { display: none; }
+    /* Use the available content width, including changes made by custom zoom. */
+    @container panel (max-width: 390px) {
+      .ladder-toolbar .section-title { white-space: normal; overflow-wrap: anywhere; }
+      #war-max-speed-unit .short-unit { display: inline; }
+      #war-max-speed-unit .long-unit { display: none; }
+      #war .war-stat { flex-wrap: wrap; }
+      #war .war-value { white-space: normal; overflow-wrap: anywhere; }
+      #war .war-value small { white-space: nowrap; }
+    }
+    @container panel (295px < width <= 350px) {
+      .metrics { grid-template-columns: minmax(0, 1.7fr) minmax(0, .9fr) minmax(0, 1fr) minmax(0, 1.15fr); }
+    }
+    @container panel (max-width: 380px) {
       .title-bar { grid-template-columns: minmax(0, max-content) minmax(78px, 1fr); gap: 4px; }
       .title-actions { gap: 4px; }
       .settings-toggle { width: 28px; height: 28px; }
       .language-toggle { gap: 3px; min-height: 28px; padding-inline: 4px; }
     }
-    @media (max-width: 369px) {
+    @container panel (max-width: 350px) {
       .panel-brand { column-gap: 4px; }
       .panel-release { gap: 2px; }
       .panel-title-link { gap: 4px; font-size: 15px; }
@@ -1482,7 +1646,16 @@
       .panel-star-link { width: 20px; height: 20px; }
       .panel-star-svg { width: 15px; height: 15px; }
     }
-    @media (max-width: 339px) {
+    @container panel (max-width: 295px) {
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      #war .war-value { font-size: 14px; }
+      #war .war-stat { flex-direction: column; gap: 2px; }
+    }
+    @container panel (max-width: 320px) {
+      .ladder-controls-head { flex-wrap: wrap; }
+      .ladder-controls-main { flex-basis: 122px; }
+      .ladder-note-editor-top { flex-wrap: wrap; }
+      .ladder-note-input { flex-basis: 88px; }
       .channel-summary { padding-inline: 9px; }
       .panel-title-link { font-size: 14px; }
       .metrics { gap: 6px; }
@@ -1524,13 +1697,29 @@
       .war-meta { font-size: 11px; }
       .war-meta-item svg { width: 12px; height: 12px; }
       .heat-star-grid { gap: 2px; }
-      .settings-sheet { padding: 12px; }
     }
-    @media (max-width: 280px) {
+    @media (max-width: 339px) {
+      .settings-sheet { padding: 12px; }
+      .settings-opacity-row { grid-template-columns: minmax(0, 1fr) 3.2em; }
+      .settings-opacity-row input { grid-column: 1 / -1; grid-row: 2; }
+      .settings-opacity-row output { grid-column: 2; grid-row: 1; }
+    }
+    @media (max-height: 779px) {
+      .settings-bg-card { padding-block: 7px; }
+    }
+    @container panel (max-width: 265px) {
+      .panel-tab { padding-inline: 0; font-size: 11px; }
+      .war-controls-top { flex-wrap: wrap; }
+      .usage-remote-sync { margin-inline-start: auto; max-width: 100%; }
+      .ladder-row-user { gap: 3px; }
+      .ladder-row-user .ladder-avatar { display: none; }
+      .ladder-rows li { padding-inline: 5px; }
+      .ladder-total { max-width: 10ch; }
+      .war-stat { flex-wrap: wrap; }
       .war-period-tabs { grid-template-columns: minmax(0, .85fr) repeat(2, minmax(0, 1fr)) minmax(0, 1.15fr); gap: 2px; }
       .war-period-tabs .war-tab { padding-inline: 1px; font-size: 10px; }
     }
-    @media (max-width: 239px) {
+    @container panel (max-width: 230px) {
       .title-bar { position: relative; row-gap: 0; }
       .panel-brand { display: contents; }
       .panel-title { white-space: normal; overflow-wrap: anywhere; }
@@ -1687,6 +1876,12 @@
             </div>
           </div>
           <div class="ladder-controls-actions">
+            <button class="ladder-logout-btn" id="ladder-note-toggle" type="button" aria-expanded="false"
+                    aria-controls="ladder-note-editor" data-i18n-title="note-editor-label" data-i18n-aria-label="note-editor-label">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 2-2Z M7 9h10M7 13h7"/>
+              </svg>
+            </button>
             <div class="war-tabs war-mode-tabs usage-mode-tabs" role="group" data-i18n-aria-label="ranking-update-mode">
               <button class="war-tab" type="button" data-ladder-mode="calendar" aria-pressed="true"
                       data-i18n-title="ranking-update-daily" data-i18n-aria-label="ranking-update-daily">
@@ -1904,7 +2099,7 @@
                 <path d="m9 12-5-1 4-4 4 1m0 7 1 5 4-4-1-4M8 16c-3-1-5 1-5 5 4 0 6-2 5-5Z"/>
               </svg>
             </span>
-            <strong class="war-value speed-max"><span id="war-max-speed" data-testid="war-max-speed">—</span> <small id="war-max-speed-unit" hidden>tokens/s</small></strong>
+            <strong class="war-value speed-max"><span id="war-max-speed" data-testid="war-max-speed">—</span> <small id="war-max-speed-unit" hidden><span class="long-unit">tokens/s</span><span class="short-unit">TPS</span></small></strong>
           </div>
         </div>
       </section>
@@ -1936,10 +2131,15 @@
         </section>
         <section class="heat" id="heat" aria-labelledby="heat-title" data-testid="heatmap">
           <div class="section-head heat-head">
-            <h2 class="section-title" id="heat-title"><span data-i18n="usage-heatmap"></span></h2>
+            <h2 class="section-title" id="heat-title">
+              <button class="heat-toggle" id="heat-toggle" type="button" aria-expanded="true" aria-controls="heat-map">
+                <span data-i18n="usage-heatmap"></span>
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>
+              </button>
+            </h2>
             <span class="heat-active" id="heat-total" data-testid="heat-total" data-localized-text></span>
           </div>
-          <div class="heat-star-box">
+          <div class="heat-star-box" id="heat-map">
             <div class="heat-star-grid" id="heat-grid" role="img" data-i18n-aria-label="heatmap-label"></div>
           </div>
           <div class="heat-tip" id="heat-tip" role="tooltip" data-localized-text hidden></div>
@@ -2036,6 +2236,26 @@
       </div>
       <div class="settings-body">
         <section class="settings-section" id="settings-style-section" aria-labelledby="settings-heading">
+          <div class="settings-bg-card settings-opacity-row">
+            <label class="settings-bg-title" for="settings-opacity" data-i18n="settings-opacity"></label>
+            <input class="settings-card-range" id="settings-opacity" data-testid="settings-opacity" type="range" min="0" max="100" step="1" value="50">
+            <output class="settings-color-value" id="settings-opacity-value" for="settings-opacity">50%</output>
+          </div>
+          <div class="settings-bg-card">
+            <p class="settings-bg-title" id="density-title" data-i18n="settings-density"></p>
+            <div class="density-options" id="settings-density" role="group" aria-labelledby="density-title">
+              <button type="button" value="auto" data-i18n="density-auto"></button>
+              <button type="button" value="comfortable" data-i18n="density-comfortable"></button>
+              <button type="button" value="standard" data-i18n="density-standard"></button>
+              <button type="button" value="compact" data-i18n="density-compact"></button>
+              <button type="button" value="custom" data-i18n="density-custom"></button>
+            </div>
+            <div class="settings-card-opacity-row" id="settings-scale-row" hidden>
+              <label class="settings-color-label" for="settings-scale" data-i18n="settings-scale"></label>
+              <input class="settings-card-range" id="settings-scale" type="range" min="70" max="120" step="1" value="100">
+              <output class="settings-color-value" id="settings-scale-value" for="settings-scale">100%</output>
+            </div>
+          </div>
           <div class="settings-bg-card">
             <div class="settings-bg-row">
               <p class="settings-bg-title" data-i18n="settings-bg-image"></p>
@@ -2922,7 +3142,7 @@
         if (!warRows || usageGroup.hidden) return;
         const items = [...warRows.querySelectorAll('.war-meta-item.is-speed, .rank-tps')];
         warRows.style.removeProperty('--war-speed-width');
-        const maxWidth = Math.max(0, ...items.map(item => Math.ceil(item.getBoundingClientRect().width)));
+        const maxWidth = Math.max(0, ...items.map(item => Math.ceil(item.getBoundingClientRect().width / (item.currentCSSZoom || 1))));
         if (maxWidth > 0) warRows.style.setProperty('--war-speed-width', `${maxWidth}px`);
       }
       // 模型均速: mean per-request TPS per model over the selected window, fastest first; ranking comes from tps.summary.
@@ -3026,11 +3246,17 @@
           .filter(({ cell }) => /\blv[2-4]\b/.test(cell.className))
           .sort((a, b) => a.order - b.order);
         const twinkling = Math.round(lit.length * ratio / 100);
-        for (const cell of heatCells) cell.classList.remove('is-still');
         lit.forEach(({ cell }, index) => cell.classList.toggle('is-still', index >= twinkling));
       }
       document.addEventListener('tps-star-twinkle-changed', applyStarRatio, listen);
       const heatTip = byId('heat-tip');
+      const heatToggle = byId('heat-toggle');
+      heatToggle.addEventListener('click', () => {
+        const map = byId('heat-map');
+        map.hidden = !map.hidden;
+        heatTip.hidden = true;
+        heatToggle.setAttribute('aria-expanded', String(!map.hidden));
+      }, listen);
       byId('heat-grid').addEventListener('pointerover', event => {
         const cell = event.target.closest?.('.heat-cell');
         heatTip.hidden = !cell || cell.classList.contains('outside');
@@ -3038,9 +3264,10 @@
         heatTip.textContent = heatLabel(cell.dataset.label, Number(cell.dataset.tokens), Number(cell.dataset.requests));
         heatTip.style.left = '0px';
         const host = byId('heat').getBoundingClientRect(), rect = cell.getBoundingClientRect();
+        const zoom = cell.currentCSSZoom || 1;
         const half = heatTip.offsetWidth / 2;
-        heatTip.style.left = `${Math.min(Math.max(rect.left - host.left + rect.width / 2, half + 4), host.width - half - 4)}px`;
-        heatTip.style.top = `${rect.top - host.top - 6}px`;
+        heatTip.style.left = `${Math.min(Math.max((rect.left - host.left + rect.width / 2) / zoom, half + 4), host.width / zoom - half - 4)}px`;
+        heatTip.style.top = `${(rect.top - host.top) / zoom - 6}px`;
       });
       byId('heat-grid').addEventListener('pointerleave', () => { heatTip.hidden = true; });
       byId('heat').addEventListener('scroll', () => { heatTip.hidden = true; }, { capture: true, passive: true });
@@ -3121,7 +3348,7 @@
       });
       function slideCards(prevTops) {
         for (const [node, oldTop] of prevTops) {
-          const delta = node.isConnected ? oldTop - node.getBoundingClientRect().top : 0;
+          const delta = node.isConnected ? (oldTop - node.getBoundingClientRect().top) / (node.currentCSSZoom || 1) : 0;
           if (Math.abs(delta) < 1) continue;
           node.style.transition = 'none';
           node.style.transform = `translateY(${delta}px)`;
@@ -3268,7 +3495,7 @@
       }
       let lastWarRowsWidth = 0;
       const warResizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
-        const width = Math.round(byId('war-rows')?.getBoundingClientRect().width ?? 0);
+        const width = byId('war-rows')?.offsetWidth ?? 0;
         if (disposed || usageGroup.hidden || width <= 0 || width === lastWarRowsWidth) return;
         lastWarRowsWidth = width;
         alignWarSpeedIcons();
@@ -3472,7 +3699,7 @@
       let uploadUnlockAt, uploadUnlockWake;
       let rankingAccess, rankingPreferenceSubscription, rankingPreferenceVersion = 0, rankingPreferenceFailed = false, rankingPreferenceRetry;
       let busy = false, restoringSession = false;
-      let noteServerValue = '', noteServerColor = '', noteSelectedColor = '', noteDirty = false, noteSaving = false, noteFeedback = null;
+      let noteServerValue = '', noteServerColor = '', noteSelectedColor = '', noteDirty = false, pendingNote, noteFeedback = null;
       let noteGradientDraft = [...DEFAULT_GRADIENT_STOPS];
       let noteEditorFocused = false, colorDrawerOpen = false, emojiDrawerOpen = false, emojiCategory = NOTE_EMOJI_GROUPS[0].id;
       let revision = 0, drawnRows = '', renderedDay = '', loginProblem = '', messageCode = '';
@@ -3761,7 +3988,7 @@
           d += ` L${(c - 10).toFixed(1)},${mid} L${(c - 7).toFixed(1)},${mid - 2.2} L${(c - 4.5).toFixed(1)},${mid} L${(c - 2.5).toFixed(1)},${mid + 3.2} L${c.toFixed(1)},${(mid - amp).toFixed(1)} L${(c + 2.8).toFixed(1)},${mid + 4.5} L${(c + 5).toFixed(1)},${mid} L${(c + 8.5).toFixed(1)},${mid - 2.8} L${(c + 12).toFixed(1)},${mid}`;
         }
         d += ` L${w},${mid}`;
-        svg.innerHTML = `<defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="${color}" stop-opacity=".18"/><stop offset="85%" stop-color="${color}" stop-opacity=".95"/><stop offset="100%" stop-color="#fff" stop-opacity="1"/></linearGradient></defs><path d="${d}" fill="none" stroke="${color}" stroke-width="1.2" opacity=".24"/><path class="hb-ecg-scan" d="${d}" fill="none" stroke="url(#${id})" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="140 80" style="--ecg-dur:${pose.ecgDur}"/>`;
+        svg.innerHTML = `<defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="${color}" stop-opacity=".18"/><stop offset="85%" stop-color="${color}" stop-opacity=".95"/><stop offset="100%" stop-color="#fff" stop-opacity="1"/></linearGradient></defs><path d="${d}" fill="none" stroke="${color}" stroke-width="1.2" opacity=".24"/><path class="hb-ecg-scan" d="${d}" fill="none" stroke="url(#${id})" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="--ecg-dur:${pose.ecgDur}"/>`;
         return svg;
       }
 
@@ -4075,7 +4302,7 @@
           const bpm = recentHeartbeatBpm(points, now);
           return { ...updated, _hb: { bpm, pose: poseFromBpm(bpm) } };
         });
-        const showNotes = ranking?.notesEnabled === true;
+        const showNotes = ranking?.notesEnabled === true && session?.notesEnabled !== false;
         const signature = JSON.stringify([rankingMode, rankDays, ranking?.windowStart, username, showNotes, rows]);
         if (signature === drawnRows) return;
         drawnRows = signature;
@@ -4125,7 +4352,7 @@
         container.style.removeProperty('--ladder-badge-width');
         let max = 0;
         for (const badge of container.querySelectorAll('.rank-badge')) {
-          max = Math.max(max, badge.getBoundingClientRect?.().width ?? 0);
+          max = Math.max(max, (badge.getBoundingClientRect?.().width ?? 0) / (badge.currentCSSZoom || 1));
         }
         if (max > 0) container.style.setProperty('--ladder-badge-width', `${Math.ceil(max)}px`);
       }
@@ -4253,20 +4480,27 @@
         const drawer = element('emoji-drawer');
         drawer.hidden = !emojiDrawerOpen;
         if (!emojiDrawerOpen) return;
-        const quick = element('emoji-quick');
-        if (!quick.childElementCount) {
-          quick.replaceChildren(...QUICK_NOTE_EMOJIS.map(emoji =>
-            el('button.ladder-emoji-btn', { type: 'button', 'data-note-emoji': emoji, title: emoji, 'aria-label': emoji, text: emoji })));
+        const quick = element('emoji-quick'), categories = element('emoji-cats'), grid = element('emoji-grid');
+        const emojiButton = emoji => el('button.ladder-emoji-btn', {
+          type: 'button', 'data-note-emoji': emoji, title: emoji, 'aria-label': emoji, text: emoji
+        });
+        if (!quick.childElementCount) quick.replaceChildren(...QUICK_NOTE_EMOJIS.map(emojiButton));
+        if (!categories.childElementCount) {
+          categories.replaceChildren(...NOTE_EMOJI_GROUPS.map(cat =>
+            el('button.ladder-emoji-cat', { type: 'button', 'data-emoji-cat': cat.id })));
         }
-        element('emoji-cats').replaceChildren(...NOTE_EMOJI_GROUPS.map(cat =>
-          el('button.ladder-emoji-cat', {
-            type: 'button', 'data-emoji-cat': cat.id,
-            'aria-pressed': String(cat.id === emojiCategory),
-            text: t(cat.key)
-          })));
+        // Keep the pressed button alive between input blur and click, and during board refreshes.
+        NOTE_EMOJI_GROUPS.forEach((cat, index) => {
+          const button = categories.children[index], label = t(cat.key);
+          if (button.textContent !== label) button.textContent = label;
+        });
         const active = NOTE_EMOJI_GROUPS.find(cat => cat.id === emojiCategory) ?? NOTE_EMOJI_GROUPS[0];
-        element('emoji-grid').replaceChildren(...active.items.map(emoji =>
-          el('button.ladder-emoji-btn', { type: 'button', 'data-note-emoji': emoji, title: emoji, 'aria-label': emoji, text: emoji })));
+        if (grid.dataset.category === active.id) return;
+        grid.dataset.category = active.id;
+        for (const button of categories.children) {
+          button.setAttribute('aria-pressed', String(button.dataset.emojiCat === active.id));
+        }
+        grid.replaceChildren(...active.items.map(emojiButton));
       }
 
       function renderColorDrawer(previewSource) {
@@ -4307,22 +4541,58 @@
         } else {
           preview.textContent = sample;
         }
-        element('color-presets').replaceChildren(...NOTE_GRADIENT_PRESETS.map(preset => {
-          const key = preset.join(',');
-          const btn = el('button.ladder-gradient-preset', {
-            type: 'button', 'data-gradient-preset': key,
-            'aria-pressed': String(noteSelectedColor === key),
-            title: key, 'aria-label': key
-          });
-          btn.style.setProperty('--p1', preset[0]);
-          btn.style.setProperty('--p2', preset[1]);
-          btn.style.setProperty('--p3', preset[2]);
-          return btn;
-        }));
+        const presets = element('color-presets');
+        if (!presets.childElementCount) {
+          presets.replaceChildren(...NOTE_GRADIENT_PRESETS.map(preset => {
+            const key = preset.join(',');
+            const btn = el('button.ladder-gradient-preset', {
+              type: 'button', 'data-gradient-preset': key, title: key, 'aria-label': key
+            });
+            btn.style.setProperty('--p1', preset[0]);
+            btn.style.setProperty('--p2', preset[1]);
+            btn.style.setProperty('--p3', preset[2]);
+            return btn;
+          }));
+        }
+        for (const button of presets.children) {
+          const selected = String(button.dataset.gradientPreset === noteSelectedColor);
+          if (button.getAttribute('aria-pressed') !== selected) button.setAttribute('aria-pressed', selected);
+        }
         element('color-reset').disabled = !noteSelectedColor;
       }
 
-      function renderNoteEditor(snapshot, signedIn, account) {
+      const noteToggle = element('note-toggle');
+      noteToggle.addEventListener('click', () => {
+        const open = noteToggle.getAttribute('aria-expanded') !== 'true';
+        noteToggle.setAttribute('aria-expanded', String(open));
+        if (open) element('note-input').focus();
+      }, { signal: lifetime.signal });
+      function updateSession(next) {
+        const previous = session;
+        session = next;
+        if (next.notesEnabled === false) {
+          for (const board of cachedRankings.values()) board.notesEnabled = false;
+        }
+        const accountChanged = !next.signedIn || previous?.board?.username !== next.board?.username;
+        const lostEditor = previous?.notesEnabled && !previous.board?.banned && (!next.notesEnabled || next.board?.banned);
+        if (previous?.signedIn && (accountChanged || lostEditor)) {
+          // A logout or admin change can arrive even when this tab isn't being drawn.
+          pendingNote = undefined;
+          noteServerValue = noteServerColor = noteSelectedColor = '';
+          noteGradientDraft = [...DEFAULT_GRADIENT_STOPS];
+          noteDirty = noteEditorFocused = false;
+          noteFeedback = null;
+          element('note-input').value = '';
+          noteToggle.setAttribute('aria-expanded', 'false');
+          emojiDrawerOpen = colorDrawerOpen = false;
+          renderEmojiPicker();
+          renderColorDrawer('');
+        }
+      }
+
+      function renderNoteEditor() {
+        const snapshot = session ?? {}, account = snapshot.board ?? {};
+        const signedIn = snapshot.signedIn ?? account.authenticated;
         const editor = element('note-editor');
         const input = element('note-input');
         const save = element('note-save');
@@ -4332,30 +4602,9 @@
         const visible = Boolean(signedIn && !account.banned && snapshot.notesEnabled === true);
         editor.hidden = !visible;
         if (!visible) {
+          noteToggle.setAttribute('aria-expanded', 'false');
           noteEditorFocused = false;
           meta.hidden = true;
-          if (emojiDrawerOpen) {
-            emojiDrawerOpen = false;
-            element('emoji-drawer').hidden = true;
-            element('emoji-toggle').setAttribute('aria-expanded', 'false');
-          }
-          if (colorDrawerOpen) {
-            colorDrawerOpen = false;
-            element('color-drawer').hidden = true;
-            element('color-toggle').setAttribute('aria-expanded', 'false');
-          }
-          if (!signedIn || account.banned || snapshot.notesEnabled === false) {
-            noteServerValue = '';
-            noteServerColor = '';
-            noteSelectedColor = '';
-            noteGradientDraft = [...DEFAULT_GRADIENT_STOPS];
-            noteDirty = false;
-            noteFeedback = null;
-            if (input.value) input.value = '';
-            input.removeAttribute('data-note-color');
-            input.removeAttribute('data-note-gradient');
-            input.style.removeProperty('--note-c2');
-          }
           return;
         }
         const serverNote = typeof account.note === 'string' ? account.note : '';
@@ -4363,7 +4612,7 @@
         if (serverNote !== noteServerValue || serverColor !== noteServerColor) {
           noteServerValue = serverNote;
           noteServerColor = serverColor;
-          if (!noteDirty && !noteSaving) {
+          if (!noteDirty && !pendingNote) {
             input.value = serverNote;
             noteSelectedColor = serverColor;
             const syncedStops = parseNoteGradient(serverColor);
@@ -4371,7 +4620,7 @@
           }
         }
         const inspected = inspectNote(input.value);
-        input.disabled = noteSaving;
+        input.disabled = Boolean(pendingNote);
         input.classList.toggle('is-over', inspected.over);
         const gradientStops = parseNoteGradient(noteSelectedColor);
         if (gradientStops) {
@@ -4389,7 +4638,7 @@
         }
         count.textContent = `${inspected.length} / ${MAX_NOTE_LENGTH}`;
         count.classList.toggle('is-over', inspected.over);
-        save.disabled = noteSaving || inspected.over;
+        save.disabled = Boolean(pendingNote) || inspected.over;
         let feedbackText = '';
         if (inspected.over) {
           feedbackText = t('note-too-long', locale.number(MAX_NOTE_LENGTH));
@@ -4417,29 +4666,26 @@
         noteFeedback = null;
         input.focus();
         try { input.setSelectionRange(caret, caret); } catch {}
-        renderNoteEditor(session ?? {}, Boolean(session?.signedIn), session?.board ?? {});
+        renderNoteEditor();
       }
 
       async function saveNote() {
-        if (noteSaving || lifetime.signal.aborted) return;
+        if (pendingNote || lifetime.signal.aborted || !session?.signedIn || !session.notesEnabled || session.board?.banned) return;
         const input = element('note-input');
         const inspected = inspectNote(input.value);
         if (inspected.over) {
           noteFeedback = { kind: 'error', key: 'note-too-long' };
-          renderNoteEditor(session ?? {}, Boolean(session?.signedIn), session?.board ?? {});
+          renderNoteEditor();
           return;
         }
-        noteSaving = true;
         noteFeedback = null;
-        renderNoteEditor(session ?? {}, Boolean(session?.signedIn), session?.board ?? {});
-        let result;
-        try {
-          result = await request('note', { note: inspected.note, noteColor: inspected.note ? noteSelectedColor : '' });
-        } finally {
-          noteSaving = false;
-        }
-        if (lifetime.signal.aborted) return;
-        if (typeof result.signedIn === 'boolean') session = result;
+        const pending = request('note', { note: inspected.note, noteColor: inspected.note ? noteSelectedColor : '' });
+        pendingNote = pending;
+        renderNoteEditor();
+        const result = await pending;
+        if (pending !== pendingNote || lifetime.signal.aborted) return;
+        pendingNote = undefined;
+        if (typeof result.signedIn === 'boolean') updateSession(result);
         if (result.code === 'note_saved') {
           noteServerValue = typeof result.note === 'string' ? result.note : inspected.note;
           noteServerColor = noteServerValue ? normalizeNoteColor(result.noteColor) : '';
@@ -4509,7 +4755,7 @@
         element('rows').setAttribute('aria-label', t(speedBoard ? 'leaderboard-speed-tab' : 'period-rankings'));
         element('empty').textContent = t('empty-rankings');
         const username = signedIn ? account.username : '';
-        renderNoteEditor(snapshot, signedIn, account);
+        renderNoteEditor();
         renderRows(ranking?.rows ?? [], username, ranking);
         element('empty').hidden = !ranking || rankingNodes.size > 0;
         if (signedIn) renderAccount(username);
@@ -4540,7 +4786,7 @@
           const result = await request('session');
           if (lifetime.signal.aborted || revision !== requestedAt || requestedVersion !== sessionPushVersion ||
               typeof result.signedIn !== 'boolean') return;
-          session = result;
+          updateSession(result);
           scheduleRender();
         } finally { restoringSession = false; }
       }
@@ -4644,7 +4890,7 @@
         } finally { busy = false; }
         if (lifetime.signal.aborted) return;
         if (revision !== requestedAt) { render(); return; }
-        if (typeof result.signedIn === 'boolean') session = result;
+        if (typeof result.signedIn === 'boolean') updateSession(result);
         render(result.code);
       }
 
@@ -4661,7 +4907,7 @@
         revision++;
         pendingLogin = undefined;
         if (result.code === 'signed_in') {
-          if (typeof result.signedIn === 'boolean') session = result;
+          if (typeof result.signedIn === 'boolean') updateSession(result);
           render(result.code);
         } else {
           loginProblem = Date.now() >= attempt.expiresAt ? 'login_expired' : result.code;
@@ -4779,7 +5025,7 @@
       element('note-input').addEventListener('input', () => {
         noteDirty = true;
         noteFeedback = null;
-        renderNoteEditor(session ?? {}, Boolean(session?.signedIn), session?.board ?? {});
+        renderNoteEditor();
       });
       element('note-input').addEventListener('keydown', event => {
         if (event.key === 'Enter' && !event.isComposing) {
@@ -4792,13 +5038,13 @@
         colorDrawerOpen = !colorDrawerOpen;
         if (colorDrawerOpen) emojiDrawerOpen = false;
         else noteEditorFocused = false;
-        renderNoteEditor(session ?? {}, Boolean(session?.signedIn), session?.board ?? {});
+        renderNoteEditor();
       });
       element('emoji-toggle').addEventListener('click', () => {
         emojiDrawerOpen = !emojiDrawerOpen;
         if (emojiDrawerOpen) colorDrawerOpen = false;
         else noteEditorFocused = false;
-        renderNoteEditor(session ?? {}, Boolean(session?.signedIn), session?.board ?? {});
+        renderNoteEditor();
       });
       for (let i = 0; i < 3; i++) {
         element('color-' + (i + 1)).addEventListener('input', event => {
@@ -4808,24 +5054,24 @@
           noteSelectedColor = noteGradientDraft.join(',');
           noteDirty = true;
           noteFeedback = null;
-          renderNoteEditor(session ?? {}, Boolean(session?.signedIn), session?.board ?? {});
+          renderNoteEditor();
         });
       }
       element('color-reset').addEventListener('click', () => {
         noteSelectedColor = '';
         noteDirty = true;
         noteFeedback = null;
-        renderNoteEditor(session ?? {}, Boolean(session?.signedIn), session?.board ?? {});
+        renderNoteEditor();
       });
       element('note-input').addEventListener('focus', () => {
         if (noteEditorFocused) return;
         noteEditorFocused = true;
-        renderNoteEditor(session ?? {}, Boolean(session?.signedIn), session?.board ?? {});
+        renderNoteEditor();
       });
       element('note-input').addEventListener('blur', () => {
         if (!noteEditorFocused) return;
         noteEditorFocused = false;
-        renderNoteEditor(session ?? {}, Boolean(session?.signedIn), session?.board ?? {});
+        renderNoteEditor();
       });
       element('note-editor').addEventListener('click', event => {
         const emojiBtn = event.target.closest?.('[data-note-emoji]');
@@ -4841,7 +5087,7 @@
             noteSelectedColor = stops.join(',');
             noteDirty = true;
             noteFeedback = null;
-            renderNoteEditor(session ?? {}, Boolean(session?.signedIn), session?.board ?? {});
+            renderNoteEditor();
           }
           return;
         }
@@ -4854,7 +5100,7 @@
       rankingSubscription = bridge.on?.('tps.leaderboard.session', next => {
         if (lifetime.signal.aborted || typeof next?.signedIn !== 'boolean') return;
         sessionPushVersion += 1;
-        session = next;
+        updateSession(next);
         scheduleRender();
       });
       rankingPreferenceSubscription = bridge.on?.('tps.leaderboard.ranking-preference', preference => {
@@ -4959,6 +5205,51 @@
         input.addEventListener('input', () => update(false));
         input.addEventListener('change', () => update(true));
       }
+
+      const DENSITY_KEY = 'tps:panel-density', SCALE_KEY = 'tps:panel-scale';
+      const densityButtons = [...byId('settings-density').querySelectorAll('button')];
+      const scaleInput = byId('settings-scale');
+      function panelDensity(mode, width, height) {
+        if (mode !== 'auto') return mode;
+        if (height < 800 || width < 340) return 'compact';
+        return height < 1000 || width < 380 ? 'standard' : 'comfortable';
+      }
+      function panelScale(value) {
+        const percent = Number(value);
+        return Number.isFinite(percent) && percent > 0 ? Math.min(120, Math.max(70, Math.round(percent))) : 100;
+      }
+      const savedMode = readStore(DENSITY_KEY);
+      let densityMode = densityButtons.some(button => button.value === savedMode) ? savedMode : 'auto';
+      scaleInput.value = String(panelScale(readStore(SCALE_KEY)));
+      function updateDensity() {
+        const next = panelDensity(densityMode, window.innerWidth, window.innerHeight);
+        if (panelMain.dataset.density === next) return;
+        // Keep the editor open if a resize happens while typing.
+        if (next === 'compact' && byId('ladder-note-editor').contains(document.activeElement)) {
+          byId('ladder-note-toggle').setAttribute('aria-expanded', 'true');
+        }
+        panelMain.dataset.density = next;
+      }
+      function applyScale(persist) {
+        const percent = panelScale(scaleInput.value);
+        byId('settings-scale-value').value = percent + '%';
+        scaleInput.setAttribute('aria-valuetext', percent + '%');
+        if (densityMode === 'custom') panelMain.style.setProperty('--panel-zoom', String(percent / 100));
+        else panelMain.style.removeProperty('--panel-zoom');
+        if (persist) writeStore(SCALE_KEY, String(percent));
+      }
+      function setDensity(mode, persist = false) {
+        densityMode = mode;
+        for (const button of densityButtons) button.setAttribute('aria-pressed', String(button.value === mode));
+        byId('settings-scale-row').hidden = mode !== 'custom';
+        updateDensity();
+        applyScale(false);
+        if (persist) writeStore(DENSITY_KEY, mode === 'auto' ? null : mode);
+      }
+      for (const button of densityButtons) button.addEventListener('click', () => setDensity(button.value, true), listen);
+      onEdit(scaleInput, applyScale);
+      window.addEventListener('resize', updateDensity, listen);
+      setDensity(densityMode);
 
       // The uncropped original stays in IndexedDB so a later edit can re-crop it; it is read only when editing.
       function withBgStore(mode, run) {
@@ -5156,6 +5447,21 @@
         if (!cardCustomColor) cardColorInput.value = cardColorFallback();
       });
       themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+
+      const SETTINGS_OPACITY_KEY = 'tps:settings-opacity';
+      const settingsOpacity = byId('settings-opacity');
+      function applySettingsOpacity(value, persist = false) {
+        const percent = clampInt(value, 0, 100, 50);
+        const label = percent + '%';
+        dialog.style.setProperty('--settings-opacity', label);
+        dialog.toggleAttribute('data-transparent', percent === 0);
+        settingsOpacity.value = String(percent);
+        settingsOpacity.setAttribute('aria-valuetext', label);
+        byId('settings-opacity-value').value = label;
+        if (persist) writeStore(SETTINGS_OPACITY_KEY, percent === 50 ? null : String(percent));
+      }
+      applySettingsOpacity(readStore(SETTINGS_OPACITY_KEY)?.trim() || 50);
+      onEdit(settingsOpacity, persist => applySettingsOpacity(settingsOpacity.value, persist));
 
       const CARD_COLOR_KEY = 'tps:panel-card-color', CARD_OPACITY_KEY = 'tps:panel-card-opacity';
       const [cardColorInput, cardOpacityInput, cardOpacityValue, cardReset] =

@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- The first slider in Theme adjusts the dialog background from 0% to 100% opacity. It defaults to 50% and remembers your choice independently of card opacity.
+- All three tabs now adapt to the sidebar size. Theme remembers Auto, Comfortable, Standard, Compact, or a custom zoom from 70% to 120%. Collapse the activity star map to see more models, or open the note editor from the speech bubble in Compact mode.
 - Added leaderboard **Notes** with a compact inline editor placed between the account card and rankings, featuring collapsible 3-color gradient palette and emoji picker buttons beside Post, a 40 visible character limit, and speech-bubble display beneath ranked cards across usage and speed boards.
 - Added server-side atomic persistence in `notes.json` (zero local database/cache storage on clients) and a global admin toggle (`/admin`) to hide or restore notes across all users.
 

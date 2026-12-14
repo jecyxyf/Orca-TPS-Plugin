@@ -85,7 +85,8 @@ export function createTokensManagerJobs({
     const owner = worker.threadId;
     worker.on('message', result => {
       if (stopped) return;
-      if (!result?.unchanged) snapshot = result;
+      // A toggle queued while the worker was busy supersedes this result.
+      if (!result?.unchanged && !notesEnabledDirty) snapshot = result;
       rankBusy = false;
       if (roundPending || changes.size || noteChanges.size || notesEnabledDirty) dispatchRank();
     });
@@ -169,6 +170,21 @@ export function createTokensManagerJobs({
       const target = Boolean(enabled);
       if (target === notesEnabled) return;
       notesEnabled = target;
+      // Hide notes immediately, even while an earlier ranking round is in flight.
+      // Do this once per admin disable, keeping ordinary snapshot reads zero-copy.
+      if (!target && snapshot) {
+        for (const mode of ['hourly', 'calendar']) {
+          const view = JSON.parse(new TextDecoder().decode(snapshot[mode]));
+          view.notesEnabled = false;
+          for (const board of Object.values(view.boards)) {
+            for (const row of board.rows) {
+              delete row.note;
+              delete row.noteColor;
+            }
+          }
+          snapshot[mode] = new TextEncoder().encode(JSON.stringify(view));
+        }
+      }
       notesEnabledDirty = true;
       dispatchRank();
     },

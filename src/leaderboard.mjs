@@ -46,7 +46,7 @@ export function startLeaderboard(orca, {
   const host = orca.host;
   const revocations = new Map();
   let token = '', login, username = '', accountId, banned = false, sessionProblem = '';
-  let notesEnabled = false, currentNote = '', currentNoteColor = '', noteSyncPending;
+  let notesEnabled = false, currentNote = '', currentNoteColor = '', noteRevision = 0;
   let credentialWrite = Promise.resolve(), accountWrite = Promise.resolve(), credentialStorageFailed = false;
   let rankingAccess, rankingPreferenceWrite = Promise.resolve();
   let lastUpload = null, lastSyncAt = null, sessionSignature;
@@ -143,8 +143,8 @@ export function startLeaderboard(orca, {
       rememberUsername('');
       sessionProblem = problem;
       banned = false;
-      currentNote = '';
-      currentNoteColor = '';
+      noteRevision++;
+      setOwnNote();
       lastUpload = null;
       publishSession();
     }
@@ -213,29 +213,35 @@ export function startLeaderboard(orca, {
     };
   }
 
+  function setOwnNote(source) {
+    const note = notesEnabled && !banned && validLeaderboardNote(source?.note) ? source.note : '';
+    const color = note && validLeaderboardNoteColor(source.noteColor) ? source.noteColor : '';
+    if (note === currentNote && color === currentNoteColor) return false;
+    currentNote = note;
+    currentNoteColor = color;
+    return true;
+  }
+
   function applyNotesEnabled(value) {
     if (typeof value !== 'boolean' || value === notesEnabled) return;
     notesEnabled = value;
     if (!notesEnabled) {
-      currentNote = '';
-      currentNoteColor = '';
+      noteRevision++;
+      setOwnNote();
+      windows.clear();
+      calendarWindows.clear();
     } else if (token && !banned) void syncOwnNote();
     publishSession();
   }
 
-  function syncOwnNote() {
-    if (!token || banned || noteSyncPending || lifetime.signal.aborted) return Promise.resolve();
-    const current = token;
-    noteSyncPending = request(TOKENS_LEADERBOARD + '/account').then(result => {
-      if (token !== current || lifetime.signal.aborted) return;
-      if (typeof result.notesEnabled === 'boolean') notesEnabled = result.notesEnabled;
-      if (result.banned === true) banned = true;
-      currentNote = notesEnabled && !banned && typeof result.note === 'string' &&
-        (result.note === '' || validLeaderboardNote(result.note)) ? result.note : '';
-      currentNoteColor = currentNote && validLeaderboardNoteColor(result.noteColor) ? result.noteColor : '';
-      publishSession();
-    }).finally(() => { noteSyncPending = undefined; });
-    return noteSyncPending;
+  async function syncOwnNote() {
+    const requestedAt = noteRevision;
+    const result = await request(TOKENS_LEADERBOARD + '/account');
+    if (requestedAt !== noteRevision || lifetime.signal.aborted || typeof result.notesEnabled !== 'boolean') return;
+    if (!result.notesEnabled) return applyNotesEnabled(false);
+    if (result.banned === true) banned = true;
+    setOwnNote(result);
+    publishSession();
   }
 
   function observeSnapshotNote(boards) {
@@ -243,13 +249,7 @@ export function startLeaderboard(orca, {
     for (const board of Object.values(boards)) {
       const own = board?.rows?.find?.(row => row.username === username);
       if (!own) continue;
-      const next = typeof own.note === 'string' && validLeaderboardNote(own.note) ? own.note : '';
-      const nextColor = next && validLeaderboardNoteColor(own.noteColor) ? own.noteColor : '';
-      if (next !== currentNote || nextColor !== currentNoteColor) {
-        currentNote = next;
-        currentNoteColor = nextColor;
-        publishSession();
-      }
+      if (setOwnNote(own)) publishSession();
       return;
     }
   }
@@ -376,14 +376,15 @@ export function startLeaderboard(orca, {
         const cached = await view.load(hours, signal);
         return { ranking: cached ? { boards: cached.boards, updatedAt: cached.updatedAt } : null };
       }
+      const requestedAt = noteRevision;
       const result = await view.fetch(hours, payload.force === true, signal);
       if (signal.aborted) return {};
       const { updatedAt, boards, code, cutoffAt, nextAt, refreshAt, notesEnabled: serverNotesEnabled } = result;
-      if (boards) {
+      if (boards && requestedAt === noteRevision) {
         applyNotesEnabled(serverNotesEnabled === true);
         observeSnapshotNote(boards);
       }
-      return boards ? { boards, updatedAt, refreshAt, notesEnabled: serverNotesEnabled === true, ...(nextAt - cutoffAt === HOUR_MS ? { cutoffAt, nextAt } : {}) }
+      return boards ? { boards, updatedAt, refreshAt, notesEnabled: notesEnabled && serverNotesEnabled === true, ...(nextAt - cutoffAt === HOUR_MS ? { cutoffAt, nextAt } : {}) }
         : { updatedAt: null, code: code ?? 'unavailable' };
     }
     await ready;
@@ -421,28 +422,28 @@ export function startLeaderboard(orca, {
         if (!parsed.ok) return { code: parsed.reason === 'too_long' ? 'note_too_long' : 'invalid', ...panelState(days) };
         const noteColor = normalizeLeaderboardNoteColor(payload?.noteColor);
         if (noteColor === null) return { code: 'invalid', ...panelState(days) };
-        const body = { note: parsed.note, ...(parsed.note && noteColor ? { noteColor } : { noteColor: '' }) };
+        const body = { note: parsed.note, noteColor: parsed.note ? noteColor : '' };
+        const requestedAt = ++noteRevision;
         const result = await request(TOKENS_LEADERBOARD + '/note', { body });
-        if (lifetime.signal.aborted) return { code: 'unavailable' };
+        // A later save, account change or admin disable supersedes even a successful reply.
+        if (lifetime.signal.aborted || requestedAt !== noteRevision) return { code: 'unavailable' };
         if (result.ok === true) {
-          if (typeof result.notesEnabled === 'boolean') notesEnabled = result.notesEnabled;
-          currentNote = notesEnabled && typeof result.note === 'string' && (result.note === '' || validLeaderboardNote(result.note))
-            ? result.note : '';
-          currentNoteColor = currentNote && validLeaderboardNoteColor(result.noteColor) ? result.noteColor : '';
+          if (result.notesEnabled === false) {
+            applyNotesEnabled(false);
+            return { code: 'notes_disabled', ...panelState(days) };
+          }
+          noteRevision++;
+          setOwnNote(result);
           publishSession();
           return { code: 'note_saved', note: currentNote, noteColor: currentNoteColor, ...panelState(days) };
         }
         if (result.code === 'notes_disabled' || result.code === 'not_found') {
-          notesEnabled = false;
-          currentNote = '';
-          currentNoteColor = '';
-          publishSession();
+          applyNotesEnabled(false);
           return { code: result.code === 'not_found' ? 'server_update_required' : 'notes_disabled', ...panelState(days) };
         }
         if (result.code === 'banned') {
           banned = true;
-          currentNote = '';
-          currentNoteColor = '';
+          setOwnNote();
           managerRetry = now().getTime() + MANAGER_BAN_RECHECK;
           publishSession();
         }
@@ -460,15 +461,16 @@ export function startLeaderboard(orca, {
   function bindManager() {
     if (!token || (managerToken === token && !banned) || managerPending || now().getTime() < managerRetry) return;
     const current = token;
+    const requestedAt = noteRevision;
     managerRetry = now().getTime() + MANAGER_ACCOUNT_RETRY;
     managerPending = request(TOKENS_LEADERBOARD + '/account').then(result => {
       if (token !== current || lifetime.signal.aborted || !(Number.isSafeInteger(result.accountId) && result.accountId > 0)) return;
       accountId = result.accountId;
       banned = result.banned === true;
-      notesEnabled = result.notesEnabled === true;
-      currentNote = notesEnabled && !banned && typeof result.note === 'string' &&
-        (result.note === '' || validLeaderboardNote(result.note)) ? result.note : '';
-      currentNoteColor = currentNote && validLeaderboardNoteColor(result.noteColor) ? result.noteColor : '';
+      if (requestedAt === noteRevision) {
+        notesEnabled = result.notesEnabled === true;
+        setOwnNote(result);
+      }
       managerToken = current;
       if (banned) managerRetry = now().getTime() + MANAGER_BAN_RECHECK;
       else manager.setCredential({ token: current, accountId });
@@ -483,11 +485,12 @@ export function startLeaderboard(orca, {
       if (lifetime.signal.aborted) return;
       const currentTime = now().getTime();
       if (releaseVersion && (token || rankingAccess) && currentTime >= nextServiceVersionCheck) {
+        const requestedAt = noteRevision;
         nextServiceVersionCheck = currentTime + SERVICE_VERSION_REFRESH;
         void request('/healthz', { auth: false, versionHeader: releaseVersion }).then(result => {
           if (lifetime.signal.aborted || result.ok !== true) return;
           onServiceVersion(result.releaseVersion);
-          applyNotesEnabled(result.notesEnabled === true);
+          if (requestedAt === noteRevision) applyNotesEnabled(result.notesEnabled === true);
         });
       }
       revokeSessions();

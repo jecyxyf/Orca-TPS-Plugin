@@ -73,7 +73,7 @@ After a reset, the summary includes **up to 100 of the channel’s most recent r
 
 - **Time range** — Switch between calendar days and rolling hours. Compare token and request totals over 1, 7, 30, or 365 days. Select today or the last 24 hours to see the fastest single request.
 - **Model data** — The colored bar shows each model’s share of usage. Click the cube to sort by usage or the lightning bolt to sort by average speed. Highlights show how much each total increased.
-- **Activity star map** — Each star represents one day. Hover over it to see the date, token usage, and request count.
+- **Activity star map** — Each star represents one day. Hover over it to see the date, token usage, and request count. Click the heading to collapse the map for more model rows or to expand it again.
 - **SSH data sync** — Turn on the switch at the top right to collect usage and sync database replicas with connected SSH hosts. It defaults to off and requires passwordless SSH keys.
 
 <p align="center">
@@ -88,7 +88,7 @@ Turn on **Rankings** to view the boards. Sign in with GitHub and confirm in your
 - **Tiers** run from Challenger through Grandmaster, Master, Diamond, Emerald, and Platinum to Gold.
 - **Usage** — The daily board shows animated characters and a heartbeat based on uploads in the last five minutes. Switch to 7 days for daily usage curves or 30 days for a dot chart.
 - **Speed** ranks each account by its best average generation speed and shows the model, tool, and token count. The top three earn an `S` badge.
-- **Notes** — When enabled on the leaderboard server, signed-in users get a compact note bar between their profile card and the rankings, with collapsible buttons beside Post for a 3-color gradient palette and an emoji picker. Notes support up to 40 visible characters, appear as speech bubbles beneath each ranked card across usage and speed boards, and are never stored in local databases.
+- **Notes** — When the server allows notes, sign in to write up to 40 visible characters between your profile and the rankings. In Compact mode, click the speech bubble beside your account to open or close the editor. Choose a three-color gradient or add emoji before posting. The server keeps only your latest note. It appears below your card only on the usage and speed boards where you rank. Turning off notes hides them for everyone.
 - **Updates** — Once you sign in or enable rankings, the plugin checks the server version. If the server has a newer version, a **NEW** flag appears beside the version number. Hover over it or focus it with Tab to see the latest version and update advice.
 
 <p align="center">
@@ -99,6 +99,8 @@ Turn on **Rankings** to view the boards. Sign in with GitHub and confirm in your
 
 Click the palette at the top right to open **Theme** and preview changes as you make them. The example pairs a starry background with navy cards at 64% opacity.
 
+- **Settings opacity** defaults to 50%. The first slider adjusts the Theme dialog background from fully transparent (0%) to opaque (100%). The plugin saves the setting when you release the slider. Card opacity stays unchanged.
+- **Display density** — Auto adapts all three tabs to the sidebar’s width and height. Choose Comfortable, Standard, or Compact to keep a fixed layout, or select Custom for 70–120% zoom. The plugin remembers your choice and zoom level on this device. The Theme dialog stays at its original size so you can always switch back to Auto.
 - **Background** — Choose an SVG, JPG, PNG, WebP, or GIF up to 2 MB. Drag to reposition, zoom, or reset the image.
 - **Colors** — Set the text, selection, icon, and card colors independently. Adjust card opacity from 0% to 100% or restore the defaults.
 - **Motion** — Adjust the share of twinkling stars (0–100%), their speed (0–2×), and the interval between tool icon animations (0–10 seconds). Set the interval to zero to turn off icon motion.
@@ -106,7 +108,7 @@ Click the palette at the top right to open **Theme** and preview changes as you 
 <table>
   <tr>
     <td width="50%" align="center" valign="top">
-      <a href="./assets/readme/en/theme-settings.png"><img src="./assets/readme/en/theme-settings.webp" width="270" alt="Theme controls for the background, colors, cards, star map, and icon motion"></a><br>
+      <a href="./assets/readme/en/theme-settings.png"><img src="./assets/readme/en/theme-settings.webp" width="270" alt="Theme dialog with settings opacity at 50% and custom panel zoom at 90%"></a><br>
       <sub><b>Theme settings panel</b></sub>
     </td>
     <td width="50%" align="center" valign="top">

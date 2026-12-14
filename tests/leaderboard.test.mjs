@@ -31,11 +31,11 @@ const secretKeyFor = endpoint => {
 };
 const savedToken = (secrets, key = SESSION_SECRET) => JSON.parse(secrets.get(key) ?? '{}').token;
 
-async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVersion, directory: existingDir, defaultNotesEnabled = true } = {}) {
+async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVersion, directory: existingDir, defaultNotesEnabled = true, maxNotes } = {}) {
   const ownDirectory = !existingDir;
   const directory = existingDir ?? await mkdtemp(path.join(tmpdir(), 'tps-board-test-'));
   const store = openLeaderboardStore(path.join(directory, 'leaderboard.bin'));
-  const notesStore = openNotesStore(path.join(directory, 'notes.json'), { defaultEnabled: defaultNotesEnabled });
+  const notesStore = openNotesStore(path.join(directory, 'notes.json'), { defaultEnabled: defaultNotesEnabled, maxNotes });
   const rankings = createTokensRankings(new Map(), { notesEnabled: notesStore.isEnabled(), notes: notesStore.snapshotMap() });
   let clock = START + 3600_000, count = 0;
   const jobs = workers && createTokensManagerJobs({
@@ -70,7 +70,7 @@ async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVe
     tokensJobs: jobs || {
       intervals: TOKENS_DEFAULT_INTERVALS,
       snapshot: () => rankings.publish([], clock, TOKENS_DEFAULT_INTERVALS),
-      setNote: (id, note) => rankings.setNote(id, note),
+      setNote: (id, note, color) => rankings.setNote(id, note, color),
       setNotesEnabled: enabled => rankings.setNotesEnabled(enabled)
     },
     adminEmail: 'staff@example.test', maxTokens: 1_000_000, fetcher: mockGitHub, now: () => clock,
@@ -145,7 +145,7 @@ async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVe
   const form = (route, cookie, fields, origin = ORIGIN) => call(route, {
     method: 'POST', headers: { cookie, origin }, body: new URLSearchParams(fields)
   });
-  return { call, advance, login, get, websiteLogin, authorizePlugin, form, endpoint, clock: () => clock };
+  return { call, advance, login, get, websiteLogin, authorizePlugin, form, endpoint, rankings, clock: () => clock };
 }
 
 const managerClient = () => ({
@@ -1071,6 +1071,113 @@ test('leaderboard note validation counts grapheme clusters, strips invisible con
   const stripped = parseLeaderboardNote(zalgo);
   assert.equal(stripped.ok, true);
   assert.equal(stripped.note, 'a\u0301\u0302');
+});
+
+test('each account keeps only its latest note and edits preserve eviction order across restarts', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tps-note-order-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filename = path.join(dir, 'notes.json');
+  const notes = openNotesStore(filename, { maxNotes: 2 });
+  await notes.setNote(1, 'first');
+  await notes.setNote(2, 'second');
+  for (let i = 0; i < 4; i++) {
+    const result = await notes.setNote(1, 'edit ' + i, { color: 'blue' });
+    assert.equal(result.evictedAccountId, undefined);
+    assert.equal(notes.snapshotMap().size, 2);
+  }
+  await notes.close();
+  const restored = openNotesStore(filename, { maxNotes: 2 });
+  assert.equal((await restored.setNote(3, 'third')).evictedAccountId, 2);
+  assert.equal(restored.get(2), '');
+  assert.deepEqual(restored.getEntry(1), { note: 'edit 3', noteColor: 'blue' });
+  assert.equal(restored.snapshotMap().size, 2);
+  await restored.close();
+});
+
+test('only ranked accounts display their latest note, and eviction removes it from every board', async t => {
+  const api = await fixture(t, ['alice', 'bob'], { maxNotes: 1 });
+  const alice = await api.login(), bob = await api.login();
+  const post = async (token, note) => {
+    const response = await api.call('/api/tokens-manager/note', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note, noteColor: 'purple' })
+    });
+    assert.equal(response.status, 200);
+  };
+  const rank = (id, username) => ({
+    account: { id, username }, sequence: id, receivedAt: api.clock(),
+    packet: {
+      deviceGuid: randomUUID(), accountId: id, publishedAt: api.clock(), timeZone: 'Asia/Shanghai',
+      hours: [[START, 1200]], daily: [[TODAY, 1200]],
+      samples: [[String(id).repeat(24), api.clock() - 60_000, 1200, 88.5, 'model', 'cli']]
+    }
+  });
+  const publish = (...entries) => api.rankings.publish(entries, api.clock(), TOKENS_DEFAULT_INTERVALS);
+  await post(alice, 'original');
+  await post(alice, 'latest');
+  assert.deepEqual(publish().boards[24].rows, []);
+  assert.equal(publish(rank(1, 'alice')).boards[24].rows[0].note, 'latest');
+  await post(bob, 'waiting');
+  assert.equal((await (await api.get(alice)).json()).note, '');
+  const snapshot = publish();
+  for (const boards of [snapshot.boards, snapshot.calendar.boards]) {
+    for (const board of Object.values(boards)) {
+      assert.deepEqual(board.rows.map(row => row.username), ['alice']);
+      assert.equal(board.rows[0].note, undefined);
+      assert.equal(board.rows[0].noteColor, undefined);
+    }
+  }
+  const bobRow = publish(rank(2, 'bob')).boards[24].rows.find(row => row.username === 'bob');
+  assert.equal(bobRow.note, 'waiting');
+  assert.equal(bobRow.noteColor, 'purple');
+});
+
+test('late note replies cannot update another account after signing out and back in', async t => {
+  let handle;
+  const started = Promise.withResolvers(), reply = Promise.withResolvers();
+  const stop = startLeaderboard({
+    grantedCapabilities: ['secrets:own'],
+    host: { has: () => true, call: async method => method === 'secrets.get'
+      ? { value: JSON.stringify({ origin: ORIGIN, token: 'a'.repeat(43) }) } : {} },
+    storage: { get: async () => undefined, set: async () => {} },
+    panels: { handle: (_, callback) => { handle = callback; return { dispose() {} }; } }
+  }, {
+    endpoint: ORIGIN, manager: managerClient(),
+    async fetcher(url, options) {
+      if (url.pathname.endsWith('/account')) {
+        const alice = options.headers.Authorization === 'Bearer ' + 'a'.repeat(43);
+        return Response.json({ accountId: alice ? 1 : 2, username: alice ? 'alice' : 'bob',
+          notesEnabled: true, note: alice ? 'first' : 'second' });
+      }
+      if (url.pathname.endsWith('/note')) {
+        started.resolve();
+        return reply.promise;
+      }
+      if (url.pathname.endsWith('/poll')) return Response.json({ username: 'bob', token: 'b'.repeat(43) });
+      return Response.json({ ok: true });
+    }
+  });
+  t.after(stop);
+  async function waitForNote(note) {
+    for (let i = 0; i < 80; i++) {
+      if ((await handle({ action: 'session' })).board.note === note) return;
+      await delay(30);
+    }
+    assert.fail('account note was not loaded');
+  }
+  await waitForNote('first');
+  const pending = handle({ action: 'note', note: 'late' });
+  await started.promise;
+  await handle({ action: 'logout' });
+  await handle({ action: 'login' });
+  assert.equal((await handle({ action: 'poll' })).code, 'signed_in');
+  await waitForNote('second');
+  reply.resolve(Response.json({ ok: true, notesEnabled: true, note: 'late', noteColor: 'blue' }));
+  assert.notEqual((await pending).code, 'note_saved');
+  const { board } = await handle({ action: 'session' });
+  assert.equal(board.username, 'bob');
+  assert.equal(board.note, 'second');
+  assert.equal(board.noteColor, '');
 });
 
 test('notes persist in notes.json across server restarts, obey the admin toggle, clear on ban, and stay out of local cache', async t => {

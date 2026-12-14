@@ -568,6 +568,7 @@ export function createLeaderboardServer({
       if (result.reason === 'disabled') return send(res, 403, { code: 'notes_disabled' });
       return send(res, 400, { code: result.reason === 'too_long' ? 'note_too_long' : 'invalid' });
     }
+    if (result.evictedAccountId !== undefined) tokensJobs?.setNote?.(result.evictedAccountId, '');
     if (result.changed) tokensJobs?.setNote?.(account.id, result.note, result.noteColor);
     return send(res, 200, { ok: true, note: result.note, noteColor: result.noteColor, notesEnabled: notes.isEnabled() });
   }

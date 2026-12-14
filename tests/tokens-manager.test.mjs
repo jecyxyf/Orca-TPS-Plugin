@@ -832,6 +832,24 @@ test('publishes every three seconds and retains successful uploads through an un
   assert.equal((await upload(packet(guid, 150))).status, 202);
   const returned = await waitForSnapshot(next => next.version > kept.version);
   assert.equal(returned.boards[24].rows[0].tokens, 550);
+
+  jobs.setNote(11, 'visible', 'purple');
+  await waitForSnapshot(next => next.boards[24].rows[0]?.note === 'visible');
+  jobs.setNote(11, 'in flight', 'blue');
+  jobs.setNotesEnabled(false);
+  // Read before yielding to the worker. Neither cached response may expose the old note.
+  for (const mode of ['hourly', 'calendar']) {
+    const hidden = JSON.parse(new TextDecoder().decode(jobs.snapshot(mode)));
+    assert.equal(hidden.notesEnabled, false);
+    for (const board of Object.values(hidden.boards)) {
+      for (const row of board.rows) {
+        assert.equal(row.note, undefined);
+        assert.equal(row.noteColor, undefined);
+      }
+    }
+  }
+  jobs.setNotesEnabled(true);
+  await waitForSnapshot(next => next.notesEnabled && next.boards[24].rows[0]?.note === 'in flight');
 });
 
 

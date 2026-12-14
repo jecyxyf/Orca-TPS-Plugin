@@ -52,6 +52,15 @@ function parseNotesState(raw, defaultEnabled, maxNotes) {
     if (!entry) continue;
     notes.set(id, entry);
   }
+  // JSON objects with numeric keys enumerate by account ID. Restore edit order on restart.
+  if (Array.isArray(parsed.order)) {
+    for (const id of parsed.order) {
+      const entry = notes.get(id);
+      if (!entry) continue;
+      notes.delete(id);
+      notes.set(id, entry);
+    }
+  }
   while (notes.size > maxNotes) notes.delete(notes.keys().next().value);
   return { enabled, notes };
 }
@@ -61,7 +70,8 @@ async function writeNotesAtomically(filename, enabled, notes) {
   const payload = Buffer.from(JSON.stringify({
     version: 1,
     enabled,
-    notes: serializeNotes(notes)
+    notes: serializeNotes(notes),
+    order: [...notes.keys()]
   }), 'utf8');
   const temporary = `${filename}.${randomUUID()}.next`;
   let handle;
@@ -79,6 +89,7 @@ async function writeNotesAtomically(filename, enabled, notes) {
 }
 
 export function openNotesStore(filename = null, { defaultEnabled = true, maxNotes = MAX_STORED_NOTES } = {}) {
+  if (!Number.isSafeInteger(maxNotes) || maxNotes < 1) throw new RangeError('Invalid note limit');
   let enabled = Boolean(defaultEnabled);
   let notes = new Map();
   if (filename) {
@@ -131,13 +142,12 @@ export function openNotesStore(filename = null, { defaultEnabled = true, maxNote
         }
         const next = new Map(notes);
         next.delete(accountId);
-        if (parsed.note) {
-          next.set(accountId, { text: parsed.note, color: nextColor });
-          while (next.size > maxNotes) next.delete(next.keys().next().value);
-        }
+        if (parsed.note) next.set(accountId, { text: parsed.note, color: nextColor });
+        const evictedAccountId = next.size > maxNotes ? next.keys().next().value : undefined;
+        if (evictedAccountId !== undefined) next.delete(evictedAccountId);
         if (filename) await writeNotesAtomically(filename, enabled, next);
         notes = next;
-        return { ok: true, changed: true, note: parsed.note, noteColor: nextColor };
+        return { ok: true, changed: true, note: parsed.note, noteColor: nextColor, evictedAccountId };
       });
     },
     deleteNote(accountId) {
