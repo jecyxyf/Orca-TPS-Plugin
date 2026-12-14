@@ -7,17 +7,6 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/jecyxyf/Orca-TPS-Plugin?style=social)](https://github.com/jecyxyf/Orca-TPS-Plugin)
 
-> [!NOTE]
-> **Before you start**
->
-> Just a fun side-project plugin — spaghetti code, if it works, it works.
->
-> - **Local tracking** runs inside Orca. SSH collection and sync are off by default.
-> - **Leaderboard rankings** are calculated in memory. The server has no usage database. Section 5 explains how the server stores account and sign-in details.
-> - **Roadmap** — Maintenance fixes only until **1,000 stars**.
->
-> Hope this plugin brings a bit of joy to your coding journey.
-
 ## 1. Project description
 
 TPS Plugin shows token usage and generation speed for each AI request in the Orca sidebar. To measure one coding task, reset the channel stats before you start and check the total when you finish.
