@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "tps-plugin",
   "name": "TPS Plugin",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "description": "Track tokens and speed in an adaptive sidebar. Usage is stored in local SQLite. SSH sync (passwordless keys only) and the itps8.com leaderboard are optional.",
   "author": {
     "name": "jecyxyf",
@@ -14,24 +14,24 @@
   "homepage": "https://github.com/jecyxyf/Orca-TPS-Plugin#readme",
   "icon": "assets/1.6.3/icon.png",
   "cover": {
-    "path": "assets/1.7.1/cover.jpg",
-    "alt": "TPS Plugin v1.7.1 in Compact mode with request cards, model statistics and leaderboard notes"
+    "path": "assets/1.7.2/cover.jpg",
+    "alt": "TPS Plugin v1.7.2 in Compact mode with request cards, model statistics and leaderboard notes"
   },
   "screenshots": [
     {
-      "path": "assets/1.7.1/current-data.jpg",
+      "path": "assets/1.7.2/current-data.jpg",
       "alt": "Current Data shows five requests using 115.8 K tokens and the Reset button for the active channel",
       "caption": "Current Data · Reset a channel to measure one task",
       "theme": "dark"
     },
     {
-      "path": "assets/1.7.1/personal-stats.jpg",
+      "path": "assets/1.7.2/personal-stats.jpg",
       "alt": "Personal Stats shows models sorted by token use above a collapsible 365-day activity star map",
       "caption": "Personal Stats · Sort models by token use or speed",
       "theme": "dark"
     },
     {
-      "path": "assets/1.7.1/leaderboard.jpg",
+      "path": "assets/1.7.2/leaderboard.jpg",
       "alt": "Flags show the sample account’s 1-day, 7-day and 30-day ranks above two cards with gradient notes and emoji",
       "caption": "Leaderboard · Share a note on the boards where you rank",
       "theme": "dark"

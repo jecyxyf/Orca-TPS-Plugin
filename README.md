@@ -15,7 +15,7 @@ Compare models by usage or speed in **Personal Stats** and explore a 365-day act
 
 ## 2. Interface overview
 
-Open **TPS Plugin** in Orca’s right sidebar and use the tabs to switch views. All three views adapt to the sidebar’s width and height. These demos show the compact layout in **v1.7.1** with sample data.
+Open **TPS Plugin** in Orca’s right sidebar and use the tabs to switch views. All three views adapt to the sidebar’s width and height. These demos show the compact layout with sample data.
 
 <table>
   <tr>
@@ -150,7 +150,11 @@ Click the palette at the top right to open **Theme** and preview changes as you 
 
 ## 7. Version history
 
-### 🆕 v1.7.1
+### 🆕 v1.7.2
+
+- **Smaller download** — The store cover and three screenshots keep their original dimensions and use less space. This release includes the sidebar and leaderboard changes listed below.
+
+### v1.7.1 (withdrawn)
 
 - **Adaptive layout** — All three views adjust to the sidebar’s width and height.
 - **Display density** — Choose Comfortable, Standard or Compact, or set a custom zoom level from 70% to 120%.

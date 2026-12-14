@@ -4,6 +4,7 @@ assets/logo.png export-ignore
 assets/1.6.5/ export-ignore
 assets/1.6.7/ export-ignore
 assets/1.7.0/ export-ignore
+assets/1.7.1/ export-ignore
 tests/ export-ignore
 server/ export-ignore
 docs/ export-ignore
