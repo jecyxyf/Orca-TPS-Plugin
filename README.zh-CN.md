@@ -7,26 +7,15 @@
 [![MIT 许可](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub Star 数](https://img.shields.io/github/stars/jecyxyf/Orca-TPS-Plugin?style=social)](https://github.com/jecyxyf/Orca-TPS-Plugin)
 
-> [!NOTE]
-> **写在前面**
->
-> 娱乐插件，屎山代码，能用就行。
->
-> - **本机统计**随 Orca 运行，无需独立后台进程。SSH 采集与同步默认关闭。
-> - **天梯榜**在内存中计算用量和速度排名，服务器没有用量数据库。账号和登录信息的保存方式见第 5 节。
-> - **开发计划**以维护修复为主，达到 **1,000 Star** 前不再开发新功能。
->
-> 希望这个插件可以给您的编程旅途带来快乐。
-
 ## 1. 项目描述
 
 TPS Plugin 在 Orca 右侧栏显示每次 AI 请求的 Token 用量和生成速度。想知道一次开发用了多少 Token？开始前重置当前频道的统计，完成后查看总用量。
 
-你还可以比较不同模型的用量和均速，查看 365 天活跃星图，自定义面板主题，或用 GitHub 账号参加天梯榜。插件支持本机和远程工作区，提供 17 种界面语言，并记住上次选择。
+在「个人统计」里比较模型用量和均速，查看 365 天活跃星图。用 GitHub 登录天梯榜后，还可以在自己的排名卡片下留言。插件支持本机和远程工作区，提供 17 种界面语言。
 
 ## 2. 界面预览
 
-在 Orca 右侧栏打开 **TPS Plugin**，通过顶部标签切换页面。以下是 **v1.7.0** 界面，使用示例数据。
+在 Orca 右侧栏打开 **TPS Plugin**，通过顶部标签切换页面。三个页面会随侧栏宽高自动调整。下面用示例数据演示 **v1.7.1** 的紧凑布局。
 
 <table>
   <tr>
@@ -35,17 +24,17 @@ TPS Plugin 在 Orca 右侧栏显示每次 AI 请求的 Token 用量和生成速�
       <sub><b>当前数据</b></sub>
     </td>
     <td width="33%" align="center" valign="top">
-      <a href="./assets/readme/zh-CN/personal-stats.gif"><img src="./assets/readme/zh-CN/personal-stats.gif" width="100%" alt="用量增长时高亮新增数量，模型列表从按用量排序切换到按均速排序"></a><br>
+      <a href="./assets/readme/zh-CN/personal-stats.gif"><img src="./assets/readme/zh-CN/personal-stats.gif" width="100%" alt="切换模型用量和均速排序，收起活跃星图查看更多模型，再展开星图"></a><br>
       <sub><b>个人统计</b></sub>
     </td>
     <td width="33%" align="center" valign="top">
-      <a href="./assets/readme/zh-CN/leaderboard.gif"><img src="./assets/readme/zh-CN/leaderboard.gif" width="100%" alt="三面段位旗下方依次切换 1 天心电图、7 天曲线和 30 天点阵图"></a><br>
+      <a href="./assets/readme/zh-CN/leaderboard.gif"><img src="./assets/readme/zh-CN/leaderboard.gif" width="100%" alt="打开留言框，添加火箭表情，选择三色渐变并发布到自己的排名卡片下方"></a><br>
       <sub><b>天梯榜</b></sub>
     </td>
   </tr>
 </table>
 
-*点击下方功能介绍里的截图可查看高清原图。*
+*点击动图可放大查看，点击下方截图可打开高清原图。*
 
 ## 3. 功能描述
 
@@ -56,7 +45,7 @@ TPS Plugin 在 Orca 右侧栏显示每次 AI 请求的 Token 用量和生成速�
 1. 开始前，点击「近100次统计」右侧的 **重置**。五项统计归零，旧卡片隐藏。
 2. 在同一频道完成任务后，查看左上角的总用量。悬停可查看精确值。
 
-下图中，5 次请求共用了约 **115.8 K** Token，包含输入、输出和缓存读写。
+下图中，5 次请求共用了约 **115.8 K** Token，包含输入、输出和缓存读写。紧凑布局下，汇总和请求卡片左右对齐，方便逐条对照。
 
 <p align="center">
   <a href="./assets/readme/zh-CN/current-data.png"><img src="./assets/readme/zh-CN/current-data.webp" width="270" alt="当前数据，右上角是重置按钮，5 次请求共用 115.8 K Token，总耗时 1 分 12 秒"></a>
@@ -73,7 +62,7 @@ TPS Plugin 在 Orca 右侧栏显示每次 AI 请求的 Token 用量和生成速�
 
 - 用日历或时钟图标切换**按天**或**按小时**统计，查看 1、7、30 或 365 天的用量和请求数。今天和近 24 小时的视图还会显示单次最高速度。
 - **模型数据**上方的彩色条显示各模型的用量占比。点击方块按用量排序，点击闪电按均速排序。新增用量会在对应行高亮显示。
-- **活跃星图**中每颗星代表一天，悬停可查看当天的日期、用量和请求数。
+- **活跃星图**中每颗星代表一天，悬停可查看当天的日期、用量和请求数。点击标题可收起或展开星图，收起后能看到更多模型。
 - 打开右上角的 **SSH数据采集同步**，即可采集已连接主机的用量并同步数据库副本。此开关默认关闭，仅支持 SSH 免密密钥连接。
 
 <p align="center">
@@ -90,14 +79,24 @@ TPS Plugin 在 Orca 右侧栏显示每次 AI 请求的 Token 用量和生成速�
 - **速度榜**按各账号的最佳平均生成速度排名，显示模型、工具和对应 Token 数。前三名带 `S` 标识。
 - 登录或开启排名后，插件会检查服务端版本。发现新版时，版本号旁会出现 **NEW** 小旗。悬停或按 Tab 键选中即可查看最新版本号和更新建议。
 
+**在排名卡片下留言**
+
+1. 服务端开启留言后，登录即可在账号下方输入留言。紧凑模式下，先点击账号旁的气泡按钮。
+2. 输入最多 40 个可见字符（限 256 字节），可添加表情、选择三色渐变。部分组合表情占用的字节较多。
+3. 点击 **发布**。每个账号只保留最新一条留言，只在你上榜的用量榜或速度榜中公开显示。要删除留言，清空输入框后再次发布。
+
+管理员关闭留言功能时，所有人的留言都会隐藏。
+
 <p align="center">
-  <a href="./assets/readme/zh-CN/leaderboard.png"><img src="./assets/readme/zh-CN/leaderboard.webp" width="270" alt="天梯榜，三面旗显示示例账号的 1 天、7 天和 30 天排名，下方为 1 天用量榜"></a>
+  <a href="./assets/readme/zh-CN/leaderboard.png"><img src="./assets/readme/zh-CN/leaderboard.webp" width="270" alt="示例账号的 1 天、7 天、30 天排名为第 2、3、1 名，1 天榜上两位用户的卡片下方显示渐变色留言"></a>
 </p>
 
 ### 3.4 主题设置
 
-点击右上角的调色盘打开**主题**，调整时可直接预览效果。下图使用了星空背景和 64% 不透明度的深蓝色卡片。
+点击右上角的调色盘打开**主题**，调整时可直接预览效果。使用 1080p 屏幕或较窄的侧栏时，可以先试试「紧凑」，也可以选「自定义」把界面缩放到 90%。
 
+- **设置界面透明度**默认 50%。第一行滑块只调整主题窗口的背景，0% 全透明，100% 不透明。松开滑块后自动保存，不影响主页面的卡片。
+- **显示密度**默认选「自动」，根据侧栏宽高调整三个页面。也可固定为「舒适」「标准」「紧凑」，或在「自定义」下选择 70%～120% 的缩放比例。设置会保存在本机，主题窗口保持原大小。
 - **背景**支持最大 2 MB 的 SVG、JPG、PNG、WebP 或 GIF。可拖动、缩放或重置位置。
 - **配色**可分别调整文字、选中项、图标和卡片颜色。卡片不透明度可设为 0%–100%，也可恢复默认设置。
 - **动效**可调整星图闪烁比例（0%–100%）、频率（0–2 倍）和工具图标的动作间隔（0–10 秒）。间隔设为 0 可关闭图标动作。
@@ -105,12 +104,12 @@ TPS Plugin 在 Orca 右侧栏显示每次 AI 请求的 Token 用量和生成速�
 <table>
   <tr>
     <td width="50%" align="center" valign="top">
-      <a href="./assets/readme/zh-CN/theme-settings.png"><img src="./assets/readme/zh-CN/theme-settings.webp" width="270" alt="主题设置，调整背景、配色、卡片、星图闪烁及图标动作"></a><br>
+      <a href="./assets/readme/zh-CN/theme-settings.png"><img src="./assets/readme/zh-CN/theme-settings.webp" width="270" alt="主题设置窗口透明度为 50%，自定义界面缩放为 90%"></a><br>
       <sub><b>主题设置弹窗</b></sub>
     </td>
     <td width="50%" align="center" valign="top">
       <a href="./assets/readme/zh-CN/theme-preview.png"><img src="./assets/readme/zh-CN/theme-preview.webp" width="270" alt="当前数据页应用星空背景、青色选中项和半透明深蓝色卡片"></a><br>
-      <sub><b>自定义背景与半透明卡片效果</b></sub>
+      <sub><b>星空背景与 64% 不透明度的深蓝色卡片</b></sub>
     </td>
   </tr>
 </table>
@@ -132,7 +131,8 @@ TPS Plugin 在 Orca 右侧栏显示每次 AI 请求的 Token 用量和生成速�
 - 远端副本存放在 `sync/replicas/<主库ID>.db`，不同来源分别保存，避免互相覆盖。支持分批压缩、增量更新、断点续传、中断保护和 `replicaHosts` 名单过滤。关闭同步会立即断开所有 SSH 采集进程。
 - 如果其他电脑还在运行旧版，旧目录可能再次出现副本。新副本未传完或同步进度落后时，插件会保留旧副本。发送端升级并同步完成后，下次启动再核对清理。
 - 天梯榜默认使用 `https://itps8.com`。开启排名即可查看榜单，登录后才会上报用量。未登录且排名关闭时，插件不会拉取榜单或检查新版。远程 SSH 主机不会连接天梯榜或接收你的登录令牌。详见[服务端说明](./server/README.md)。
-- 登录后的设备只上报每次请求的时间、Token 数、生成速度、模型名、工具名、统计时区与设备 ID。提示词、代码、文件路径和原始会话内容不会上传到天梯榜。服务端在内存中计算排名，仅将 GitHub 账号 ID、用户名、登录态和封禁状态保存在 `leaderboard.bin` 中。
+- 登录后的设备会上报请求时间、Token 数、生成速度、模型名、工具名、统计时区与设备 ID。提示词、代码、文件路径和原始会话内容不会上传到天梯榜。服务端在内存中计算排名，将 GitHub 账号 ID、用户名、登录态和封禁状态保存在 `leaderboard.bin`。
+- 只有点击发布或按回车时，插件才会提交留言和颜色。服务端将留言和总开关保存在 `notes.json`。从 v1.7.1 开始，插件写入本地榜单缓存前会移除留言和颜色。
 - 如需手动清理，**Remove Local TPS Data** 会删除本机当前数据目录、插件存储和本地登录令牌。**Remove TPS Data from SSH Hosts** 会关闭 SSH 同步并清理已连接主机的默认数据目录。
 
 ## 6. 安装指南
@@ -147,5 +147,15 @@ TPS Plugin 在 Orca 右侧栏显示每次 AI 请求的 Token 用量和生成速�
 - **插件目录安装**　在 **Orca → 设置 → 插件** 中搜索 **TPS**，选择 **jecyxyf** 发布的插件，安装并确认权限。[查看插件条目](https://api.onorca.dev/plugins/jecyxyf/orca-tps-plugin)
 - **从 GitHub 安装**　打开[最新正式版](https://github.com/jecyxyf/Orca-TPS-Plugin/releases/latest)，在 **Assets** 中下载 **Source code (zip)** 并解压。在 Orca 的 **设置 → 插件 → 开发目录** 中添加包含 `orca-plugin.json` 的目录，然后启用插件。正式版可能与上方预览的版本不同。
 - **首次使用**　在右侧栏打开 **TPS Plugin**。如需统计远程用量，在「个人统计」中打开「SSH数据采集同步」。如需限制同步范围，在插件设置 **Token database replica hosts** 中填入主机名称或 SSH ID，用英文逗号分隔。
+
+## 7. 版本更新
+
+### 🆕 v1.7.1
+
+- **自适应布局**　三个页面会根据侧栏宽高自动调整。
+- **显示密度**　可选舒适、标准、紧凑三种固定布局，也可自定义缩放比例（70%～120%）。
+- **设置界面透明度**　主题窗口的背景透明度可在 0%～100% 之间调节，默认 50%。
+- **活跃星图折叠**　点击星图标题即可收起星图，查看更多模型。
+- **天梯榜留言**　支持三色渐变与 Emoji。每个账号只保留最新一条留言，仅在你上榜的榜单中显示。
 
 [MIT 许可](./LICENSE) · [第三方许可声明](./THIRD_PARTY_NOTICES.md)

@@ -1,20 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createLeaderboardServer } from '../server/app.mjs';
+import { openNotesStore } from '../server/notes-store.mjs';
 import { createTokensRankings, leaderboardSnapshotForMode } from '../server/tokens-manager-rankings.mjs';
 import { createTokensManagerJobs } from '../server/tokens-manager-jobs.mjs';
 import { openLeaderboardStore } from '../server/store.mjs';
 import { openLocalUsageDb } from '../src/local-usage-db.mjs';
 import { startLeaderboard } from '../src/leaderboard.mjs';
 import { createWindowViews } from '../src/leaderboard-windows.mjs';
-import { HOUR_MS, TOKENS_DEFAULT_INTERVALS, hourStart, leaderboardDay, leaderboardDayStart } from '../src/leaderboard_stats.mjs';
+import {
+  HOUR_MS, MAX_LEADERBOARD_NOTE_LENGTH, TOKENS_DEFAULT_INTERVALS,
+  hourStart, leaderboardDay, leaderboardDayStart, parseLeaderboardNote, validLeaderboardNote
+} from '../src/leaderboard_stats.mjs';
 import { createAvatarCache } from '../src/leaderboard-avatars.mjs';
 
 const ORIGIN = 'http://127.0.0.1:8787';
@@ -27,13 +31,18 @@ const secretKeyFor = endpoint => {
 };
 const savedToken = (secrets, key = SESSION_SECRET) => JSON.parse(secrets.get(key) ?? '{}').token;
 
-async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVersion } = {}) {
-  const directory = await mkdtemp(path.join(tmpdir(), 'tps-board-test-'));
+async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVersion, directory: existingDir, defaultNotesEnabled = true, maxNotes } = {}) {
+  const ownDirectory = !existingDir;
+  const directory = existingDir ?? await mkdtemp(path.join(tmpdir(), 'tps-board-test-'));
   const store = openLeaderboardStore(path.join(directory, 'leaderboard.bin'));
-  const rankings = createTokensRankings();
+  const notesStore = openNotesStore(path.join(directory, 'notes.json'), { defaultEnabled: defaultNotesEnabled, maxNotes });
+  const rankings = createTokensRankings(new Map(), { notesEnabled: notesStore.isEnabled(), notes: notesStore.snapshotMap() });
   let clock = START + 3600_000, count = 0;
-  const jobs = workers && createTokensManagerJobs({ maxTokens: 1_000_000, now: () => clock, intervals: { publishMs: 1000 },
-    flushMs: 100, log: message => t.diagnostic(message) });
+  const jobs = workers && createTokensManagerJobs({
+    maxTokens: 1_000_000, now: () => clock, intervals: { publishMs: 1000 },
+    flushMs: 100, notesEnabled: notesStore.isEnabled(), notes: notesStore.snapshotMap(),
+    log: message => t.diagnostic(message)
+  });
   const devices = new Map();
   const users = { alice: 1, bob: 2, admin: 3, visitor: 4 };
   async function mockGitHub(url, options) {
@@ -57,15 +66,21 @@ async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVe
     return Response.json(data);
   }
   const server = createLeaderboardServer({
-    store, baseUrl: ORIGIN, clientId: 'example-client', clientSecret: 'example-secret', releaseVersion,
-    tokensJobs: jobs || { intervals: TOKENS_DEFAULT_INTERVALS, snapshot: () => rankings.publish([], clock, TOKENS_DEFAULT_INTERVALS) },
+    store, notesStore, baseUrl: ORIGIN, clientId: 'example-client', clientSecret: 'example-secret', releaseVersion,
+    tokensJobs: jobs || {
+      intervals: TOKENS_DEFAULT_INTERVALS,
+      snapshot: () => rankings.publish([], clock, TOKENS_DEFAULT_INTERVALS),
+      setNote: (id, note, color) => rankings.setNote(id, note, color),
+      setNotesEnabled: enabled => rankings.setNotesEnabled(enabled)
+    },
     adminEmail: 'staff@example.test', maxTokens: 1_000_000, fetcher: mockGitHub, now: () => clock,
     log: message => t.diagnostic(message)
   });
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
+    await notesStore.close();
     if (jobs) await jobs.close();
-    await rm(directory, { force: true, recursive: true });
+    if (ownDirectory) await rm(directory, { force: true, recursive: true });
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -130,7 +145,7 @@ async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVe
   const form = (route, cookie, fields, origin = ORIGIN) => call(route, {
     method: 'POST', headers: { cookie, origin }, body: new URLSearchParams(fields)
   });
-  return { call, advance, login, get, websiteLogin, authorizePlugin, form, endpoint, clock: () => clock };
+  return { call, advance, login, get, websiteLogin, authorizePlugin, form, endpoint, rankings, clock: () => clock };
 }
 
 const managerClient = () => ({
@@ -193,7 +208,9 @@ test('administrator binding, bans and logout use the current accounts and upload
   const ban = await api.form('/admin/ban', cookie, { account: 1, ban: 1, reason: '<reason>' });
   assert.match(ban.headers.get('location'), /feedback=updated/);
   await waitForRows(0);
-  assert.deepEqual(await (await api.get(token)).json(), { accountId: 1, username: 'alice', banned: true });
+  assert.deepEqual(await (await api.get(token)).json(), {
+    accountId: 1, username: 'alice', banned: true, notesEnabled: true, note: '', noteColor: ''
+  });
   assert.match(await (await api.call('/admin', { headers: { cookie } })).text(), /&lt;reason&gt;/);
   const rejected = await api.call('/api/tokens-manager/packets', { method: 'POST', headers: { Authorization: 'Bearer ' + token }, body: '{}' });
   assert.equal(rejected.status, 403);
@@ -437,8 +454,12 @@ test('calendar viewer requests its own snapshot and keeps the two modes in separ
   assert.equal(calendar.boards[24].windowStart, START);
   assert.equal(calendar.boards[0].windowStart, START);
   assert.equal(calendar.boards[720].windowStart, START - 29 * 24 * HOUR_MS);
-  assert.deepEqual(await createWindowViews(options).load(24, signal), hourly);
-  assert.deepEqual(await createWindowViews(dateOptions).load(24, signal), calendar);
+  const { notesEnabled: hourlyNotes, ...hourlyWithoutNotes } = hourly;
+  const { notesEnabled: calendarNotes, ...calendarWithoutNotes } = calendar;
+  assert.equal(hourlyNotes, true);
+  assert.equal(calendarNotes, true);
+  assert.deepEqual(await createWindowViews(options).load(24, signal), hourlyWithoutNotes);
+  assert.deepEqual(await createWindowViews(dateOptions).load(24, signal), calendarWithoutNotes);
   assert.deepEqual(await createWindowViews({ ...dateOptions, request: async () => (await call('/api/tokens-manager/snapshot')).json() })
     .fetch(24, true, signal), { code: 'server_update_required' });
 });
@@ -1030,5 +1051,338 @@ test('canceling an in-flight login poll or failing secret storage revokes the is
   assert.ok(deliveredToken);
   for (let i = 0; i < 30 && (await api.get(deliveredToken)).status !== 401; i++) await delay(20);
   assert.equal((await api.get(deliveredToken)).status, 401, 'unsaved login token must be revoked');
+});
+
+test('leaderboard note validation counts grapheme clusters, strips invisible controls, and caps length', () => {
+  const family = '👨‍👩‍👧‍👦';
+  const cleaned = parseLeaderboardNote(`  \tHello\n${family}\u202e\u200b world!  `);
+  assert.equal(cleaned.ok, true);
+  assert.equal(cleaned.note, `Hello ${family} world!`);
+  assert.equal(cleaned.length, 14);
+  assert.equal(validLeaderboardNote(cleaned.note), true);
+  assert.equal(validLeaderboardNote(''), false);
+  assert.equal(parseLeaderboardNote('   \u200d\ufe0f  ').note, '');
+
+  const exact = '🚀'.repeat(MAX_LEADERBOARD_NOTE_LENGTH);
+  assert.equal(parseLeaderboardNote(exact).ok, true);
+  assert.equal(parseLeaderboardNote(exact + '🔥').reason, 'too_long');
+  assert.equal(parseLeaderboardNote('👨‍👩‍👧‍👦'.repeat(12)).reason, 'too_long');
+  const zalgo = 'a\u0301\u0302\u0303\u0304\u0305';
+  const stripped = parseLeaderboardNote(zalgo);
+  assert.equal(stripped.ok, true);
+  assert.equal(stripped.note, 'a\u0301\u0302');
+});
+
+test('each account keeps only its latest note and edits preserve eviction order across restarts', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tps-note-order-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filename = path.join(dir, 'notes.json');
+  const notes = openNotesStore(filename, { maxNotes: 2 });
+  await notes.setNote(1, 'first');
+  await notes.setNote(2, 'second');
+  for (let i = 0; i < 4; i++) {
+    const result = await notes.setNote(1, 'edit ' + i, { color: 'blue' });
+    assert.equal(result.evictedAccountId, undefined);
+    assert.equal(notes.snapshotMap().size, 2);
+  }
+  await notes.close();
+  const restored = openNotesStore(filename, { maxNotes: 2 });
+  assert.equal((await restored.setNote(3, 'third')).evictedAccountId, 2);
+  assert.equal(restored.get(2), '');
+  assert.deepEqual(restored.getEntry(1), { note: 'edit 3', noteColor: 'blue' });
+  assert.equal(restored.snapshotMap().size, 2);
+  await restored.close();
+});
+
+test('only ranked accounts display their latest note, and eviction removes it from every board', async t => {
+  const api = await fixture(t, ['alice', 'bob'], { maxNotes: 1 });
+  const alice = await api.login(), bob = await api.login();
+  const post = async (token, note) => {
+    const response = await api.call('/api/tokens-manager/note', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note, noteColor: 'purple' })
+    });
+    assert.equal(response.status, 200);
+  };
+  const rank = (id, username) => ({
+    account: { id, username }, sequence: id, receivedAt: api.clock(),
+    packet: {
+      deviceGuid: randomUUID(), accountId: id, publishedAt: api.clock(), timeZone: 'Asia/Shanghai',
+      hours: [[START, 1200]], daily: [[TODAY, 1200]],
+      samples: [[String(id).repeat(24), api.clock() - 60_000, 1200, 88.5, 'model', 'cli']]
+    }
+  });
+  const publish = (...entries) => api.rankings.publish(entries, api.clock(), TOKENS_DEFAULT_INTERVALS);
+  await post(alice, 'original');
+  await post(alice, 'latest');
+  assert.deepEqual(publish().boards[24].rows, []);
+  assert.equal(publish(rank(1, 'alice')).boards[24].rows[0].note, 'latest');
+  await post(bob, 'waiting');
+  assert.equal((await (await api.get(alice)).json()).note, '');
+  const snapshot = publish();
+  for (const boards of [snapshot.boards, snapshot.calendar.boards]) {
+    for (const board of Object.values(boards)) {
+      assert.deepEqual(board.rows.map(row => row.username), ['alice']);
+      assert.equal(board.rows[0].note, undefined);
+      assert.equal(board.rows[0].noteColor, undefined);
+    }
+  }
+  const bobRow = publish(rank(2, 'bob')).boards[24].rows.find(row => row.username === 'bob');
+  assert.equal(bobRow.note, 'waiting');
+  assert.equal(bobRow.noteColor, 'purple');
+});
+
+test('late note replies cannot update another account after signing out and back in', async t => {
+  let handle;
+  const started = Promise.withResolvers(), reply = Promise.withResolvers();
+  const stop = startLeaderboard({
+    grantedCapabilities: ['secrets:own'],
+    host: { has: () => true, call: async method => method === 'secrets.get'
+      ? { value: JSON.stringify({ origin: ORIGIN, token: 'a'.repeat(43) }) } : {} },
+    storage: { get: async () => undefined, set: async () => {} },
+    panels: { handle: (_, callback) => { handle = callback; return { dispose() {} }; } }
+  }, {
+    endpoint: ORIGIN, manager: managerClient(),
+    async fetcher(url, options) {
+      if (url.pathname.endsWith('/account')) {
+        const alice = options.headers.Authorization === 'Bearer ' + 'a'.repeat(43);
+        return Response.json({ accountId: alice ? 1 : 2, username: alice ? 'alice' : 'bob',
+          notesEnabled: true, note: alice ? 'first' : 'second' });
+      }
+      if (url.pathname.endsWith('/note')) {
+        started.resolve();
+        return reply.promise;
+      }
+      if (url.pathname.endsWith('/poll')) return Response.json({ username: 'bob', token: 'b'.repeat(43) });
+      return Response.json({ ok: true });
+    }
+  });
+  t.after(stop);
+  async function waitForNote(note) {
+    for (let i = 0; i < 80; i++) {
+      if ((await handle({ action: 'session' })).board.note === note) return;
+      await delay(30);
+    }
+    assert.fail('account note was not loaded');
+  }
+  await waitForNote('first');
+  const pending = handle({ action: 'note', note: 'late' });
+  await started.promise;
+  await handle({ action: 'logout' });
+  await handle({ action: 'login' });
+  assert.equal((await handle({ action: 'poll' })).code, 'signed_in');
+  await waitForNote('second');
+  reply.resolve(Response.json({ ok: true, notesEnabled: true, note: 'late', noteColor: 'blue' }));
+  assert.notEqual((await pending).code, 'note_saved');
+  const { board } = await handle({ action: 'session' });
+  assert.equal(board.username, 'bob');
+  assert.equal(board.note, 'second');
+  assert.equal(board.noteColor, '');
+});
+
+test('notes persist in notes.json across server restarts, obey the admin toggle, clear on ban, and stay out of local cache', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'tps-notes-e2e-'));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+
+  const first = await fixture(t, ['alice', 'bob'], { workers: true, directory });
+  const aliceToken = await first.login();
+  const bobToken = await first.login();
+  const { cookie } = await first.websiteLogin('admin');
+  const route = '/api/tokens-manager';
+  const aliceHeaders = { Authorization: 'Bearer ' + aliceToken, 'Content-Type': 'application/json' };
+  const bobHeaders = { Authorization: 'Bearer ' + bobToken, 'Content-Type': 'application/json' };
+
+  const sampleTime = first.clock() - 60_000;
+  const alicePacket = {
+    accountId: 1, deviceGuid: randomUUID(), publishedAt: first.clock(), timeZone: 'Asia/Shanghai',
+    hours: [[START, 1200]], daily: [[TODAY, 1200]],
+    samples: [['a'.repeat(24), sampleTime, 1200, 88.5, 'claude-opus-4-6', 'claude']]
+  };
+  assert.equal((await first.call(route + '/packets', { method: 'POST', headers: aliceHeaders, body: JSON.stringify(alicePacket) })).status, 202);
+
+  async function waitSnapshot(api, predicate, mode = 'hourly') {
+    const query = mode === 'calendar' ? '?mode=calendar' : '';
+    for (let i = 0; i < 40; i++) {
+      const response = await api.call(route + '/snapshot' + query);
+      if (response.ok) {
+        const body = await response.json();
+        if (predicate(body)) return body;
+      }
+      await delay(80);
+    }
+    assert.fail('timed out waiting for expected leaderboard snapshot');
+  }
+  await waitSnapshot(first, body => body.boards[24].rows.length === 1);
+
+  // Alice posts a note with emoji and a 3-color hex gradient; Bob (unranked) posts a plain note.
+  const noteRes = await first.call(route + '/note', {
+    method: 'POST', headers: aliceHeaders, body: JSON.stringify({ note: '🚀 冲榜中\n🔥', noteColor: '#F472B6,#38BDF8,#FDE047' })
+  });
+  assert.equal(noteRes.status, 200);
+  assert.deepEqual(await noteRes.json(), { ok: true, note: '🚀 冲榜中 🔥', noteColor: '#f472b6,#38bdf8,#fde047', notesEnabled: true });
+
+  const badColor = await first.call(route + '/note', {
+    method: 'POST', headers: bobHeaders, body: JSON.stringify({ note: 'hi', noteColor: '#ffffff;color:red' })
+  });
+  assert.equal(badColor.status, 400);
+  assert.equal((await badColor.json()).code, 'invalid');
+
+  const bobRes = await first.call(route + '/note', {
+    method: 'POST', headers: bobHeaders, body: JSON.stringify({ note: '☕ 等待上榜' })
+  });
+  assert.equal(bobRes.status, 200);
+
+  // Too-long note is rejected cleanly.
+  const tooLong = await first.call(route + '/note', {
+    method: 'POST', headers: aliceHeaders, body: JSON.stringify({ note: 'x'.repeat(MAX_LEADERBOARD_NOTE_LENGTH + 1) })
+  });
+  assert.equal(tooLong.status, 400);
+  assert.equal((await tooLong.json()).code, 'note_too_long');
+
+  // Snapshot carries note + noteColor on usage and speed boards, and local SQLite cache strips both.
+  const hourly = await waitSnapshot(first, body => body.boards[24].rows[0]?.note === '🚀 冲榜中 🔥');
+  assert.equal(hourly.notesEnabled, true);
+  assert.equal(hourly.boards[24].rows[0]?.noteColor, '#f472b6,#38bdf8,#fde047');
+  assert.equal(hourly.boards[0].rows[0]?.note, '🚀 冲榜中 🔥');
+  assert.equal(hourly.boards[0].rows[0]?.noteColor, '#f472b6,#38bdf8,#fde047');
+  const calendar = await waitSnapshot(first, body => body.boards[24].rows[0]?.note === '🚀 冲榜中 🔥', 'calendar');
+  assert.equal(calendar.notesEnabled, true);
+  assert.equal(calendar.boards[24].rows[0]?.noteColor, '#f472b6,#38bdf8,#fde047');
+
+  const panels = openLocalUsageDb(':memory:');
+  t.after(() => panels.close());
+  const viewOpts = { panels, origin: ORIGIN, now: first.clock, request: async p => (await first.call(p)).json() };
+  const signal = new AbortController().signal;
+  const fetched = await createWindowViews(viewOpts).fetch(24, true, signal);
+  assert.equal(fetched.notesEnabled, true);
+  assert.equal(fetched.boards[24].rows[0].note, '🚀 冲榜中 🔥');
+  assert.equal(fetched.boards[24].rows[0].noteColor, '#f472b6,#38bdf8,#fde047');
+  const cached = await createWindowViews(viewOpts).load(24, signal);
+  assert.equal(cached.notesEnabled, undefined);
+  assert.equal(cached.boards[24].rows[0].note, undefined);
+  assert.equal(cached.boards[24].rows[0].noteColor, undefined);
+  assert.equal(cached.boards[0].rows[0].note, undefined);
+  assert.equal(cached.boards[0].rows[0].noteColor, undefined);
+
+  // Verify notes are persisted in notes.json (object when colored, string when default) and NOT in leaderboard.bin.
+  const notesFile = JSON.parse(await readFile(path.join(directory, 'notes.json'), 'utf8'));
+  assert.equal(notesFile.enabled, true);
+  assert.deepEqual(notesFile.notes['1'], { text: '🚀 冲榜中 🔥', color: '#f472b6,#38bdf8,#fde047' });
+  assert.equal(notesFile.notes['2'], '☕ 等待上榜');
+  const binRaw = await readFile(path.join(directory, 'leaderboard.bin'), 'utf8');
+  assert.doesNotMatch(binRaw, /冲榜中/);
+
+  // Per-account rate limit: 6 requests per minute (2 already used above by Alice: 1 valid + 1 too_long).
+  for (let i = 0; i < 4; i++) {
+    const r = await first.call(route + '/note', {
+      method: 'POST', headers: aliceHeaders, body: JSON.stringify({ note: `🚀 冲榜中 ${i}`, noteColor: 'gold' })
+    });
+    assert.equal(r.status, 200);
+  }
+  const limited = await first.call(route + '/note', {
+    method: 'POST', headers: aliceHeaders, body: JSON.stringify({ note: '🚀 冲榜中 9' })
+  });
+  assert.equal(limited.status, 429);
+  await waitSnapshot(first, body => body.boards[24].rows[0]?.note === '🚀 冲榜中 3' && body.boards[24].rows[0]?.noteColor === 'gold');
+
+  // Admin toggles notes OFF -> everyone stops receiving notes and POST /note returns 403.
+  const disable = await first.form('/admin/notes-toggle', cookie, { enabled: '0' });
+  assert.match(disable.headers.get('location'), /feedback=updated/);
+  const disabledSnap = await waitSnapshot(first, body => body.notesEnabled === false && body.boards[24].rows[0]?.note === undefined);
+  assert.equal(disabledSnap.boards[0].rows[0]?.note, undefined);
+  assert.equal(disabledSnap.boards[0].rows[0]?.noteColor, undefined);
+  assert.equal((await (await first.call('/healthz')).json()).notesEnabled, false);
+  assert.equal((await (await first.call(route + '/config')).json()).notesEnabled, false);
+  assert.deepEqual(await (await first.get(aliceToken)).json(), {
+    accountId: 1, username: 'alice', banned: false, notesEnabled: false, note: '', noteColor: ''
+  });
+  const blocked = await first.call(route + '/note', {
+    method: 'POST', headers: bobHeaders, body: JSON.stringify({ note: 'hello' })
+  });
+  assert.equal(blocked.status, 403);
+  assert.equal((await blocked.json()).code, 'notes_disabled');
+
+  // Simulate server restart: persisted notes, colors, & disabled toggle survive cleanly.
+  const restarted = await fixture(t, [], { workers: true, directory });
+  assert.equal((await (await restarted.call('/healthz')).json()).notesEnabled, false);
+  const reEnable = await restarted.form('/admin/notes-toggle', cookie, { enabled: '1' });
+  assert.match(reEnable.headers.get('location'), /feedback=updated/);
+  assert.deepEqual(await (await restarted.get(aliceToken)).json(), {
+    accountId: 1, username: 'alice', banned: false, notesEnabled: true, note: '🚀 冲榜中 3', noteColor: 'gold'
+  });
+  assert.deepEqual(await (await restarted.get(bobToken)).json(), {
+    accountId: 2, username: 'bob', banned: false, notesEnabled: true, note: '☕ 等待上榜', noteColor: ''
+  });
+
+  // Admin can clear a single user's note, and banning clears a user's note too.
+  const removeBob = await restarted.form('/admin/note-remove', cookie, { account: 2 });
+  assert.match(removeBob.headers.get('location'), /feedback=updated/);
+  assert.equal((await (await restarted.get(bobToken)).json()).note, '');
+
+  const banAlice = await restarted.form('/admin/ban', cookie, { account: 1, ban: 1, reason: 'spam' });
+  assert.match(banAlice.headers.get('location'), /feedback=updated/);
+  const afterBan = JSON.parse(await readFile(path.join(directory, 'notes.json'), 'utf8'));
+  assert.equal(afterBan.notes['1'], undefined);
+});
+
+test('plugin leaderboard controller posts, clears, hides on server disable, and never writes notes to orca.storage', async t => {
+  const api = await fixture(t, ['alice'], { workers: true });
+  const token = await api.login();
+  const { cookie } = await api.websiteLogin('admin');
+  const storage = new Map();
+  const secrets = new Map([[secretKeyFor(api.endpoint), JSON.stringify({ origin: new URL(api.endpoint).origin, token, pending: [] })]]);
+  let handle;
+  const stop = startLeaderboard({
+    grantedCapabilities: ['secrets:own'],
+    host: {
+      has: () => true,
+      call: async (method, payload) => {
+        if (method === 'secrets.get') return { value: secrets.get(payload.key) };
+        if (method === 'secrets.set') secrets.set(payload.key, payload.value);
+        if (method === 'secrets.delete') secrets.delete(payload.key);
+      }
+    },
+    storage: {
+      get: async key => storage.get(key),
+      set: async (key, value) => { storage.set(key, value); }
+    },
+    panels: {
+      handle: (_method, fn) => { handle = fn; return { dispose() {} }; },
+      post: () => {}
+    }
+  }, {
+    endpoint: api.endpoint,
+    localDb: null,
+    manager: { setCredential() {}, uploadStatus: () => ({}), lastUploaded: () => null, onUploadState: () => () => {} },
+    releaseVersion: '1.7.1'
+  });
+  t.after(() => stop());
+
+  // Wait for bindManager to fetch account + notesEnabled state.
+  let state;
+  for (let i = 0; i < 30; i++) {
+    state = await handle({ action: 'session' });
+    if (state.notesEnabled === true) break;
+    await delay(40);
+  }
+  assert.equal(state.notesEnabled, true);
+  assert.equal(state.board.note, '');
+
+  const saved = await handle({ action: 'note', note: '✨ Hello Orca!', noteColor: 'purple' });
+  assert.equal(saved.code, 'note_saved');
+  assert.equal(saved.board.note, '✨ Hello Orca!');
+  assert.equal(saved.board.noteColor, 'purple');
+  assert.doesNotMatch(JSON.stringify([...storage.entries()]), /Hello Orca/);
+
+  const cleared = await handle({ action: 'note', note: '   ', noteColor: 'purple' });
+  assert.equal(cleared.code, 'note_saved');
+  assert.equal(cleared.board.note, '');
+  assert.equal(cleared.board.noteColor, '');
+
+  await api.form('/admin/notes-toggle', cookie, { enabled: '0' });
+  const rejected = await handle({ action: 'note', note: 'blocked' });
+  assert.equal(rejected.code, 'notes_disabled');
+  assert.equal(rejected.notesEnabled, false);
+  assert.equal(rejected.board.note, '');
 });
 

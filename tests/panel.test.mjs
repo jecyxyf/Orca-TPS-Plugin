@@ -108,6 +108,8 @@ function cascadeTopLevelCss(cssText) {
   const computed = new Map();
   const rulePattern = /([^{}]+)\{([^{}]*)\}/g;
   for (const match of stripped.matchAll(rulePattern)) {
+    // Nested selectors such as "& :is(.model, .war-model)" only apply inside their density preset.
+    if (match[1].includes('&')) continue;
     const selectors = match[1].split(',').map(s => s.trim()).filter(Boolean);
     const declarations = {};
     for (const part of match[2].split(';')) {
@@ -299,8 +301,8 @@ test('Personal Stats and the Leaderboard show calendar mode first and select it 
   assert.equal(css.get('.war-period-tabs .war-tab')['font-size'], '13px');
   assert.equal(css.get('.usage-mode-tabs .war-tab').width, '32px');
   assert.equal(css.get('.usage-mode-tabs svg').width, '16px');
-  assert.match(html, /@media \(max-width: 339px\)[\s\S]*?\.war-period-tabs \.war-tab \{ padding: 5px 3px; font-size: 12px; \}/);
-  assert.match(html, /@media \(max-width: 339px\)[\s\S]*?\.war-value \{ font-size: 17px; \}/);
+  assert.match(html, /@container panel \(max-width: 320px\)[\s\S]*?\.war-period-tabs \.war-tab \{ padding: 5px 3px; font-size: 12px; \}/);
+  assert.match(html, /@container panel \(max-width: 320px\)[\s\S]*?\.war-value \{ font-size: 17px; \}/);
   assert.doesNotMatch(html, /speed-note|model-speed-description|model-speed-insufficient-samples|model-list-truncated|class="war-agent"/);
   assert.match(html, /id="war-share-bar"/);
   assert.deepEqual([...html.matchAll(/data-model-sort="([^"]+)" aria-pressed="([^"]+)"/g)]
@@ -322,7 +324,7 @@ test('Personal Stats and the Leaderboard show calendar mode first and select it 
   assert.match(html, /const HEAT_DAYS = 365;/);
   assert.match(html, /date\.setDate\(today\.getDate\(\) - offset\)/);
   assert.match(html, /t\('heatmap-active-days'/);
-  assert.equal(css.get('#usage')['grid-template-rows'], 'auto minmax(150px, 1fr) auto');
+  assert.equal(css.get('#usage')['grid-template-rows'], 'max-content minmax(150px, 1fr) max-content');
   assert.equal(css.get('.heat').height, 'clamp(220px, 32dvh, 296px)');
   assert.equal(css.get('#war')['justify-content'], 'center');
   assert.equal(css.get('.usage-breakdown').display, 'contents');
@@ -342,9 +344,11 @@ test('Personal Stats and the Leaderboard show calendar mode first and select it 
     assert.match(frames, /opacity[\s\S]*transform/, `${name} keeps its brightness and size pulse`);
     assert.doesNotMatch(frames, /box-shadow/, `${name} must not repaint a shadow every frame`);
   }
-  assert.match(html, /\.heat-cell\.lv2::after, \.heat-cell\.lv3::after, \.heat-cell\.lv4::after \{[^}]*box-shadow: 0 0 8px rgb\(96 165 250 \/ 85%\);[^}]*animation: star-glow /);
+  const halo = /\.heat-cell\.lv2::after, \.heat-cell\.lv3::after, \.heat-cell\.lv4::after \{([^}]*)\}/.exec(html)?.[1];
+  assert.match(halo, /box-shadow: 0 0 8px rgb\(96 165 250 \/ 85%\);/);
+  assert.doesNotMatch(halo, /animation/);
   assert.match(html, /\.heat-cell\.lv4::after \{\s*box-shadow: 0 0 11px rgb\(125 211 252 \/ 98%\), 0 0 18px rgb\(56 189 248 \/ 75%\);/);
-  assert.match(html, /@keyframes star-glow \{\s*0%, 100% \{ opacity: 0; \}\s*50% \{ opacity: 1; \}/);
+  assert.doesNotMatch(html, /@keyframes star-glow/);
   assert.match(html, /\.heat-cell\.is-still::after, \.heat-star-grid\.is-waking \.heat-cell::after \{ animation: none; opacity: 0; \}/);
   for (const level of ['.heat-cell.lv2', '.heat-cell.lv3', '.heat-cell.lv4']) {
     assert.match(css.get(level).animation, /calc\(var\(--star-dur, [\d.]+s\) \/ var\(--star-speed, 1\)\)/);
@@ -545,6 +549,8 @@ test('today usage renders a heartbeat ECG stage with royal characters driven by 
   assert.match(html, /addEventListener\('tps-motion-changed'/);
   assert.match(html, /\.hb-stage:not\(\.is-in-view\) \*, #leaderboard\[hidden\] \.hb-stage \* \{ animation-play-state: paused !important; \}/);
   assert.match(html, /@keyframes ch-sprint-bob\b[\s\S]*?@keyframes ecg-sweep\b/);
+  assert.match(html, /@keyframes ecg-sweep \{\s*0% \{ clip-path: inset\(0 100% 0 0\); \}[\s\S]*?100% \{ clip-path: inset\(0 0 0 100%\); \}/);
+  assert.doesNotMatch(html, /\.hb-ecg-scan[^}]*stroke-dashoffset|class="hb-ecg-scan"[^>]*stroke-dasharray/);
 
   const hbBlock = /const ROYAL_TIERS = [\s\S]*?(?=\n      const usageChartLabel = )/.exec(html)?.[0];
   const usageCardSrc = /function usageCard\([\s\S]*?\n      \}/.exec(html)?.[0];
@@ -1149,6 +1155,175 @@ test('panel avatar view releases unobserved off-screen rows and panel defaults f
   assert.match(html, /setRankingEnabled\(preference\.enabled === true\)/);
 });
 
+test('all three tabs keep content on the same edges when their lists scroll', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const css = cascadeTopLevelCss(html.match(/<style>([\s\S]*?)<\/style>/)[1]);
+  assert.equal(css.get('#panel').container, 'panel / inline-size');
+  assert.equal(css.get('#panel').padding, 'var(--panel-pad)');
+  assert.equal(css.get('.panel-view')['padding-inline-start'], 'var(--panel-pad)');
+  assert.equal(css.get('#usage')['grid-template-columns'], 'minmax(0, 100cqi)');
+  assert.equal(css.get('.usage-ranking')['container-type'], 'inline-size');
+  for (const selector of ['.channel-summary', '#current-scroll > *', '.usage-scroll > *',
+    '#leaderboard .ladder-card', '.ladder-toolbar', '.ladder-ranking-scroll > *']) {
+    assert.equal(css.get(selector)['max-inline-size'], '100cqi', selector);
+  }
+  assert.equal(css.get('#current-scroll')['scrollbar-gutter'], undefined);
+  assert.equal(css.get('#current-scroll')['padding-inline-end'], undefined);
+  assert.equal(css.get('#current-scroll')['margin-inline-start'], 'calc(-1 * var(--panel-pad))');
+  assert.equal(css.get('#current-scroll')['padding-inline-start'], 'var(--panel-pad)');
+  assert.equal(css.get('.record-card').width, '100%');
+  assert.equal(css.get('.records').padding, '0');
+  assert.match(html, /& \.records \{[^}]*padding-block: 3px;/);
+});
+
+test('Theme opacity comes first, previews live and persists independently of card opacity', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const css = cascadeTopLevelCss(html.match(/<style>([\s\S]*?)<\/style>/)[1]);
+  assert.match(html, /id="settings-style-section"[^>]*>\s*<div class="settings-bg-card settings-opacity-row">\s*<label[^>]+for="settings-opacity"[^>]+data-i18n="settings-opacity"><\/label>\s*<input[^>]+id="settings-opacity"[^>]+type="range" min="0" max="100" step="1" value="50">/);
+  assert.ok(html.indexOf('id="settings-opacity"') < html.indexOf('id="settings-density"'));
+  for (const selector of ['.settings-sheet', '.settings-bg-card']) {
+    assert.match(css.get(selector).background, /var\(--settings-opacity\)/);
+    assert.equal(css.get(selector).opacity, undefined, 'controls remain opaque');
+  }
+  assert.doesNotMatch(css.get('.record-card').background, /--settings-opacity/);
+  const transparent = css.get('.settings-backdrop[data-transparent] .settings-sheet');
+  assert.equal(transparent['backdrop-filter'], 'none');
+  assert.equal(transparent['box-shadow'], 'none');
+  assert.equal(transparent['--line'], 'transparent');
+  assert.equal(transparent['--surface'], 'transparent');
+  assert.equal(transparent['color-scheme'], 'inherit');
+  assert.equal(css.get('.density-options').background, 'var(--surface)');
+  assert.equal(css.get('.settings-head')['border-bottom'], '1px solid var(--line)');
+  for (const selector of ['.settings-sheet', '.settings-bg-card']) {
+    assert.equal(css.get(selector).border, '1px solid var(--line)');
+  }
+
+  const source = [
+    html.slice(html.indexOf('function readStore(key)'), html.indexOf('const DENSITY_KEY =')),
+    html.slice(html.indexOf('const clampInt ='), html.indexOf('const finite =', html.indexOf('const clampInt ='))),
+    html.slice(html.indexOf('const SETTINGS_OPACITY_KEY ='), html.indexOf('const CARD_COLOR_KEY ='))
+  ].join('\n');
+  const store = new Map([['tps:panel-card-opacity', '64']]);
+  const storage = {
+    getItem: key => store.get(key) ?? null,
+    setItem: (key, value) => store.set(key, value),
+    removeItem: key => store.delete(key)
+  };
+  function mount() {
+    const dialog = {
+      style: { setProperty(name, value) { this[name] = value; } },
+      toggleAttribute(name, enabled) { this[name] = enabled; }
+    };
+    const input = {
+      addEventListener(type, handler) { this[type] = handler; },
+      setAttribute(name, value) { this[name] = value; }
+    };
+    const output = {};
+    const controls = { 'settings-opacity': input, 'settings-opacity-value': output };
+    new Function('byId', 'dialog', 'localStorage', source)(id => controls[id], dialog, storage);
+    function check(percent) {
+      assert.equal(input.value, String(percent));
+      assert.equal(input['aria-valuetext'], percent + '%');
+      assert.equal(output.value, percent + '%');
+      assert.equal(dialog.style['--settings-opacity'], percent + '%');
+      assert.equal(dialog['data-transparent'], percent === 0);
+    }
+    return { input, check };
+  }
+  const { input, check } = mount();
+  check(50);
+  input.value = '23';
+  input.input();
+  check(23);
+  mount().check(50);
+  for (const percent of [23, 0, 1, 100, 50]) {
+    input.value = String(percent);
+    input.input();
+    check(percent);
+    input.change();
+    mount().check(percent);
+  }
+  assert.deepEqual([...store], [['tps:panel-card-opacity', '64']]);
+  store.set('tps:settings-opacity', 'bad');
+  mount().check(50);
+});
+
+test('panel density responds to both dimensions and remembers manual overrides and custom zoom', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const source = html.slice(html.indexOf('function readStore(key)'), html.indexOf('// The uncropped original'));
+  const modes = [...html.matchAll(/value="(\w+)" data-i18n="density-\w+"/g)].map(match => match[1]);
+  assert.deepEqual(modes, ['auto', 'comfortable', 'standard', 'compact', 'custom']);
+  assert.match(html, /id="settings-scale" type="range" min="70" max="120" step="1" value="100"/);
+  const store = new Map();
+  const storage = {
+    getItem: key => store.get(key) ?? null,
+    setItem: (key, value) => store.set(key, value),
+    removeItem: key => store.delete(key)
+  };
+  function mount() {
+    const control = value => ({
+      value, addEventListener(type, handler) { this[type] = handler; },
+      setAttribute(name, value) { this[name] = value; }
+    });
+    const buttons = modes.map(control);
+    const slider = control('100'), row = {}, output = {};
+    const byId = id => ({
+      'settings-density': { querySelectorAll: () => buttons },
+      'settings-scale': slider, 'settings-scale-row': row, 'settings-scale-value': output,
+      'ladder-note-editor': { contains: () => false }
+    })[id];
+    const style = new Map();
+    const panel = { dataset: {}, style: {
+      setProperty: (key, value) => style.set(key, value), removeProperty: key => style.delete(key)
+    } };
+    const win = { ...control(), innerWidth: 360, innerHeight: 720 };
+    new Function('byId', 'localStorage', 'panelMain', 'window', 'document', 'listen', source)(byId, storage, panel, win, {}, {});
+    return {
+      slider, row, output, panel,
+      select: mode => buttons.find(button => button.value === mode).click(),
+      selected: () => buttons.filter(button => button['aria-pressed'] === 'true').map(button => button.value),
+      zoom: () => style.get('--panel-zoom'),
+      resize(width, height) {
+        win.innerWidth = width;
+        win.innerHeight = height;
+        win.resize();
+        return panel.dataset.density;
+      }
+    };
+  }
+  const panel = mount();
+  assert.deepEqual(panel.selected(), ['auto']);
+  assert.equal(panel.panel.dataset.density, 'compact');
+  assert.equal(panel.resize(400, 800), 'standard');
+  assert.equal(panel.resize(400, 1000), 'comfortable');
+  assert.equal(panel.resize(320, 1000), 'compact');
+  assert.equal(panel.resize(360, 1000), 'standard');
+  assert.equal(store.size, 0);
+  panel.select('compact');
+  assert.equal(panel.resize(480, 1200), 'compact');
+  assert.deepEqual(mount().selected(), ['compact']);
+  panel.select('custom');
+  assert.equal(panel.row.hidden, false);
+  panel.slider.value = '87';
+  panel.slider.input();
+  assert.equal(panel.zoom(), '0.87');
+  assert.equal(panel.output.value, '87%');
+  panel.slider.change();
+  const restored = mount();
+  assert.equal(restored.zoom(), '0.87');
+  restored.select('auto');
+  assert.equal(restored.zoom(), undefined);
+  assert.equal(restored.row.hidden, true);
+  assert.deepEqual(mount().selected(), ['auto']);
+  restored.select('custom');
+  for (const [saved, expected] of [['55', '0.7'], ['125', '1.2'], ['bad', '1']]) {
+    store.set('tps:panel-scale', saved);
+    assert.equal(mount().zoom(), expected);
+  }
+  store.set('tps:panel-density', 'unknown');
+  assert.deepEqual(mount().selected(), ['auto']);
+});
+
 test('top-right header places language picker beside settings gear and modal offers background upload with full-panel editor', async () => {
   const html = await readFile(panelPath, 'utf8');
   const titleBar = /<div class="title-bar"[^>]*>([\s\S]*?)<div class="panel-tabs"/.exec(html)?.[1] ?? '';
@@ -1227,10 +1402,6 @@ test('top-right header places language picker beside settings gear and modal off
   assert.match(html, /vars: value => \(\{ '--blue': value, '--tab-selected': value \}\)/);
   assert.match(html, /vars: value => \(\{ '--icon-color': value \}\)/);
   assert.match(html, /if \(valid\) root\.setProperty\(name, color\);\s*else root\.removeProperty\(name\);/);
-  assert.equal(css.get('#current-scroll')['scrollbar-gutter'], 'stable');
-  assert.equal(css.get('#current-scroll')['padding-inline-end'], '6px');
-  assert.equal(css.get('.records')['justify-items'], 'center');
-  assert.equal(css.get('.record-card').width, '95%');
   assert.match(css.get('.record-card').background, /--record-card-bg/);
   assert.match(css.get('.record-card').background, /--record-card-opacity/);
   assert.match(css.get('.war').background, /--record-card-bg/);
@@ -1309,5 +1480,101 @@ test('panel title links to the repository and shows an animated star badge besid
   assert.equal(brandCss.get('.panel-star-svg .star-spark').animation, 'star-sparkle 2.8s ease-in-out 3 both');
   assert.match(html, /\.panel-star-link:hover \.star-core[^{]*\{ animation-iteration-count: infinite; \}/);
   assert.match(html, /@keyframes star-sparkle/);
+});
+
+test('leaderboard places collapsible color and emoji controls beside post and styles notes as 3-color gradient bubbles', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const css = cascadeTopLevelCss(html.match(/<style>([\s\S]*?)<\/style>/)[1]);
+  assert.match(html, /id="ladder-controls"[\s\S]*?id="ladder-note-editor"[^>]+hidden[\s\S]*?id="ladder-note-input"[\s\S]*?id="ladder-color-toggle"[^>]+aria-expanded="false"[\s\S]*?id="ladder-emoji-toggle"[^>]+aria-expanded="false"[\s\S]*?id="ladder-note-save"[\s\S]*?id="ladder-color-drawer"[^>]+hidden[\s\S]*?id="ladder-color-1"[\s\S]*?id="ladder-color-2"[\s\S]*?id="ladder-color-3"[\s\S]*?id="ladder-emoji-drawer"[^>]+hidden[\s\S]*?id="ladder-note-meta"[^>]+hidden[\s\S]*?id="ladder-note-count"[\s\S]*?<section class="ladder-rank-card"/);
+  assert.equal(css.get('.ladder-note-editor').flex, 'none');
+  assert.equal(css.get('.ladder-rows li.has-note')['grid-template-rows'], 'var(--ladder-row-size) auto auto auto');
+  assert.equal(css.get('.ladder-row-note')['grid-area'], 'note');
+  assert.equal(css.get('.ladder-row-note')['border-radius'], '11px');
+  assert.equal(css.get('.ladder-row-note::before').transform, 'rotate(45deg)');
+  assert.equal(css.get('.ladder-note-gradient')['background-clip'], 'text');
+  assert.equal(css.get('.ladder-note-emoji')['-webkit-text-fill-color'], 'initial');
+  assert.match(html, /rowNote && buildNoteBubble\(rowNote, rowNoteColor\)/);
+  assert.doesNotMatch(html, /ladder-note-clear|note-clear|note-saved|note-cleared/);
+});
+
+test('note editor preserves buttons and drafts on refresh, discards stale saves, and hides disabled notes', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const rules = /const MAX_NOTE_LENGTH = [\s\S]*?(?=\n      const messageFor = )/.exec(html)?.[0];
+  const fields = /let noteServerValue = [\s\S]*?(?=\n      let revision = )/.exec(html)?.[0];
+  const editor = /function renderEmojiPicker\(\) [\s\S]*?(?=\n      function render\(code = )/.exec(html)?.[0];
+  assert.ok(rules && fields && editor);
+  const nodes = new Map();
+  const makeNode = () => ({
+    value: '', children: [], dataset: {}, style: { setProperty() {}, removeProperty() {} },
+    classList: { toggle() {} }, addEventListener() {}, focus() {}, removeAttribute() {},
+    get childElementCount() { return this.children.length; },
+    replaceChildren(...children) { this.children = children; },
+    setAttribute(name, value) { this[name] = value; },
+    getAttribute(name) { return this[name]; }
+  });
+  const element = name => {
+    if (!nodes.has(name)) nodes.set(name, makeNode());
+    return nodes.get(name);
+  };
+  const el = (_, attrs) => Object.assign(makeNode(), {
+    dataset: { emojiCat: attrs['data-emoji-cat'], gradientPreset: attrs['data-gradient-preset'] }
+  });
+  const result = Promise.withResolvers();
+  const cached = { notesEnabled: true };
+  const api = new Function('element', 'el', 'request', 'cachedRankings', [
+    rules, fields, 'let session; const lifetime = new AbortController(), t = key => key;', editor,
+    'return { saveNote, insertNoteEmoji, show(next) { updateSession(next); renderNoteEditor(); },',
+    'openEmoji() { emojiDrawerOpen = true; renderNoteEditor(); },',
+    'openColor() { emojiDrawerOpen = false; colorDrawerOpen = true; renderNoteEditor(); } };'
+  ].join('\n'))(element, el, () => result.promise, new Map([[1, cached]]));
+  const account = (username, note) => ({ signedIn: true, notesEnabled: true, board: { username, note } });
+  const alice = account('alice', '');
+  api.show(alice);
+  api.openEmoji();
+  const button = element('emoji-grid').children[0];
+  assert.ok(button);
+  api.insertNoteEmoji('😀');
+  api.show(account('alice', 'incoming'));
+  assert.equal(element('note-input').value, '😀');
+  assert.equal(element('emoji-grid').children[0], button);
+  api.openColor();
+  const preset = element('color-presets').children[0];
+  assert.ok(preset);
+  api.show(alice);
+  assert.equal(element('color-presets').children[0], preset);
+  const save = api.saveNote();
+  const bob = account('bob', 'second');
+  api.show(bob);
+  result.resolve({ ...alice, code: 'note_saved', note: 'late' });
+  await save;
+  assert.equal(element('note-input').value, 'second');
+  assert.equal(element('note-input').disabled, false);
+  api.show({ ...bob, notesEnabled: false });
+  assert.equal(cached.notesEnabled, false);
+  assert.equal(element('note-editor').hidden, true);
+  assert.equal(element('note-input').value, '');
+  api.show(bob);
+  assert.equal(cached.notesEnabled, false, 'only a new ranking may display notes after re-enabling');
+});
+
+test('panel note sanitizer matches server grapheme counting, 40-character limit, and keeps emojis vivid in rainbow notes', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const snippet = /const MAX_NOTE_LENGTH = 40[\s\S]*?function inspectNote\(value\) \{[\s\S]*?\n      \}/.exec(html)?.[0];
+  const rainbowSnippet = /function splitRainbowNote\(text\) \{[\s\S]*?\n      \}/.exec(html)?.[0];
+  assert.ok(snippet && rainbowSnippet);
+  const { inspectNote, splitRainbowNote } = new Function(`${snippet}\n${rainbowSnippet}\nreturn { inspectNote, splitRainbowNote };`)();
+  const ok = inspectNote('  🚀 Hello\n👨‍👩‍👧‍👦\u202e world  ');
+  assert.equal(ok.note, '🚀 Hello 👨‍👩‍👧‍👦 world');
+  assert.equal(ok.length, 15);
+  assert.equal(ok.over, false);
+  assert.equal(inspectNote('🔥'.repeat(40)).over, false);
+  assert.equal(inspectNote('🔥'.repeat(41)).over, true);
+  assert.equal(inspectNote('   \u200d  ').note, '');
+  assert.deepEqual(splitRainbowNote('🚀 Hi 👨‍👩‍👧‍👦!'), [
+    { kind: 'emoji', value: '🚀' },
+    { kind: 'text', value: ' Hi ' },
+    { kind: 'emoji', value: '👨‍👩‍👧‍👦' },
+    { kind: 'text', value: '!' }
+  ]);
 });
 

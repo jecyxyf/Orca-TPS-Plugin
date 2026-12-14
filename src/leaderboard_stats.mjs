@@ -26,6 +26,64 @@ export const hourStart = time => Math.floor(time / HOUR_MS) * HOUR_MS;
 export const isHourStart = time => Number.isSafeInteger(time) && time >= 0 && time % HOUR_MS === 0;
 export const isUsageTime = time => Number.isSafeInteger(time) && time >= 0 && time < 8_640_000_000_000_000;
 export const MAX_RECENT_REQUESTS = 4096;
+export const MAX_LEADERBOARD_NOTE_LENGTH = 40;
+export const MAX_LEADERBOARD_NOTE_BYTES = 256;
+export const LEADERBOARD_NOTE_COLORS = Object.freeze(['blue', 'purple', 'green', 'gold', 'red', 'pink', 'rainbow']);
+const noteColorSet = new Set(LEADERBOARD_NOTE_COLORS);
+const noteGradientPattern = /^#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6}$/;
+
+export function validLeaderboardNoteColor(value) {
+  return typeof value === 'string' && (noteColorSet.has(value) || noteGradientPattern.test(value));
+}
+
+export function normalizeLeaderboardNoteColor(value) {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase();
+  return validLeaderboardNoteColor(normalized) ? normalized : null;
+}
+
+const noteSegmenter = new Intl.Segmenter('en', { granularity: 'grapheme' });
+const noteEncoder = new TextEncoder();
+const noteCombiningNoise = /((?![\ufe0e\ufe0f])\p{Mn}){3,}/gu;
+const noteInvisibleControls = /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200c\u200e\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff\ufffc]/g;
+
+export function cleanLeaderboardNote(value) {
+  if (typeof value !== 'string') return null;
+  let cleaned = value
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(noteInvisibleControls, '')
+    .replace(noteCombiningNoise, match => [...match].slice(0, 2).join(''))
+    .replace(/\u200d+/g, '\u200d')
+    .replace(/ +/g, ' ')
+    .replace(/^[\s\u200d\ufe0e\ufe0f]+|[\s\u200d]+$/g, '');
+  if (!cleaned || /^[\u200d\ufe0e\ufe0f\s]+$/.test(cleaned)) return '';
+  return cleaned;
+}
+
+export function countLeaderboardNoteChars(text) {
+  if (typeof text !== 'string' || !text) return 0;
+  let count = 0;
+  for (const _ of noteSegmenter.segment(text)) count++;
+  return count;
+}
+
+export function parseLeaderboardNote(value) {
+  const note = cleanLeaderboardNote(value);
+  if (note === null) return { ok: false, reason: 'invalid' };
+  const length = countLeaderboardNoteChars(note);
+  const bytes = noteEncoder.encode(note).length;
+  if (length > MAX_LEADERBOARD_NOTE_LENGTH || bytes > MAX_LEADERBOARD_NOTE_BYTES) {
+    return { ok: false, reason: 'too_long', note, length, bytes };
+  }
+  return { ok: true, note, length, bytes };
+}
+
+export function validLeaderboardNote(value) {
+  if (typeof value !== 'string' || !value) return false;
+  const parsed = parseLeaderboardNote(value);
+  return parsed.ok && parsed.note === value;
+}
 
 export function qualifyingSpeed({ deltaTokens, avgTps } = {}) {
   return deltaTokens > SPEED_MIN_DELTA && Number.isFinite(avgTps) && avgTps > 0;

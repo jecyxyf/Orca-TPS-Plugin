@@ -1,0 +1,1639 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+  <title>TPS 天梯榜 Note 留言（中间 Emoji 编辑区）· 10 套布局方案</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --canvas: #eaecf2;
+      --shell-bg: #ffffff;
+      --shell-line: #d6dae5;
+      --page: #f2f2f7;
+      --surface: #ffffff;
+      --ink: #1c1c1e;
+      --muted: #6d6d75;
+      --line: #e5e5ea;
+      --purple: #8f32d6;
+      --blue: #0066e6;
+      --orange: #b45300;
+      --green: #007f48;
+      --speed: #c72e3a;
+      --tag-bg: #ededf2;
+      --error: #c8213a;
+      --shadow: 0 3px 12px rgb(39 43 72 / 5%);
+      --sticky-bg: #fff9db;
+      --sticky-border: #eedc82;
+      --sticky-ink: #5c4813;
+      --term-bg: #f1f3f8;
+      --term-border: #d9deea;
+      --term-prompt: #0066e6;
+    }
+    html.dark {
+      color-scheme: dark;
+      --canvas: #0d0e12;
+      --shell-bg: #14151a;
+      --shell-line: #282a34;
+      --page: #161618;
+      --surface: #262628;
+      --ink: #f5f5f7;
+      --muted: #b4b4be;
+      --line: #3a3a3e;
+      --purple: #d38aff;
+      --blue: #64b0ff;
+      --orange: #ffb340;
+      --green: #4ade80;
+      --speed: #ff6b72;
+      --tag-bg: #343439;
+      --error: #ff8fa5;
+      --shadow: 0 3px 12px rgb(0 0 0 / 16%);
+      --sticky-bg: color-mix(in srgb, #facc15 14%, #262628);
+      --sticky-border: color-mix(in srgb, #facc15 34%, #3a3a3e);
+      --sticky-ink: #fef08a;
+      --term-bg: #1a1b20;
+      --term-border: #323540;
+      --term-prompt: #4ade80;
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--canvas);
+      color: var(--ink);
+      font-family: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont,
+        "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif,
+        "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input, textarea { font: inherit; color: inherit; }
+
+    /* ===== Top Page Bar ===== */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 20px;
+      background: color-mix(in srgb, var(--shell-bg) 90%, transparent);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--shell-line);
+    }
+    .topbar-left { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+    .topbar h1 { margin: 0; font-size: 17px; font-weight: 800; letter-spacing: -.3px; }
+    .topbar-sub { color: var(--muted); font-size: 12px; }
+    .topbar-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    .seg {
+      display: inline-flex;
+      padding: 3px;
+      gap: 2px;
+      border-radius: 10px;
+      background: var(--tag-bg);
+      border: 1px solid var(--line);
+    }
+    .seg button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 5px 11px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 650;
+      cursor: pointer;
+    }
+    .seg button[aria-pressed="true"] {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 1px 4px rgb(0 0 0 / 12%);
+    }
+
+    /* ===== Grid of 10 Plans ===== */
+    .grid {
+      max-width: 1620px;
+      margin: 0 auto;
+      padding: 20px;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(364px, 1fr));
+      gap: 20px;
+      align-items: start;
+    }
+    .plan-card {
+      display: flex;
+      flex-direction: column;
+      background: var(--shell-bg);
+      border: 1px solid var(--shell-line);
+      border-radius: 20px;
+      overflow: hidden;
+      box-shadow: var(--shadow);
+      transition: border-color .18s ease;
+    }
+    .plan-card.is-picked {
+      border-color: var(--blue);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--blue) 35%, transparent), var(--shadow);
+    }
+    .plan-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 13px 15px 11px;
+      border-bottom: 1px solid var(--shell-line);
+    }
+    .plan-title-row { display: flex; align-items: center; gap: 8px; }
+    .plan-num {
+      display: inline-grid;
+      place-items: center;
+      min-width: 24px;
+      height: 22px;
+      padding: 0 6px;
+      border-radius: 7px;
+      background: color-mix(in srgb, var(--blue) 16%, transparent);
+      color: var(--blue);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      font-weight: 800;
+    }
+    .plan-name { margin: 0; font-size: 14px; font-weight: 800; }
+    .plan-desc { margin: 4px 0 0; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+    .pick-btn {
+      flex: none;
+      padding: 4px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .plan-card.is-picked .pick-btn {
+      background: var(--blue);
+      border-color: var(--blue);
+      color: #fff;
+    }
+
+    /* ===== Simulated Orca Sidebar (3-tier vertical flow) ===== */
+    .orca-sim {
+      background: var(--page);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    /* 1. Top: Personal Info Card */
+    .ladder-card {
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      background: var(--surface);
+      padding: 10px 12px;
+      box-shadow: var(--shadow);
+    }
+    .ladder-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .ladder-account-name { display: flex; align-items: center; gap: 9px; min-width: 0; }
+    .ladder-avatar {
+      display: inline-grid;
+      place-items: center;
+      flex: none;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      font-size: 11px;
+      font-weight: 800;
+      color: #fff;
+    }
+    .ladder-avatar.av-1 { background: linear-gradient(135deg, #f59e0b, #ef4444); }
+    .ladder-avatar.av-2 { background: linear-gradient(135deg, #3b82f6, #8b5cf6); }
+    .ladder-avatar.av-3 { background: linear-gradient(135deg, #10b981, #06b6d4); }
+    .ladder-account-name .ladder-avatar { width: 32px; height: 32px; font-size: 13px; }
+    .ladder-account-meta { min-width: 0; }
+    .ladder-mine {
+      margin: 0;
+      color: var(--purple);
+      font-size: 14px;
+      font-weight: 800;
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .ladder-upload-sub {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--muted);
+      font-size: 11px;
+    }
+    .ladder-upload-sub::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--green);
+    }
+    .icon-btn {
+      display: inline-grid;
+      place-items: center;
+      width: 26px;
+      height: 26px;
+      border: 0;
+      border-radius: 8px;
+      background: var(--tag-bg);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .icon-btn svg { width: 14px; height: 14px; }
+    .mini-flags {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+    }
+    .mini-flag {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 4px 6px;
+      border-radius: 9px;
+      font-size: 11px;
+      font-weight: 750;
+      font-variant-numeric: tabular-nums;
+      background: color-mix(in srgb, var(--tag-bg) 75%, transparent);
+    }
+    .mini-flag .f-rk {
+      padding: 1px 5px;
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 850;
+    }
+
+    /* ============================================================
+       2. MIDDLE: INLINE EMOJI NOTE EDITOR (Between Profile & Board)
+       ============================================================ */
+    .mid-editor {
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      background: var(--surface);
+      padding: 9px 10px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      position: relative;
+    }
+    .mid-top {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .mid-input {
+      flex: 1;
+      min-width: 0;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--page);
+      color: var(--ink);
+      padding: 6px 9px;
+      font-size: 12px;
+      line-height: 1.35;
+      outline: none;
+    }
+    .mid-input:focus { border-color: var(--blue); }
+    .mid-input.is-over { border-color: var(--error); }
+    .mid-textarea {
+      width: 100%;
+      min-height: 46px;
+      max-height: 76px;
+      resize: none;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--page);
+      color: var(--ink);
+      padding: 6px 9px;
+      font-size: 12px;
+      line-height: 1.4;
+      outline: none;
+    }
+    .mid-textarea:focus { border-color: var(--blue); }
+    .mid-textarea.is-over { border-color: var(--error); }
+
+    .mid-emoji-toggle {
+      flex: none;
+      width: 28px;
+      height: 28px;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      background: var(--tag-bg);
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      font-size: 15px;
+      line-height: 1;
+      transition: border-color .14s ease, background .14s ease;
+    }
+    .mid-emoji-toggle[aria-expanded="true"],
+    .mid-emoji-toggle:hover {
+      border-color: var(--blue);
+      background: color-mix(in srgb, var(--blue) 14%, var(--tag-bg));
+    }
+    .mid-save-btn {
+      flex: none;
+      border: 0;
+      border-radius: 9px;
+      padding: 5px 10px;
+      background: var(--blue);
+      color: #fff;
+      font-size: 11.5px;
+      font-weight: 750;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .mid-save-btn:disabled { opacity: .42; cursor: not-allowed; }
+    .mid-clear-btn {
+      flex: none;
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 650;
+      padding: 2px 5px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .mid-clear-btn:hover { color: var(--error); background: color-mix(in srgb, var(--error) 10%, transparent); }
+
+    .mid-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    .mid-count { font-variant-numeric: tabular-nums; font-weight: 700; }
+    .mid-count.is-over { color: var(--error); }
+    .mid-err { color: var(--error); font-weight: 650; }
+    .mid-saved { color: var(--green); font-weight: 700; }
+
+    /* Quick Emoji Strip */
+    .quick-strip {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .quick-strip::-webkit-scrollbar { display: none; }
+    .q-em {
+      flex: none;
+      width: 26px;
+      height: 26px;
+      border: 0;
+      border-radius: 7px;
+      background: transparent;
+      font-size: 15px;
+      line-height: 1;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      transition: background .1s ease, transform .1s ease;
+    }
+    .q-em:hover { background: var(--tag-bg); transform: scale(1.16); }
+    .q-more {
+      margin-left: auto;
+      flex: none;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: var(--tag-bg);
+      color: var(--muted);
+      padding: 2px 7px;
+      font-size: 10.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .q-more[aria-expanded="true"], .q-more:hover {
+      color: var(--blue);
+      border-color: var(--blue);
+    }
+
+    /* Full Emoji Pack Selector (Categorized) */
+    .emoji-drawer {
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      background: var(--page);
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .emoji-cats {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 2px;
+    }
+    .emoji-cat {
+      border: 0;
+      border-radius: 6px;
+      padding: 3px 2px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 10.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .emoji-cat[aria-pressed="true"] {
+      background: var(--surface);
+      color: var(--blue);
+      box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
+    }
+    .emoji-pack-grid {
+      display: grid;
+      grid-template-columns: repeat(8, minmax(0, 1fr));
+      gap: 2px;
+      max-height: 92px;
+      overflow-y: auto;
+      scrollbar-width: thin;
+    }
+    .e-cell {
+      border: 0;
+      border-radius: 6px;
+      height: 28px;
+      background: transparent;
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      transition: background .1s ease, transform .1s ease;
+    }
+    .e-cell:hover { background: var(--tag-bg); transform: scale(1.16); }
+
+    /* Middle Editor Style Variations */
+    /* 03: Collapsed Summary -> Expand in place */
+    .style-03 .mid-collapsed {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      border: 0;
+      background: transparent;
+      width: 100%;
+      padding: 1px 2px;
+      text-align: left;
+    }
+    .style-03 .mid-collapsed-text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 12px;
+      color: var(--ink);
+    }
+    .style-03 .mid-collapsed-text.is-empty { color: var(--muted); }
+    .style-03 .mid-collapsed-badge {
+      flex: none;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--blue) 14%, transparent);
+      color: var(--blue);
+      font-size: 11px;
+      font-weight: 750;
+    }
+
+    /* 04: Terminal Command Bar */
+    .style-04 .mid-editor {
+      background: var(--term-bg);
+      border-color: var(--term-border);
+      border-radius: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace, "Apple Color Emoji", "Segoe UI Emoji";
+    }
+    .style-04 .mid-input {
+      background: transparent;
+      border-color: transparent;
+      padding-left: 2px;
+    }
+    .style-04 .mid-input:focus { border-color: transparent; }
+    .style-04 .term-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      border: 1px solid var(--term-border);
+      border-radius: 9px;
+      background: var(--surface);
+      padding: 2px 4px 2px 8px;
+    }
+    .style-04 .term-prompt { color: var(--term-prompt); font-weight: 800; font-size: 12px; flex: none; }
+
+    /* 05: Ultra-Slim Capsule Bar */
+    .style-05 .mid-editor {
+      padding: 6px 8px;
+      border-radius: 14px;
+      gap: 6px;
+    }
+    .style-05 .slim-capsule {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: var(--page);
+      padding: 2px 4px 2px 5px;
+    }
+    .style-05 .slim-capsule:focus-within { border-color: var(--blue); }
+    .style-05 .slim-capsule .mid-input {
+      border: 0;
+      background: transparent;
+      padding: 4px 4px;
+    }
+    .style-05 .slim-capsule .mid-emoji-toggle {
+      width: 24px;
+      height: 24px;
+      border: 0;
+      border-radius: 999px;
+      font-size: 14px;
+    }
+    .style-05 .slim-capsule .mid-save-btn {
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 11px;
+    }
+
+    /* 06: Sticky Note Composer */
+    .style-06 .mid-editor {
+      background: var(--sticky-bg);
+      border-color: var(--sticky-border);
+      color: var(--sticky-ink);
+      border-radius: 14px 4px 14px 14px;
+    }
+    .style-06 .mid-input {
+      background: color-mix(in srgb, var(--surface) 75%, transparent);
+      border-color: var(--sticky-border);
+      color: var(--ink);
+    }
+    .style-06 .mid-meta, .style-06 .mid-clear-btn { color: color-mix(in srgb, var(--sticky-ink) 75%, var(--muted)); }
+    .style-06 .emoji-drawer {
+      background: color-mix(in srgb, var(--surface) 78%, var(--sticky-bg));
+      border-color: var(--sticky-border);
+    }
+
+    /* 07: Two-Tone Split Deck */
+    .style-07 .mid-editor {
+      padding: 0;
+      overflow: hidden;
+      gap: 0;
+    }
+    .style-07 .split-top {
+      padding: 9px 10px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .style-07 .split-bottom {
+      padding: 6px 8px;
+      border-top: 1px solid var(--line);
+      background: color-mix(in srgb, var(--tag-bg) 52%, transparent);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .style-07 .emoji-drawer {
+      border: 0;
+      background: transparent;
+      padding: 2px 0 0;
+    }
+
+    /* 08: Frameless Airy Composer */
+    .style-08 .mid-editor {
+      background: transparent;
+      border: 0;
+      box-shadow: none;
+      padding: 2px 2px 4px;
+      border-bottom: 1px dashed var(--line);
+      border-radius: 0;
+    }
+    .style-08 .mid-input {
+      background: color-mix(in srgb, var(--surface) 72%, transparent);
+    }
+
+    /* 09: Attached Hanging Composer Under Profile */
+    .style-09 .attached-profile-group {
+      display: flex;
+      flex-direction: column;
+    }
+    .style-09 .attached-profile-group .mid-editor {
+      margin: -1px 8px 0;
+      border-top: 0;
+      border-radius: 0 0 15px 15px;
+      background: color-mix(in srgb, var(--surface) 88%, var(--page));
+      padding: 8px 9px;
+    }
+
+    /* 10: Always-Open Full Emoji Workbench + Meter */
+    .style-10 .mid-meter {
+      height: 3px;
+      border-radius: 999px;
+      background: var(--tag-bg);
+      overflow: hidden;
+    }
+    .style-10 .mid-meter-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--blue);
+      border-radius: 999px;
+      transition: width .12s ease, background .12s ease;
+    }
+    .style-10 .mid-meter-fill.is-over { background: var(--error); }
+
+    /* ============================================================
+       3. BOTTOM: LEADERBOARD CARD & ROWS
+       ============================================================ */
+    .board-shell {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .board-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 2px;
+      font-size: 12px;
+      font-weight: 750;
+      color: var(--muted);
+    }
+    .board-bar-pill {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--blue);
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--blue) 12%, transparent);
+    }
+
+    .ladder-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+    .ladder-row {
+      --ladder-row-size: 26px;
+      --ladder-row-gap: 6px;
+      --tier-line: #64b0ff;
+      display: grid;
+      grid-template-columns: auto var(--ladder-row-gap) minmax(0, 1fr) auto;
+      grid-template-rows: var(--ladder-row-size) auto auto auto;
+      grid-template-areas:
+        "rank   .      name   total"
+        "recent recent recent recent"
+        "time   time   time   time"
+        "note   note   note   note";
+      row-gap: 4px;
+      align-items: center;
+      padding: 10px 12px;
+      border: 1px solid color-mix(in srgb, var(--blue) 22%, var(--line));
+      border-radius: 16px;
+      background: var(--surface);
+      box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), var(--shadow);
+      font-variant-numeric: tabular-nums;
+      position: relative;
+    }
+    .ladder-row.ladder-self {
+      border-color: color-mix(in srgb, var(--blue) 48%, var(--line));
+      background: color-mix(in srgb, var(--blue) 11%, var(--surface));
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 20%, transparent), var(--shadow);
+    }
+    .ladder-row[data-rank="1"] { --tier-line: #facc15; }
+    .ladder-row[data-rank="2"] { --tier-line: #ef4444; }
+    .ladder-row[data-rank="3"] { --tier-line: #a855f7; }
+
+    .ladder-rank {
+      grid-area: rank;
+      display: grid;
+      place-items: center;
+      min-width: 2ch;
+      font-size: 14px;
+      font-weight: 850;
+      color: var(--muted);
+    }
+    .ladder-rank[data-place="1"] { color: #fbbf24; }
+    .ladder-rank[data-place="2"] { color: #cbd5e1; }
+    .ladder-rank[data-place="3"] { color: #f59e0b; }
+    html:not(.dark) .ladder-rank[data-place="1"] { color: #b45309; }
+    html:not(.dark) .ladder-rank[data-place="2"] { color: #475569; }
+    html:not(.dark) .ladder-rank[data-place="3"] { color: #9a3412; }
+
+    .ladder-row-user {
+      grid-area: name;
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      min-width: 0;
+    }
+    .rank-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 18px;
+      padding: 0 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 850;
+      line-height: 1;
+      white-space: nowrap;
+      border: 1px solid transparent;
+      flex: none;
+    }
+    .rk-1 { background: linear-gradient(135deg, #fef08a, #facc15); color: #b91c1c; border-color: rgb(239 68 68 / 45%); }
+    .rk-2 { background: linear-gradient(135deg, #ef4444, #991b1b); color: #fff7ed; border-color: rgb(251 191 36 / 75%); }
+    .rk-3 { background: linear-gradient(135deg, #c084fc, #7e22ce); color: #faf5ff; border-color: rgb(233 213 255 / 70%); }
+
+    .ladder-name {
+      min-width: 0;
+      font-size: 14.5px;
+      font-weight: 800;
+      color: var(--purple);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .ladder-total {
+      grid-area: total;
+      color: var(--blue);
+      font-size: 14.5px;
+      font-weight: 800;
+      white-space: nowrap;
+    }
+    .is-speed .ladder-total { color: var(--speed); }
+    .ladder-recent { grid-area: recent; display: flex; flex-direction: column; min-width: 0; }
+    .ladder-recent-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .ladder-recent-speed { color: var(--speed); font-weight: 700; white-space: nowrap; }
+    .ladder-speed-tokens { color: var(--blue); font-weight: 650; white-space: nowrap; }
+    .ladder-time { grid-area: time; color: var(--muted); font-size: 10.5px; }
+
+    .hb-stage { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
+    .hb-icon { font-size: 17px; width: 26px; text-align: center; flex: none; }
+    .hb-ecg { flex: 1; height: 22px; display: block; overflow: visible; }
+    .hb-bpm { flex: none; display: inline-flex; align-items: center; gap: 3px; font-size: 13px; font-weight: 800; }
+    .hb-bpm.sprint { color: var(--speed); }
+    .hb-bpm.run { color: var(--orange); }
+    .hb-bpm.walk { color: var(--green); }
+
+    /* ===== 10 Row Note Styles ===== */
+    .row-note {
+      grid-area: note;
+      min-width: 0;
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+    }
+
+    .style-01 .row-note {
+      margin-top: 3px;
+      padding-top: 6px;
+      border-top: 1px dashed color-mix(in srgb, var(--line) 90%, transparent);
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      color: color-mix(in srgb, var(--ink) 88%, var(--muted));
+    }
+    .style-01 .row-note .n-ico { flex: none; opacity: .85; }
+
+    .style-02 .row-note {
+      position: relative;
+      margin-top: 6px;
+      padding: 6px 10px;
+      border-radius: 11px;
+      background: color-mix(in srgb, var(--blue) 9%, var(--tag-bg));
+      border: 1px solid color-mix(in srgb, var(--blue) 18%, transparent);
+    }
+    .style-02 .row-note::before {
+      content: "";
+      position: absolute;
+      top: -5px;
+      left: 16px;
+      width: 8px;
+      height: 8px;
+      background: inherit;
+      border-left: 1px solid color-mix(in srgb, var(--blue) 18%, transparent);
+      border-top: 1px solid color-mix(in srgb, var(--blue) 18%, transparent);
+      transform: rotate(45deg);
+    }
+
+    .style-03 .row-note {
+      margin-top: 4px;
+      padding: 4px 8px 4px 10px;
+      border-left: 3px solid var(--tier-line);
+      border-radius: 2px 8px 8px 2px;
+      background: linear-gradient(90deg, color-mix(in srgb, var(--tier-line) 12%, transparent), transparent 95%);
+    }
+
+    .style-04 .row-note {
+      margin-top: 4px;
+      padding: 5px 9px;
+      border-radius: 8px;
+      background: var(--term-bg);
+      border: 1px solid var(--term-border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace, "Apple Color Emoji", "Segoe UI Emoji";
+      font-size: 11.5px;
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+    }
+    .style-04 .row-note .n-prompt { color: var(--term-prompt); font-weight: 800; flex: none; }
+
+    .style-05 .ladder-row.has-note {
+      grid-template-rows: var(--ladder-row-size) auto auto;
+      grid-template-areas:
+        "rank   .      name   total"
+        "recent recent recent recent"
+        "note   note   note   time";
+    }
+    .style-05 .ladder-row.has-note .ladder-time {
+      justify-self: end;
+      white-space: nowrap;
+      padding-left: 8px;
+      align-self: end;
+    }
+    .style-05 .row-note {
+      margin-top: 2px;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+    }
+    .style-05 .row-note .n-pill {
+      flex: none;
+      font-size: 10px;
+      font-weight: 800;
+      padding: 0 5px;
+      border-radius: 4px;
+      background: var(--tag-bg);
+      color: var(--muted);
+    }
+    .style-05 .row-note .n-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .style-05 .row-note.is-expanded .n-txt { white-space: normal; }
+
+    .style-06 .row-note {
+      margin-top: 5px;
+      padding: 6px 10px;
+      border-radius: 8px 3px 8px 8px;
+      background: var(--sticky-bg);
+      border: 1px solid var(--sticky-border);
+      color: var(--sticky-ink);
+      position: relative;
+      font-weight: 550;
+    }
+    .style-06 .row-note::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      right: 0;
+      border-style: solid;
+      border-width: 0 10px 10px 0;
+      border-color: transparent var(--surface) var(--sticky-border) transparent;
+    }
+    .style-06 .ladder-self .row-note::after {
+      border-color: transparent color-mix(in srgb, var(--blue) 11%, var(--surface)) var(--sticky-border) transparent;
+    }
+
+    .style-07 .ladder-row.has-note { padding-bottom: 0; overflow: hidden; }
+    .style-07 .row-note {
+      margin: 4px -12px 0;
+      padding: 7px 12px;
+      border-top: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+      background: color-mix(in srgb, var(--tag-bg) 56%, transparent);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.8px;
+    }
+    .style-07 .ladder-self .row-note { background: color-mix(in srgb, var(--blue) 14%, var(--tag-bg)); }
+
+    .style-08 .row-note {
+      margin-top: 2px;
+      padding: 2px 2px 0;
+      color: color-mix(in srgb, var(--ink) 78%, var(--muted));
+      font-size: 11.8px;
+      font-style: italic;
+    }
+    .style-08 .row-note::before { content: "“"; margin-right: 3px; color: var(--tier-line); font-style: normal; font-weight: 900; font-size: 14px; }
+    .style-08 .row-note::after { content: "”"; margin-left: 3px; color: var(--tier-line); font-style: normal; font-weight: 900; font-size: 14px; }
+
+    .style-09 .ladder-item-wrap { display: flex; flex-direction: column; }
+    .style-09 .hanging-note {
+      margin: -1px 10px 0;
+      padding: 6px 10px;
+      border: 1px solid color-mix(in srgb, var(--tier-line) 32%, var(--line));
+      border-top: 0;
+      border-radius: 0 0 12px 12px;
+      background: color-mix(in srgb, var(--surface) 84%, var(--page));
+      font-size: 11.8px;
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      box-shadow: 0 3px 8px rgb(0 0 0 / 8%);
+    }
+    .style-09 .ladder-self + .hanging-note {
+      border-color: color-mix(in srgb, var(--blue) 45%, var(--line));
+      background: color-mix(in srgb, var(--blue) 7%, var(--surface));
+    }
+
+    .style-10 .row-note {
+      margin-top: 5px;
+      padding: 5px 8px 5px 10px;
+      border-radius: 10px;
+      background: color-mix(in srgb, var(--tag-bg) 68%, transparent);
+      border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .style-10 .ladder-self .row-note {
+      border-color: color-mix(in srgb, var(--blue) 36%, var(--line));
+      background: color-mix(in srgb, var(--blue) 10%, var(--surface));
+    }
+    .style-10 .inline-jump-btn {
+      flex: none;
+      border: 0;
+      border-radius: 7px;
+      padding: 2px 7px;
+      background: color-mix(in srgb, var(--blue) 18%, transparent);
+      color: var(--blue);
+      font-size: 10.5px;
+      font-weight: 750;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <h1>TPS 天梯榜 Note · 10 套布局（Emoji 编辑区位于个人信息与榜单中间）</h1>
+      <span class="topbar-sub">每个方案中间的输入框与表情包选择均可直接试写、点选插入、校验 40 字并实时更新下方榜单</span>
+    </div>
+    <div class="topbar-controls">
+      <div class="seg" role="group" aria-label="榜单类型">
+        <button type="button" data-board="usage" aria-pressed="true">今日用量榜</button>
+        <button type="button" data-board="speed" aria-pressed="false">速度榜</button>
+      </div>
+      <div class="seg" role="group" aria-label="配色主题">
+        <button type="button" data-theme="dark" aria-pressed="true">暗色</button>
+        <button type="button" data-theme="light" aria-pressed="false">亮色</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="grid" id="plans-grid"></main>
+
+  <script>
+    const MAX_NOTE_GRAPHEMES = 40;
+    const MAX_NOTE_BYTES = 160;
+    const segmenter = typeof Intl !== 'undefined' && Intl.Segmenter
+      ? new Intl.Segmenter('en', { granularity: 'grapheme' })
+      : null;
+
+    function cleanNote(raw) {
+      return String(raw ?? '')
+        .replace(/[\r\n\t]+/g, ' ')
+        .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '')
+        .trim();
+    }
+    function countGraphemes(text) {
+      if (!text) return 0;
+      if (segmenter) {
+        let n = 0;
+        for (const _ of segmenter.segment(text)) n++;
+        return n;
+      }
+      return Array.from(text).length;
+    }
+    function noteStats(raw) {
+      const cleaned = cleanNote(raw);
+      const count = countGraphemes(cleaned);
+      const bytes = new TextEncoder().encode(cleaned).length;
+      const over = count > MAX_NOTE_GRAPHEMES || bytes > MAX_NOTE_BYTES;
+      return { cleaned, count, bytes, over };
+    }
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+
+    const QUICK_EMOJIS = ['🚀','🔥','☕','😎','✨','💪','🎉','🧠','🐛','⚡'];
+    const EMOJI_GROUPS = [
+      { id: 'face', label: '表情', items: ['😀','😁','😂','🤣','😊','😎','🤩','🥳','😴','🤔','🤯','😭','😤','🥵','🥺','😏','🫠','🫡','🤪','😇','🤠','👻','💀','😈'] },
+      { id: 'hand', label: '手势', items: ['👍','👏','🙌','🤝','✌️','🤞','🫶','💪','🙏','👌','👊','🔥','⚡','✨','🌟','💯','🎯','🏆','🥇','👑','🚀','🛸','🎉','🎊'] },
+      { id: 'dev',  label: '编码', items: ['💻','⌨️','🖥️','🤖','🧠','🐛','🛠️','⚙️','🧪','📦','📈','📊','⏱️','🔋','🔌','📡','🧩','💡','📝','📌','🔒','🔑','🌐','☁️'] },
+      { id: 'mood', label: '状态', items: ['☕','🧋','🍵','🍺','🍕','🍔','🍜','🍰','🌙','☀️','🌈','🌊','🍀','🌸','🐱','🐶','🦊','🐼','🦉','🐙','🦄','🐉','🦋','🐝'] },
+      { id: 'mark', label: '符号', items: ['❤️','🧡','💛','💚','💙','💜','🖤','🤍','💬','💭','📢','🔔','✅','❌','⚠️','❓','❗','🎵','🎶','🎮','🕹️','🎲','📚','✈️'] }
+    ];
+
+    const PLANS = [
+      {
+        id: '01',
+        name: '标准输入条 + 折叠表情包',
+        desc: '中间一张清爽卡片：输入 + 笑脸按钮 + 保存；点笑脸在原地展开 5 分类表情包；下方卡片用淡虚线底栏。',
+        editorKind: 'standard-drawer',
+        defaultDrawer: false,
+        styleClass: 'style-01',
+        renderRowNote: r => `<div class="row-note" title="${esc(r.note)}"><span class="n-ico" aria-hidden="true">💬</span><span>${esc(r.note)}</span></div>`
+      },
+      {
+        id: '02',
+        name: '常驻高频表情栏 + 气泡留言',
+        desc: '输入条下直接露出 10 个最常用表情（一点即插），右边点「更多」切完整 5 分类；榜上用聊天气泡。',
+        editorKind: 'quick-strip',
+        defaultDrawer: false,
+        styleClass: 'style-02',
+        renderRowNote: r => `<div class="row-note" title="${esc(r.note)}">${esc(r.note)}</div>`
+      },
+      {
+        id: '03',
+        name: '平时收起成一行 → 点击展开编辑',
+        desc: '不改留言时只占一行预览，给下面榜单留最大空间；点开后原地展开输入框 + 完整表情包选择；段位色竖条。',
+        editorKind: 'collapsible',
+        defaultExpanded: false,
+        defaultDrawer: true,
+        styleClass: 'style-03',
+        renderRowNote: r => `<div class="row-note" title="${esc(r.note)}">${esc(r.note)}</div>`
+      },
+      {
+        id: '04',
+        name: '极客终端命令行编辑台',
+        desc: '个人信息和榜单中间是一条命令行输入栏（> 前缀），自带表情开关与分类抽屉；榜上同款终端注脚。',
+        editorKind: 'terminal',
+        defaultDrawer: false,
+        styleClass: 'style-04',
+        renderRowNote: r => `<div class="row-note" title="${esc(r.note)}"><span class="n-prompt">&gt;</span><span>${esc(r.note)}</span></div>`
+      },
+      {
+        id: '05',
+        name: '超薄胶囊栏 + 紧凑底行',
+        desc: '中间编辑区压成单行胶囊（左表情、中输入、右发布），最省高度；榜上 Note 与时间并排、点一下展开全文。',
+        editorKind: 'slim-capsule',
+        defaultDrawer: false,
+        styleClass: 'style-05',
+        renderRowNote: r => `<div class="row-note" data-toggle-expand title="点击展开/收起：${esc(r.note)}"><span class="n-pill">Note</span><span class="n-txt">${esc(r.note)}</span></div>`
+      },
+      {
+        id: '06',
+        name: '便签纸编辑区 + 折角贴条',
+        desc: '中间放一张暖黄色便签编辑卡，带快捷表情与完整分类抽屉；保存后以折角便利贴贴在榜上数据下方。',
+        editorKind: 'sticky',
+        defaultDrawer: false,
+        styleClass: 'style-06',
+        renderRowNote: r => `<div class="row-note" title="${esc(r.note)}">${esc(r.note)}</div>`
+      },
+      {
+        id: '07',
+        name: '上下拼色工作台 + 铭牌底栏',
+        desc: '中间卡片上半写字与字数统计、下半拼浅底快捷表情栏并可一键展开全部分类；榜上用整宽无缝铭牌。',
+        editorKind: 'split-deck',
+        defaultDrawer: false,
+        styleClass: 'style-07',
+        renderRowNote: r => `<div class="row-note" title="${esc(r.note)}"><span aria-hidden="true">📝</span><span>${esc(r.note)}</span></div>`
+      },
+      {
+        id: '08',
+        name: '无框轻透编辑区 + 引号签名',
+        desc: '去掉中间多余卡片外框，用细虚线分隔个人区和榜单，视觉轻盈不显拥挤；榜上用段位色双引号。',
+        editorKind: 'frameless',
+        defaultDrawer: false,
+        styleClass: 'style-08',
+        renderRowNote: r => `<div class="row-note" title="${esc(r.note)}">${esc(r.note)}</div>`
+      },
+      {
+        id: '09',
+        name: '挂接个人卡底部的吊牌编辑区',
+        desc: '编辑区直接挂在个人信息卡底边（左右微缩），像专属签名栏；榜上也用同款底部悬挂副卡，风格高度统一。',
+        editorKind: 'attached',
+        defaultDrawer: false,
+        styleClass: 'style-09',
+        externalNote: true,
+        renderRowNote: r => `<div class="hanging-note" title="${esc(r.note)}"><span aria-hidden="true">🏷️</span><span>${esc(r.note)}</span></div>`
+      },
+      {
+        id: '10',
+        name: '表情包常驻展开 + 字数进度条',
+        desc: '中间编辑区默认直接展示 5 分类表情包面板和字数进度条，零额外点击就能挑表情发布；榜上自己行带快捷跳转编辑。',
+        editorKind: 'always-open',
+        defaultDrawer: true,
+        styleClass: 'style-10',
+        renderRowNote: r => `<div class="row-note" title="${esc(r.note)}"><span>${esc(r.note)}</span>${r.self ? '<button type="button" class="inline-jump-btn" data-jump-edit>✏️ 去修改</button>' : ''}</div>`
+      }
+    ];
+
+    let boardMode = 'usage';
+    let pickedPlan = '02';
+    let myNote = '☕ 熬夜修 bug 中，心率飙升说明 AI 又在全力帮我重构了 😅✨';
+
+    // Per-plan interactive UI state
+    const uiState = Object.fromEntries(PLANS.map(p => [p.id, {
+      draft: myNote,
+      drawerOpen: Boolean(p.defaultDrawer),
+      expanded: p.defaultExpanded !== undefined ? p.defaultExpanded : true,
+      cat: EMOJI_GROUPS[0].id,
+      savedFlash: false
+    }]));
+
+    function sampleRows() {
+      return [
+        {
+          rank: 1, tierCls: 'rk-1', tierText: '王者', avCls: 'av-1', avText: 'A',
+          username: 'alex_dev', tokens: '18.42 M', speed: '146.8 tokens/s', speedTokens: '3,240 tokens',
+          model: 'claude-opus-4-6', bpm: 172, bpmCls: 'sprint', pose: '🚀', time: '最近上传 09:22:18',
+          ecgColor: '#facc15', self: false,
+          note: '🚀 今天冲榜！Claude + Codex 双开起飞 🔥'
+        },
+        {
+          rank: 2, tierCls: 'rk-2', tierText: '宗师', avCls: 'av-2', avText: 'J',
+          username: 'jecyxyf', tokens: '12.05 M', speed: '118.4 tokens/s', speedTokens: '2,180 tokens',
+          model: 'gpt-5.4-codex', bpm: 124, bpmCls: 'run', pose: '🏎️', time: '最近上传 09:23:05',
+          ecgColor: '#ef4444', self: true,
+          note: myNote
+        },
+        {
+          rank: 3, tierCls: 'rk-3', tierText: '大师', avCls: 'av-3', avText: 'M',
+          username: 'momo_code', tokens: '7.68 M', speed: '92.1 tokens/s', speedTokens: '1,610 tokens',
+          model: 'gemini-3-pro', bpm: 68, bpmCls: 'walk', pose: '🏃', time: '最近上传 09:19:40',
+          ecgColor: '#a855f7', self: false,
+          note: ''
+        }
+      ];
+    }
+
+    function ecgSvg(color) {
+      return `<svg class="hb-ecg" viewBox="0 0 180 22" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M0,14 L22,14 L26,11 L30,14 L34,17 L38,4 L42,18 L46,14 L78,14 L82,11 L86,14 L90,17 L94,3 L98,18 L102,14 L138,14 L142,11 L146,14 L150,17 L154,5 L158,18 L162,14 L180,14"
+              fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity=".88"/>
+      </svg>`;
+    }
+    function logoutSvg() {
+      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/>
+      </svg>`;
+    }
+
+    function renderProfileCard() {
+      return `
+        <div class="ladder-card">
+          <div class="ladder-head">
+            <div class="ladder-account-name">
+              <span class="ladder-avatar av-2">J</span>
+              <div class="ladder-account-meta">
+                <p class="ladder-mine">jecyxyf</p>
+                <span class="ladder-upload-sub">09:23:05</span>
+              </div>
+            </div>
+            <button type="button" class="icon-btn" title="退出登录" tabindex="-1">${logoutSvg()}</button>
+          </div>
+          <div class="mini-flags">
+            <div class="mini-flag"><span class="f-rk rk-2">#2</span><span>12.05 M</span></div>
+            <div class="mini-flag"><span class="f-rk rk-3">#4</span><span>58.20 M</span></div>
+            <div class="mini-flag"><span class="f-rk rk-1">#1</span><span>214.8 M</span></div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderEmojiDrawer(planId, state) {
+      const group = EMOJI_GROUPS.find(g => g.id === state.cat) ?? EMOJI_GROUPS[0];
+      return `
+        <div class="emoji-drawer" ${state.drawerOpen ? '' : 'hidden'}>
+          <div class="emoji-cats" role="group" aria-label="表情包分类">
+            ${EMOJI_GROUPS.map(g => `
+              <button type="button" class="emoji-cat" data-cat="${g.id}" data-pid="${planId}" aria-pressed="${g.id === state.cat}">${g.label}</button>
+            `).join('')}
+          </div>
+          <div class="emoji-pack-grid">
+            ${group.items.map(ch => `
+              <button type="button" class="e-cell" data-ins="${ch}" data-pid="${planId}" title="${ch}">${ch}</button>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderQuickStrip(planId, state, showMore = true) {
+      return `
+        <div class="quick-strip">
+          ${QUICK_EMOJIS.map(ch => `<button type="button" class="q-em" data-ins="${ch}" data-pid="${planId}" title="${ch}">${ch}</button>`).join('')}
+          ${showMore ? `<button type="button" class="q-more" data-toggle-drawer="${planId}" aria-expanded="${state.drawerOpen}">${state.drawerOpen ? '收起' : '更多'}</button>` : ''}
+        </div>
+      `;
+    }
+
+    function renderMetaBar(planId, state, stats, extraRight = '') {
+      const leftMsg = stats.over
+        ? `<span class="mid-err">超出限制（最多 ${MAX_NOTE_GRAPHEMES} 字）</span>`
+        : state.savedFlash
+          ? `<span class="mid-saved">✓ 已同步至榜单（仅存内存）</span>`
+          : `<span>仅存服务器内存，重启清空</span>`;
+      return `
+        <div class="mid-meta">
+          ${leftMsg}
+          <div style="display:flex;align-items:center;gap:6px;flex:none">
+            ${state.draft ? `<button type="button" class="mid-clear-btn" data-clear="${planId}">清空</button>` : ''}
+            <span class="mid-count ${stats.over ? 'is-over' : ''}">${stats.count} / ${MAX_NOTE_GRAPHEMES}</span>
+            ${extraRight}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderMiddleEditor(plan) {
+      const st = uiState[plan.id];
+      const stats = noteStats(st.draft);
+      const pid = plan.id;
+
+      if (plan.editorKind === 'collapsible' && !st.expanded) {
+        const preview = myNote ? esc(myNote) : '写一句天梯榜留言（支持表情包）…';
+        return `
+          <section class="mid-editor" aria-label="编辑留言">
+            <button type="button" class="mid-collapsed" data-expand-editor="${pid}">
+              <span class="mid-collapsed-text ${myNote ? '' : 'is-empty'}">💬 ${preview}</span>
+              <span class="mid-collapsed-badge">😊 编辑留言</span>
+            </button>
+          </section>
+        `;
+      }
+
+      if (plan.editorKind === 'collapsible' && st.expanded) {
+        return `
+          <section class="mid-editor" aria-label="编辑留言">
+            <textarea class="mid-textarea ${stats.over ? 'is-over' : ''}" data-note-input="${pid}" placeholder="写一句天梯榜留言…">${esc(st.draft)}</textarea>
+            ${renderEmojiDrawer(pid, st)}
+            ${renderMetaBar(pid, st, stats, `
+              <button type="button" class="mid-clear-btn" data-collapse-editor="${pid}">收起</button>
+              <button type="button" class="mid-save-btn" data-save="${pid}" ${stats.over ? 'disabled' : ''}>发布</button>
+            `)}
+          </section>
+        `;
+      }
+
+      if (plan.editorKind === 'terminal') {
+        return `
+          <section class="mid-editor" aria-label="编辑留言">
+            <div class="term-row">
+              <span class="term-prompt">&gt;</span>
+              <input class="mid-input ${stats.over ? 'is-over' : ''}" data-note-input="${pid}" value="${esc(st.draft)}" placeholder="note --set 写一句留言…">
+              <button type="button" class="mid-emoji-toggle" data-toggle-drawer="${pid}" aria-expanded="${st.drawerOpen}" title="选择表情包">😊</button>
+              <button type="button" class="mid-save-btn" data-save="${pid}" ${stats.over ? 'disabled' : ''}>发送</button>
+            </div>
+            ${renderEmojiDrawer(pid, st)}
+            ${renderMetaBar(pid, st, stats)}
+          </section>
+        `;
+      }
+
+      if (plan.editorKind === 'slim-capsule') {
+        return `
+          <section class="mid-editor" aria-label="编辑留言">
+            <div class="slim-capsule">
+              <button type="button" class="mid-emoji-toggle" data-toggle-drawer="${pid}" aria-expanded="${st.drawerOpen}" title="选择表情包">😊</button>
+              <input class="mid-input ${stats.over ? 'is-over' : ''}" data-note-input="${pid}" value="${esc(st.draft)}" placeholder="留一句给榜上大家看…">
+              <span class="mid-count ${stats.over ? 'is-over' : ''}" style="font-size:10.5px;padding:0 3px">${stats.count}/${MAX_NOTE_GRAPHEMES}</span>
+              <button type="button" class="mid-save-btn" data-save="${pid}" ${stats.over ? 'disabled' : ''}>发布</button>
+            </div>
+            ${renderEmojiDrawer(pid, st)}
+            ${stats.over || st.savedFlash ? renderMetaBar(pid, st, stats) : ''}
+          </section>
+        `;
+      }
+
+      if (plan.editorKind === 'split-deck') {
+        return `
+          <section class="mid-editor" aria-label="编辑留言">
+            <div class="split-top">
+              <div class="mid-top">
+                <input class="mid-input ${stats.over ? 'is-over' : ''}" data-note-input="${pid}" value="${esc(st.draft)}" placeholder="输入天梯榜 Note 留言…">
+                <button type="button" class="mid-save-btn" data-save="${pid}" ${stats.over ? 'disabled' : ''}>保存</button>
+              </div>
+              ${renderMetaBar(pid, st, stats)}
+            </div>
+            <div class="split-bottom">
+              ${renderQuickStrip(pid, st, true)}
+              ${renderEmojiDrawer(pid, st)}
+            </div>
+          </section>
+        `;
+      }
+
+      if (plan.editorKind === 'always-open') {
+        const pct = Math.min(100, Math.round((stats.count / MAX_NOTE_GRAPHEMES) * 100));
+        return `
+          <section class="mid-editor" aria-label="编辑留言">
+            <div class="mid-top">
+              <input class="mid-input ${stats.over ? 'is-over' : ''}" data-note-input="${pid}" value="${esc(st.draft)}" placeholder="直接输入或点下方表情包…">
+              <button type="button" class="mid-save-btn" data-save="${pid}" ${stats.over ? 'disabled' : ''}>发布</button>
+            </div>
+            <div class="mid-meter"><div class="mid-meter-fill ${stats.over ? 'is-over' : ''}" style="width:${pct}%"></div></div>
+            ${renderMetaBar(pid, st, stats)}
+            ${renderEmojiDrawer(pid, st)}
+          </section>
+        `;
+      }
+
+      // standard-drawer / quick-strip / sticky / frameless / attached
+      const showQuick = plan.editorKind === 'quick-strip' || plan.editorKind === 'sticky' || plan.editorKind === 'frameless';
+      return `
+        <section class="mid-editor" aria-label="编辑留言">
+          <div class="mid-top">
+            <input class="mid-input ${stats.over ? 'is-over' : ''}" data-note-input="${pid}" value="${esc(st.draft)}" placeholder="写一句给天梯榜大家看…">
+            ${!showQuick ? `<button type="button" class="mid-emoji-toggle" data-toggle-drawer="${pid}" aria-expanded="${st.drawerOpen}" title="选择表情包">😊</button>` : ''}
+            <button type="button" class="mid-save-btn" data-save="${pid}" ${stats.over ? 'disabled' : ''}>发布</button>
+          </div>
+          ${showQuick ? renderQuickStrip(pid, st, true) : ''}
+          ${renderEmojiDrawer(pid, st)}
+          ${renderMetaBar(pid, st, stats)}
+        </section>
+      `;
+    }
+
+    function renderRow(plan, row) {
+      const isSpeed = boardMode === 'speed';
+      const hasNote = Boolean(row.note);
+      const bodyHtml = isSpeed
+        ? `<div class="ladder-recent"><div class="ladder-recent-meta"><span>${esc(row.model)}</span><span class="ladder-speed-tokens">${esc(row.speedTokens)}</span></div></div>`
+        : `<div class="ladder-recent">
+            <div class="ladder-recent-meta"><span>${esc(row.model)}</span><span class="ladder-recent-speed">${esc(row.speed)}</span></div>
+            <div class="hb-stage">
+              <span class="hb-icon" aria-hidden="true">${row.pose}</span>
+              ${ecgSvg(row.ecgColor)}
+              <span class="hb-bpm ${row.bpmCls}">♥ ${row.bpm}</span>
+            </div>
+          </div>`;
+
+      const rowClasses = [
+        'ladder-row',
+        row.self ? 'ladder-self' : '',
+        isSpeed ? 'is-speed' : '',
+        hasNote && !plan.externalNote ? 'has-note' : ''
+      ].filter(Boolean).join(' ');
+
+      const innerNote = hasNote && !plan.externalNote ? plan.renderRowNote(row) : '';
+      const mainDiv = `
+        <div class="${rowClasses}" data-rank="${row.rank}">
+          <span class="ladder-rank" data-place="${row.rank}">${row.rank}</span>
+          <div class="ladder-row-user">
+            <span class="rank-badge ${row.tierCls}">${isSpeed ? 'S' : row.tierText}</span>
+            <span class="ladder-avatar ${row.avCls}">${row.avText}</span>
+            <span class="ladder-name">${esc(row.username)}</span>
+          </div>
+          <strong class="ladder-total">${isSpeed ? esc(row.speed) : esc(row.tokens)}</strong>
+          ${bodyHtml}
+          <time class="ladder-time">${esc(row.time)}</time>
+          ${innerNote}
+        </div>
+      `;
+      if (plan.externalNote) {
+        return `<li class="ladder-item-wrap">${mainDiv}${hasNote ? plan.renderRowNote(row) : ''}</li>`;
+      }
+      return `<li>${mainDiv}</li>`;
+    }
+
+    function renderPlanInner(plan, rows) {
+      const topAndMiddle = plan.editorKind === 'attached'
+        ? `<div class="attached-profile-group">${renderProfileCard()}${renderMiddleEditor(plan)}</div>`
+        : `${renderProfileCard()}${renderMiddleEditor(plan)}`;
+
+      return `
+        <div class="plan-head">
+          <div>
+            <div class="plan-title-row">
+              <span class="plan-num">${plan.id}</span>
+              <h2 class="plan-name">${esc(plan.name)}</h2>
+            </div>
+            <p class="plan-desc">${esc(plan.desc)}</p>
+          </div>
+          <button type="button" class="pick-btn" data-pick="${plan.id}">
+            ${pickedPlan === plan.id ? '已标记备选' : '选这个'}
+          </button>
+        </div>
+        <div class="orca-sim">
+          ${topAndMiddle}
+          <section class="board-shell" aria-label="天梯排名">
+            <div class="board-bar">
+              <span>天梯排名 · ${boardMode === 'speed' ? '速度榜' : '今日用量榜'}</span>
+              <span class="board-bar-pill">3 人示例</span>
+            </div>
+            <ol class="ladder-rows">
+              ${rows.map(r => renderRow(plan, r)).join('')}
+            </ol>
+          </section>
+        </div>
+      `;
+    }
+
+    function renderAll() {
+      const rows = sampleRows();
+      const grid = document.getElementById('plans-grid');
+      grid.innerHTML = PLANS.map(plan => `
+        <article class="plan-card ${plan.styleClass} ${pickedPlan === plan.id ? 'is-picked' : ''}" data-plan="${plan.id}">
+          ${renderPlanInner(plan, rows)}
+        </article>
+      `).join('');
+    }
+
+    function rerenderPlan(planId, focusCaret = null) {
+      const plan = PLANS.find(p => p.id === planId);
+      const card = document.querySelector(`.plan-card[data-plan="${planId}"]`);
+      if (!plan || !card) return;
+      card.classList.toggle('is-picked', pickedPlan === planId);
+      card.innerHTML = renderPlanInner(plan, sampleRows());
+      if (focusCaret !== null) {
+        const el = card.querySelector(`[data-note-input="${planId}"]`);
+        if (el) {
+          el.focus();
+          const pos = Math.min(focusCaret, el.value.length);
+          el.setSelectionRange(pos, pos);
+        }
+      }
+    }
+
+    function updateInputMetaInPlace(planId, inputEl) {
+      const st = uiState[planId];
+      st.draft = inputEl.value;
+      st.savedFlash = false;
+      const stats = noteStats(st.draft);
+      const card = inputEl.closest('.plan-card');
+      if (!card) return;
+      inputEl.classList.toggle('is-over', stats.over);
+      const countEl = card.querySelector('.mid-count');
+      if (countEl) {
+        countEl.textContent = planId === '05' ? `${stats.count}/${MAX_NOTE_GRAPHEMES}` : `${stats.count} / ${MAX_NOTE_GRAPHEMES}`;
+        countEl.classList.toggle('is-over', stats.over);
+      }
+      const saveBtn = card.querySelector(`[data-save="${planId}"]`);
+      if (saveBtn) saveBtn.disabled = stats.over;
+      const meter = card.querySelector('.mid-meter-fill');
+      if (meter) {
+        meter.style.width = `${Math.min(100, Math.round((stats.count / MAX_NOTE_GRAPHEMES) * 100))}%`;
+        meter.classList.toggle('is-over', stats.over);
+      }
+      const meta = card.querySelector('.mid-meta');
+      if (meta) {
+        const first = meta.firstElementChild;
+        if (first) {
+          if (stats.over) {
+            first.className = 'mid-err';
+            first.textContent = `超出限制（最多 ${MAX_NOTE_GRAPHEMES} 字）`;
+          } else {
+            first.className = '';
+            first.textContent = '仅存服务器内存，重启清空';
+          }
+        }
+      }
+    }
+
+    document.addEventListener('input', event => {
+      const inputEl = event.target.closest('[data-note-input]');
+      if (!inputEl) return;
+      updateInputMetaInPlace(inputEl.dataset.noteInput, inputEl);
+    });
+
+    document.addEventListener('click', event => {
+      const boardBtn = event.target.closest('[data-board]');
+      if (boardBtn) {
+        boardMode = boardBtn.dataset.board;
+        for (const btn of document.querySelectorAll('[data-board]')) {
+          btn.setAttribute('aria-pressed', String(btn === boardBtn));
+        }
+        renderAll();
+        return;
+      }
+      const themeBtn = event.target.closest('[data-theme]');
+      if (themeBtn) {
+        const dark = themeBtn.dataset.theme === 'dark';
+        document.documentElement.classList.toggle('dark', dark);
+        for (const btn of document.querySelectorAll('[data-theme]')) {
+          btn.setAttribute('aria-pressed', String(btn === themeBtn));
+        }
+        return;
+      }
+      const pickBtn = event.target.closest('[data-pick]');
+      if (pickBtn) {
+        pickedPlan = pickBtn.dataset.pick;
+        for (const p of PLANS) {
+          const card = document.querySelector(`.plan-card[data-plan="${p.id}"]`);
+          if (!card) continue;
+          card.classList.toggle('is-picked', pickedPlan === p.id);
+          const b = card.querySelector('[data-pick]');
+          if (b) b.textContent = pickedPlan === p.id ? '已标记备选' : '选这个';
+        }
+        return;
+      }
+      const expBtn = event.target.closest('[data-expand-editor]');
+      if (expBtn) {
+        const pid = expBtn.dataset.expandEditor;
+        uiState[pid].expanded = true;
+        rerenderPlan(pid, uiState[pid].draft.length);
+        return;
+      }
+      const colBtn = event.target.closest('[data-collapse-editor]');
+      if (colBtn) {
+        const pid = colBtn.dataset.collapseEditor;
+        uiState[pid].expanded = false;
+        rerenderPlan(pid);
+        return;
+      }
+      const drawerBtn = event.target.closest('[data-toggle-drawer]');
+      if (drawerBtn) {
+        const pid = drawerBtn.dataset.toggleDrawer;
+        uiState[pid].drawerOpen = !uiState[pid].drawerOpen;
+        rerenderPlan(pid);
+        return;
+      }
+      const catBtn = event.target.closest('[data-cat]');
+      if (catBtn) {
+        const pid = catBtn.dataset.pid;
+        uiState[pid].cat = catBtn.dataset.cat;
+        rerenderPlan(pid);
+        return;
+      }
+      const insBtn = event.target.closest('[data-ins]');
+      if (insBtn) {
+        const pid = insBtn.dataset.pid;
+        const ch = insBtn.dataset.ins;
+        const card = insBtn.closest('.plan-card');
+        const inputEl = card?.querySelector(`[data-note-input="${pid}"]`);
+        const start = inputEl?.selectionStart ?? uiState[pid].draft.length;
+        const end = inputEl?.selectionEnd ?? uiState[pid].draft.length;
+        const cur = inputEl ? inputEl.value : uiState[pid].draft;
+        uiState[pid].draft = cur.slice(0, start) + ch + cur.slice(end);
+        uiState[pid].savedFlash = false;
+        rerenderPlan(pid, start + ch.length);
+        return;
+      }
+      const clearBtn = event.target.closest('[data-clear]');
+      if (clearBtn) {
+        const pid = clearBtn.dataset.clear;
+        uiState[pid].draft = '';
+        uiState[pid].savedFlash = false;
+        rerenderPlan(pid, 0);
+        return;
+      }
+      const saveBtn = event.target.closest('[data-save]');
+      if (saveBtn) {
+        const pid = saveBtn.dataset.save;
+        const stats = noteStats(uiState[pid].draft);
+        if (stats.over) return;
+        myNote = stats.cleaned;
+        for (const p of PLANS) {
+          uiState[p.id].draft = myNote;
+          uiState[p.id].savedFlash = p.id === pid;
+        }
+        renderAll();
+        return;
+      }
+      const jumpBtn = event.target.closest('[data-jump-edit]');
+      if (jumpBtn) {
+        const card = jumpBtn.closest('.plan-card');
+        const inputEl = card?.querySelector('[data-note-input]');
+        if (inputEl) {
+          inputEl.focus();
+          inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
+        }
+        return;
+      }
+      const toggleExpand = event.target.closest('[data-toggle-expand]');
+      if (toggleExpand) {
+        toggleExpand.classList.toggle('is-expanded');
+      }
+    });
+
+    renderAll();
+  </script>
+</body>
+</html>
