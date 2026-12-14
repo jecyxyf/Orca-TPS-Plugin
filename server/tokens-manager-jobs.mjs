@@ -188,7 +188,7 @@ export function createTokensManagerJobs({
       notesEnabledDirty = true;
       dispatchRank();
     },
-    receive(account, raw) {
+    receive(account, raw, pluginVersion) {
       if (stopped) return Promise.resolve('unavailable');
       if (bans.get(account.id)?.banned) return Promise.resolve('banned');
       const bytes = Buffer.byteLength(raw, 'utf8') + 256;
@@ -210,7 +210,7 @@ export function createTokensManagerJobs({
       pendingByAccount.set(account.id, { count: inFlight.count + 1, bytes: inFlight.bytes + bytes });
       return new Promise(resolve => {
         pending.set(id, { worker, accountId: account.id, account: { id: account.id, username: account.username }, bytes, resolve });
-        worker.postMessage({ id, raw, account: { id: account.id, username: account.username }, at });
+        worker.postMessage({ id, raw, account: { id: account.id, username: account.username }, at, pluginVersion });
       });
     },
     async close() {

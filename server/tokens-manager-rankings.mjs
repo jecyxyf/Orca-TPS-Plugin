@@ -407,7 +407,7 @@ export function createTokensRankings(bans = new Map(), { notesEnabled: initialNo
     const touched = new Map();
     const earliest = cutoff - RANKING_HOURS.at(-1) * HOUR_MS;
     const recentFrom = at - RECENT_STATS_MS;
-    for (const { account, packet, receivedAt, sequence } of entries) {
+    for (const { account, packet, receivedAt, sequence, pluginVersion } of entries) {
       const ban = bans.get(account.id);
       // Uploads queued before a ban or unban must not restore an evicted account.
       if ((ban && (ban.banned || !(sequence > ban.sequence))) || packet.publishedAt < earliest) continue;
@@ -432,7 +432,7 @@ export function createTokensRankings(bans = new Map(), { notesEnabled: initialNo
       if (!row.latest || compareReceipt(row.latest, receivedAt, accepted.sequence) >= 0) {
         if (row.username !== account.username) dirty.fill(true);
         row.username = account.username;
-        row.latest = { receivedAt, sequence: accepted.sequence };
+        row.latest = { receivedAt, sequence: accepted.sequence, pluginVersion };
       }
     }
     for (const [row, fresh] of touched) {
@@ -627,6 +627,7 @@ export function createTokensRankings(bans = new Map(), { notesEnabled: initialNo
         const entry = notesEnabled ? notes.get(row.id) : undefined;
         return {
           rank: i + 1, username: row.username, submittedAt: row.submittedAt, lastUploadAt: row.latest.receivedAt,
+          ...(row.latest.pluginVersion && { pluginVersion: row.latest.pluginVersion }),
           complete: true, recent: row.recent, tokens: row.scores[board],
           ...(count > 1 && { daily: details(row, byDate).slice(-count) }),
           ...(entry ? { note: entry.text, ...(entry.color ? { noteColor: entry.color } : {}) } : {})
@@ -674,14 +675,14 @@ export function createPacketReceiver(buffer, maxTokens, reply, flushMs = 1000) {
       : { id, accepted: false, reason: 'busy' }));
   }
 
-  return ({ id, raw, account, at }) => {
+  return ({ id, raw, account, at, pluginVersion }) => {
     const diag = {};
     const packet = validatePacket(raw, account.id, at, maxTokens, diag);
     if (!packet) {
       reply([{ id, accepted: false, reason: 'invalid', ...(diag.reason ? { detail: diag.reason } : {}) }]);
       return;
     }
-    pending.push({ id, sanitized: diag.sanitized, entry: { account, packet, receivedAt: at, sequence: id } });
+    pending.push({ id, sanitized: diag.sanitized, entry: { account, packet, receivedAt: at, sequence: id, pluginVersion } });
     if (pending.length === 32) flush();
     else if (pending.length === 1) timer = setTimeout(flush, flushMs);
   };

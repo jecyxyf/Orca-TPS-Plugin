@@ -193,6 +193,33 @@ test('flushes a partial receiver batch at the configured 100 ms', t => {
   assert.equal([...openPacketBuffer(shared).take()].length, 1);
 });
 
+test('usage cards pair each account’s version with its last accepted upload, including ties and older clients', () => {
+  const rankings = createTokensRankings();
+  const publish = entries => rankings.publish(entries, at + 5000, TOKENS_DEFAULT_INTERVALS);
+  const a = randomUUID(), b = randomUUID(), c = randomUUID();
+  const upload = (id, guid, sequence, pluginVersion, receivedAt = at) => ({
+    account: { id, username: 'player' + id }, receivedAt, sequence, pluginVersion,
+    packet: { ...packet(guid, id * 10), accountId: id }
+  });
+  const first = publish([
+    upload(1, b, 3, '1.7.2.1'), upload(1, a, 2, '1.6.9'), upload(2, c, 1, '1.7.0')
+  ]);
+  for (const mode of [first, first.calendar]) {
+    for (const hours of [24, 168, 720]) {
+      const byName = Object.fromEntries(mode.boards[hours].rows.map(row => [row.username, row.pluginVersion]));
+      assert.deepEqual(byName, { player1: '1.7.2.1', player2: '1.7.0' });
+    }
+  }
+  const stale = upload(1, b, 4, '9.9.9', at + 1);
+  stale.packet.publishedAt = at - 1;
+  const second = publish([stale, upload(2, c, 5, undefined, at + 2)]);
+  const rows = second.boards[24].rows;
+  assert.equal(rows.find(row => row.username === 'player1').pluginVersion, '1.7.2.1');
+  const older = rows.find(row => row.username === 'player2');
+  assert.equal(older.lastUploadAt, at + 2);
+  assert.equal(Object.hasOwn(older, 'pluginVersion'), false);
+});
+
 test('keeps scores across quiet rounds within a window and expires offline accounts when windows roll over', () => {
   const rankings = createTokensRankings();
   const account = { id: 11, username: 'player' };
@@ -776,7 +803,9 @@ test('publishes every three seconds and retains successful uploads through an un
   const config = await fetch(base + '/config').then(res => res.json());
   assert.deepEqual(config.intervals, { scanMs: 2000, personalMs: 3000, uploadMs: 3000, publishMs: 3000, readMs: 3000 });
   assert.equal(config.speedSampleWindowMs, 25 * hour);
-  const upload = body => fetch(base + '/packets', { method: 'POST', headers: { Authorization: 'Bearer ' + token }, body: JSON.stringify(body) });
+  const upload = (body, version = '1.7.2.1') => fetch(base + '/packets', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'X-TPS-Release-Version': version }, body: JSON.stringify(body)
+  });
   const guid = randomUUID();
   const latest = packet(guid, 100);
   latest.hours.push([Math.floor(at / hour) * hour, 25]);
@@ -802,6 +831,8 @@ test('publishes every three seconds and retains successful uploads through an un
 
   const snapshot = await waitForSnapshot(next => next.boards[24].rows.length > 0);
   assert.equal(snapshot.boards[24].rows[0].tokens, 500);
+  assert.equal(snapshot.boards[24].rows[0].pluginVersion, '1.7.2.1');
+  assert.equal(snapshot.boards[0].rows[0].pluginVersion, undefined);
   assert.equal(snapshot.nextAt - snapshot.cutoffAt, 3000);
   assert.equal(snapshot.refreshAt - snapshot.serverTime, 3000);
   assert.deepEqual(await readSnapshot(), snapshot);
@@ -809,6 +840,7 @@ test('publishes every three seconds and retains successful uploads through an un
   assert.equal(calendar.version, snapshot.version);
   assert.equal(calendar.mode, 'calendar');
   assert.equal(calendar.boards[24].rows[0].tokens, 525);
+  assert.equal(calendar.boards[24].rows[0].pluginVersion, '1.7.2.1');
   assert.equal(calendar.cutoffAt, at);
   assert.equal(calendar.boards[0].windowStart, Date.parse('2026-06-15T00:00:00+08:00'));
   assert.equal(snapshot.boards[0].windowStart, Math.floor(at / hour) * hour - day);
@@ -829,9 +861,10 @@ test('publishes every three seconds and retains successful uploads through an un
   assert.deepEqual(kept.boards[24].rows, snapshot.boards[24].rows);
   assert.deepEqual((await fetch(base + '/snapshot?mode=calendar').then(res => res.json())).boards[24].rows,
     calendar.boards[24].rows);
-  assert.equal((await upload(packet(guid, 150))).status, 202);
+  assert.equal((await upload(packet(guid, 150), 'invalid-version')).status, 202);
   const returned = await waitForSnapshot(next => next.version > kept.version);
   assert.equal(returned.boards[24].rows[0].tokens, 550);
+  assert.equal(returned.boards[24].rows[0].pluginVersion, undefined);
 
   jobs.setNote(11, 'visible', 'purple');
   await waitForSnapshot(next => next.boards[24].rows[0]?.note === 'visible');

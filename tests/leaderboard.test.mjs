@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,8 +8,10 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { createLeaderboardServer } from '../server/app.mjs';
 import { openNotesStore } from '../server/notes-store.mjs';
+import { createPluginVersionReader } from '../server/plugin-version.mjs';
 import { createTokensRankings, leaderboardSnapshotForMode } from '../server/tokens-manager-rankings.mjs';
 import { createTokensManagerJobs } from '../server/tokens-manager-jobs.mjs';
 import { openLeaderboardStore } from '../server/store.mjs';
@@ -31,7 +34,9 @@ const secretKeyFor = endpoint => {
 };
 const savedToken = (secrets, key = SESSION_SECRET) => JSON.parse(secrets.get(key) ?? '{}').token;
 
-async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVersion, directory: existingDir, defaultNotesEnabled = true, maxNotes } = {}) {
+async function fixture(t, names = ['alice', 'bob'], {
+  workers = false, releaseVersion, readReleaseVersion, directory: existingDir, defaultNotesEnabled = true, maxNotes
+} = {}) {
   const ownDirectory = !existingDir;
   const directory = existingDir ?? await mkdtemp(path.join(tmpdir(), 'tps-board-test-'));
   const store = openLeaderboardStore(path.join(directory, 'leaderboard.bin'));
@@ -66,7 +71,8 @@ async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVe
     return Response.json(data);
   }
   const server = createLeaderboardServer({
-    store, notesStore, baseUrl: ORIGIN, clientId: 'example-client', clientSecret: 'example-secret', releaseVersion,
+    store, notesStore, baseUrl: ORIGIN, clientId: 'example-client', clientSecret: 'example-secret',
+    releaseVersion, readReleaseVersion,
     tokensJobs: jobs || {
       intervals: TOKENS_DEFAULT_INTERVALS,
       snapshot: () => rankings.publish([], clock, TOKENS_DEFAULT_INTERVALS),
@@ -150,6 +156,57 @@ async function fixture(t, names = ['alice', 'bob'], { workers = false, releaseVe
 
 const managerClient = () => ({
   lastUploaded() {}, uploadStatus() {}, setCredential() {}, upload: () => true
+});
+
+test('a live version change preserves sessions, rankings and the actual uploader version', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'tps-version-'));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const state = path.join(directory, 'leaderboard.bin');
+  const file = path.join(directory, 'plugin-version.txt');
+  const command = fileURLToPath(new URL('../server/plugin-version.mjs', import.meta.url));
+  const set = value => spawnSync(process.execPath, [command, value], {
+    env: { ...process.env, LEADERBOARD_STATE_FILE: state }, encoding: 'utf8'
+  });
+  let time = START;
+  const warnings = [];
+  const readReleaseVersion = createPluginVersionReader(state, '1.7.2', {
+    now: () => time, log: message => warnings.push(message)
+  });
+  const api = await fixture(t, ['alice'], { directory, readReleaseVersion });
+  const token = await api.login();
+  const at = api.clock();
+  api.rankings.publish([{
+    account: { id: 1, username: 'alice' }, receivedAt: at, pluginVersion: '1.7.1',
+    packet: { deviceGuid: randomUUID(), publishedAt: at, hours: [[START, 1200]], samples: [] }
+  }], at, TOKENS_DEFAULT_INTERVALS);
+  const snapshot = async () => (await (await api.call('/api/tokens-manager/snapshot')).json()).boards[24].rows;
+  const initial = await snapshot();
+  assert.equal(initial[0].pluginVersion, '1.7.1');
+  const verify = (version, newer) => Promise.all(['/healthz', '/api/tokens-manager/config'].map(async route => {
+    const reply = await api.call(route, { headers: { 'X-TPS-Release-Version': '1.7.2' } });
+    assert.equal(reply.status, 200);
+    const result = await reply.json();
+    assert.equal(result.releaseVersion, version);
+    assert.equal(result.clientUpdateAvailable, newer);
+  }));
+  await verify('1.7.2', false);
+  assert.equal(set('1.7.3+2').status, 0);
+  time += 5000;
+  await verify('1.7.3.2', true);
+  assert.notEqual(set('broken').status, 0);
+  assert.equal((await readFile(file, 'utf8')).trim(), '1.7.3.2');
+  await writeFile(file, 'invalid');
+  time += 5000;
+  await verify('1.7.3.2', true);
+  assert.equal(warnings.length, 1);
+  assert.equal(set('1.7.3').status, 0);
+  time += 5000;
+  await verify('1.7.3', true);
+  assert.equal(set('--reset').status, 0);
+  time += 5000;
+  await verify('1.7.2', false);
+  assert.equal((await api.get(token)).status, 200);
+  assert.deepEqual(await snapshot(), initial);
 });
 
 test('health and manager config report the service release and accept older clients', async t => {
@@ -478,7 +535,7 @@ test('the 7-day and 30-day curves survive an offline restart', async t => {
   });
   const at = START + HOUR_MS;
   const ranking = createTokensRankings().publish([{
-    account: { id: 1, username: 'alice' }, receivedAt: at,
+    account: { id: 1, username: 'alice' }, receivedAt: at, pluginVersion: '1.7.2',
     packet: { deviceGuid: randomUUID(), publishedAt: at, hours: [[START, 800]], samples: [] }
   }], at, TOKENS_DEFAULT_INTERVALS);
   const snapshot = leaderboardSnapshotForMode(ranking, 'calendar');
@@ -490,6 +547,9 @@ test('the 7-day and 30-day curves survive an offline restart', async t => {
 
   stop = launch(async () => Response.json(snapshot));
   const online = await handle({ action: 'window-state', days: 7, mode: 'calendar' });
+  assert.equal(online.boards[168].rows[0].pluginVersion, '1.7.2');
+  const stored = localDb.readPanel('leaderboard', 'calendar/' + ORIGIN + '/tokens-manager/guest');
+  assert.doesNotMatch(JSON.stringify(stored.value), /pluginVersion|1\.7\.2/);
   await stop();
   stop = undefined;
   localDb.close();
@@ -501,6 +561,7 @@ test('the 7-day and 30-day curves survive an offline restart', async t => {
     const { ranking: cached } = await handle({ action: 'window-cache', days, mode: 'calendar' });
     const hours = days * 24;
     assert.equal(cached.boards[hours].rows[0].daily.length, days);
+    assert.equal(cached.boards[hours].rows[0].pluginVersion, undefined);
     assert.deepEqual(cached.boards[hours].rows[0].daily, online.boards[hours].rows[0].daily);
   }
   assert.equal(downloads, 0);

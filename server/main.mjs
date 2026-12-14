@@ -3,6 +3,7 @@ import manifest from '../orca-plugin.json' with { type: 'json' };
 import { releaseVersionFromManifest } from '../src/leaderboard_stats.mjs';
 import { createLeaderboardServer } from './app.mjs';
 import { openNotesStore } from './notes-store.mjs';
+import { createPluginVersionReader } from './plugin-version.mjs';
 import { openLeaderboardStore } from './store.mjs';
 import { createTokensManagerJobs } from './tokens-manager-jobs.mjs';
 
@@ -29,7 +30,8 @@ const tokensJobs = createTokensManagerJobs({
   }
 });
 const server = createLeaderboardServer({
-  store, notesStore, tokensJobs, maxTokens, log, releaseVersion: releaseVersionFromManifest(manifest.version),
+  store, notesStore, tokensJobs, maxTokens, log,
+  readReleaseVersion: createPluginVersionReader(filename, releaseVersionFromManifest(manifest.version), { log }),
   baseUrl: env.LEADERBOARD_BASE_URL ?? `http://127.0.0.1:${port}`,
   clientId: env.GITHUB_CLIENT_ID,
   clientSecret: env.GITHUB_CLIENT_SECRET,

@@ -112,9 +112,12 @@ export function releaseVersionFromManifest(version) {
   return version.replace(/^(\d+\.\d+\.\d+)\+([1-9]\d{0,8})$/, '$1.$2');
 }
 
+export function validReleaseVersion(value) {
+  return typeof value === 'string' && /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2,3}$/.test(value);
+}
+
 export function compareReleaseVersions(left, right) {
-  const release = /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2,3}$/;
-  if (typeof left !== 'string' || typeof right !== 'string' || !release.test(left) || !release.test(right)) return;
+  if (!validReleaseVersion(left) || !validReleaseVersion(right)) return;
   const a = left.split('.').map(Number), b = right.split('.').map(Number);
   for (let index = 0; index < 4; index++) {
     const difference = (a[index] ?? 0) - (b[index] ?? 0);

@@ -681,6 +681,28 @@ test('usage rankings omit the subtitle beneath the period selector', async () =>
   assert.match(html, /el\('canvas\.ladder-chart', \{[^}]*'aria-label': usageChartLabel\(\)/);
 });
 
+test('usage rows show the uploader version beside local time without changing speed timestamps', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const render = /function rankingTime\(row, speedBoard\) \{[\s\S]*?\n      \}/.exec(html)[0];
+  const clock = /const clock = time => locale\.date\(time, [^;]+;/.exec(html)[0];
+  const make = new Function('el', 'locale', 'leaderboardTime', 't', `${clock}\n${render}\nreturn rankingTime;`)(
+    (tag, props, ...children) => ({ tag, props, children: children.filter(Boolean) }),
+    { date(at, options) { assert.equal(options.timeZone, undefined); return 'local-' + at; } },
+    at => 'speed-' + at, (key, value) => key + ' ' + value);
+  const row = { submittedAt: 1000, lastUploadAt: 2000, pluginVersion: '1.7.2.1' };
+  const [time, version] = make(row, false).children;
+  assert.equal(time.props.text, 'last-upload-at local-2000');
+  assert.equal(time.props.datetime, new Date(2000).toISOString());
+  assert.equal(version.props.text, 'v1.7.2.1');
+  assert.equal(make({ ...row, pluginVersion: undefined }, false).children.length, 1);
+  const speed = make(row, true).children;
+  assert.equal(speed.length, 1);
+  assert.equal(speed[0].props.text, 'speed-1000');
+  const css = cascadeTopLevelCss(html.match(/<style>([\s\S]*?)<\/style>/)[1]);
+  assert.equal(css.get('.ladder-upload')['justify-content'], 'space-between');
+  assert.equal(css.get('.ladder-version')['white-space'], 'nowrap');
+});
+
 test('leaderboard ranks assign royal tier badges and speed tab marks top three with S', async () => {
   const html = await readFile(panelPath, 'utf8');
   const tiers = /const ROYAL_TIERS = \[[\s\S]*?\];/.exec(html)?.[0];

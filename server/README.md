@@ -46,7 +46,9 @@
 | `GET /api/tokens-manager/snapshot` | 公开读取近 24、168、720 个完整小时的用量榜和近 24 个完整小时的速度榜 |
 | `GET /api/tokens-manager/snapshot?mode=calendar` | 公开读取北京时间今日、近 7 天、近 30 天用量榜和当日速度榜 |
 
-服务启动时从仓库根目录的 `orca-plugin.json` 读取发布号，并在接口中返回 `releaseVersion`。状态和配置请求可通过 `X-TPS-Release-Version` 请求头传入客户端版本。两端版本有效时，响应包含比较结果 `clientUpdateAvailable`。
+状态和配置接口通过 `releaseVersion` 返回最新可用的插件版本。客户端用 `X-TPS-Release-Version` 请求头传入自己的版本。两端版本有效时，响应包含比较结果 `clientUpdateAvailable`。
+
+用量上传也使用 `X-TPS-Release-Version`。用量榜的 `pluginVersion` 与 `lastUploadAt` 来自同一次有效上传，仅在内存中保存。版本缺失或格式无效时，榜单省略该字段，正常接收用量。
 
 默认 8 个接收线程并行校验上报。每个线程等到 100 毫秒或攒到 32 个包就批量写入共享内存，写入后回执。一个算榜线程每 3 秒切换缓冲区，只更新收到有效上报的账号。上一轮还在算时，最多保留一个待算任务。
 
@@ -73,6 +75,29 @@ node server/migrate-leaderboard-state.mjs \
 ```
 
 迁移会保留账号、管理员、封禁、有效会话和最近的账号管理操作。已有目标文件时迁移会报错并保留其内容。设置 `LEADERBOARD_STATE_FILE` 后启动新版，检查登录、上报、榜单和重启。验证成功后清理旧库及其 SQLite 临时文件。
+
+## 更新插件版本号，无需重启
+
+首次部署支持热更新的服务后，发布插件时只需运行一条命令。下面以 `1.7.4` 为例。命令会更新 `leaderboard.bin` 同目录的 `plugin-version.txt`，保留运行中的榜单和登录状态。版本号只用于提示插件更新，不会替换正在运行的服务代码。
+
+**正式服**
+
+```sh
+sudo LEADERBOARD_ENV_FILE=/etc/orca-tps/prod.env docker compose \
+  -p orca-tps-prod -f /opt/orca-tps/prod/server/compose.yml \
+  exec -T leaderboard node server/plugin-version.mjs 1.7.4
+```
+
+**测试服**
+
+```sh
+sudo -u orca-tps-test env LEADERBOARD_STATE_FILE=/var/lib/orca-tps-test/leaderboard.bin \
+  /opt/nodejs/leaderboard/bin/node /opt/orca-tps/test/server/plugin-version.mjs 1.7.4
+```
+
+- `/healthz` 和 `/api/tokens-manager/config` 共用最多 5 秒的缓存。已登录或开启排名的插件通常每分钟检查一次版本。
+- 支持三段、四段数字版本号。命令会拒绝错误格式。直接编辑文件时若内容无效，服务沿用上次有效值。
+- 覆盖值随数据卷保留，更新服务代码后仍优先使用。把命令末尾的版本号换成 `--reset` 即可恢复使用服务启动时读取的 `orca-plugin.json` 版本。
 
 ## 正式版（Docker Compose）
 

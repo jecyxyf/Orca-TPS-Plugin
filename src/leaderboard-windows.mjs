@@ -1,5 +1,6 @@
 import { HOUR_MS, RANKING_HOURS, RANKING_REFRESH_MS, SPEED_MIN_DELTA, isUsageTime, leaderboardDay,
-  leaderboardDayStart, TOKENS_LEADERBOARD, validLeaderboardNote, validLeaderboardNoteColor, validStatsLabel } from './leaderboard_stats.mjs';
+  leaderboardDayStart, TOKENS_LEADERBOARD, validLeaderboardNote, validLeaderboardNoteColor, validReleaseVersion,
+  validStatsLabel } from './leaderboard_stats.mjs';
 
 const dayMs = 24 * HOUR_MS;
 const validUsername = value => typeof value === 'string' && value.length > 0 && value.length <= 39;
@@ -40,16 +41,18 @@ function normalizeUsageBoards(boards) {
   const normalized = { ...boards };
   for (const hours of RANKING_HOURS) {
     const board = boards[hours];
-    normalized[hours] = { ...board, rows: board.rows.map(row => ({ ...row, recent: normalizeRecent(row.recent) })) };
+    normalized[hours] = { ...board, rows: board.rows.map(({ pluginVersion, ...row }) => ({
+      ...row, recent: normalizeRecent(row.recent), ...(validReleaseVersion(pluginVersion) && { pluginVersion })
+    })) };
   }
   return normalized;
 }
 
-function stripSnapshotNotes(snapshot) {
+function snapshotForCache(snapshot) {
   const { notesEnabled: _ignored, ...rest } = snapshot;
   const boards = Object.fromEntries(Object.entries(snapshot.boards).map(([key, board]) => [
     key,
-    { ...board, rows: board.rows.map(({ note: _note, noteColor: _noteColor, ...row }) => row) }
+    { ...board, rows: board.rows.map(({ note: _note, noteColor: _color, pluginVersion: _version, ...row }) => row) }
   ]));
   return { ...rest, boards };
 }
@@ -119,7 +122,7 @@ export function createWindowViews({ origin, request, now, panels, scope = () => 
       ...(isUsageTime(reply.refreshAt) ? { refreshAt: Math.max(updatedAt + 1000, reply.refreshAt - clockOffset) } : {}) };
     current = snapshot;
     currentScope = requestedScope;
-    await Promise.resolve().then(() => panels?.publishPanel('leaderboard', requestedScope, stripSnapshotNotes(snapshot), updatedAt)).catch(() => {});
+    await Promise.resolve().then(() => panels?.publishPanel('leaderboard', requestedScope, snapshotForCache(snapshot), updatedAt)).catch(() => {});
     return snapshot;
   }
 

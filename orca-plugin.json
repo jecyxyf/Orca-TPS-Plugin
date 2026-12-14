@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "tps-plugin",
   "name": "TPS Plugin",
-  "version": "1.7.2",
+  "version": "1.7.3",
   "description": "Track tokens and speed in an adaptive sidebar. Usage is stored in local SQLite. SSH sync (passwordless keys only) and the itps8.com leaderboard are optional.",
   "author": {
     "name": "jecyxyf",

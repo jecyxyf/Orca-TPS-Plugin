@@ -4,7 +4,8 @@ import { isIP, SocketAddress } from 'node:net';
 import { adminLogin, adminPage, localTimes, pluginLoginConfirm, pluginLoginResult } from './admin-page.mjs';
 import { openNotesStore } from './notes-store.mjs';
 import {
-  compareReleaseVersions, loginConfirmationCode, RELEASE_VERSION_HEADER, SPEED_SAMPLE_WINDOW_MS, TOKENS_LEADERBOARD
+  compareReleaseVersions, loginConfirmationCode, RELEASE_VERSION_HEADER, SPEED_SAMPLE_WINDOW_MS, TOKENS_LEADERBOARD,
+  validReleaseVersion
 } from '../src/leaderboard_stats.mjs';
 import { leaderboardSnapshotForMode } from './tokens-manager-rankings.mjs';
 
@@ -94,7 +95,8 @@ function redirect(res, location) {
 
 export function createLeaderboardServer({
   store, notesStore, baseUrl, clientId, clientSecret, adminEmail = '', maxTokens = Number.MAX_SAFE_INTEGER,
-  fetcher = fetch, now = Date.now, log = () => {}, tokensJobs, trustedProxyIps = [], releaseVersion
+  fetcher = fetch, now = Date.now, log = () => {}, tokensJobs, trustedProxyIps = [],
+  releaseVersion, readReleaseVersion = () => releaseVersion
 }) {
   const notes = notesStore ?? openNotesStore(null);
   const base = new URL(baseUrl);
@@ -499,9 +501,10 @@ export function createLeaderboardServer({
     return url.searchParams.get('state')?.includes('.') ? pluginCallback(req, res, url, time) : adminCallback(req, res, url, time);
   }
 
-  function releaseMetadata(req) {
-    const comparison = compareReleaseVersions(releaseVersion, req.headers[releaseVersionHeader]);
-    return { releaseVersion, clientUpdateAvailable: Number.isFinite(comparison) ? comparison > 0 : undefined };
+  async function releaseMetadata(req) {
+    const version = await readReleaseVersion();
+    const comparison = compareReleaseVersions(version, req.headers[releaseVersionHeader]);
+    return { releaseVersion: version, clientUpdateAvailable: Number.isFinite(comparison) ? comparison > 0 : undefined };
   }
 
   function readSnapshot({ res, url }) {
@@ -545,7 +548,8 @@ export function createLeaderboardServer({
       logPacketEvent(account, 'body_too_large_or_empty', time, Number(req.headers['content-length']) || 0);
       return send(res, 400, { code: 'invalid' });
     }
-    const outcome = await tokensJobs.receive(account, raw);
+    const version = req.headers[releaseVersionHeader];
+    const outcome = await tokensJobs.receive(account, raw, validReleaseVersion(version) ? version : undefined);
     if (outcome === true || outcome === 'accepted') return send(res, 202, { code: 'accepted' });
     if (outcome === 'banned') return send(res, 403, { code: 'banned', username: account.username });
     if (outcome === 'rate_limited') return rateLimited(res, time, PACKET_BURST_MS);
@@ -580,7 +584,9 @@ export function createLeaderboardServer({
   const otherRate = { bucket: 'other/', limit: 240 };
   const rankingRate = { bucket: 'ranking/', limit: 2400 };
   const routes = new Map([
-    ['GET /healthz', { respond: ({ req, res }) => send(res, 200, { ok: true, githubConfigured, notesEnabled: notes.isEnabled(), ...releaseMetadata(req) }) }],
+    ['GET /healthz', { respond: async ({ req, res }) => send(res, 200, {
+      ok: true, githubConfigured, notesEnabled: notes.isEnabled(), ...await releaseMetadata(req)
+    }) }],
     ['GET /', { respond: ({ res }) => redirect(res, '/admin') }],
     ['GET /auth/github/start', { rate: authStartRate, respond: ({ res }) => githubConfigured ? adminStart(res) : redirect(res, '/admin') }],
     ['GET /auth/plugin/start', { rate: authStartRate, respond: ({ req, res, url, time, ip }) => pluginStart(req, res, url, time, ip) }],
@@ -596,8 +602,8 @@ export function createLeaderboardServer({
     }) }]
   ]);
   if (tokensJobs) {
-    routes.set('GET ' + TOKENS_LEADERBOARD + '/config', { rate: rankingRate, respond: ({ req, res }) => send(res, 200, {
-      intervals: tokensJobs.intervals, speedSampleWindowMs: SPEED_SAMPLE_WINDOW_MS, notesEnabled: notes.isEnabled(), ...releaseMetadata(req)
+    routes.set('GET ' + TOKENS_LEADERBOARD + '/config', { rate: rankingRate, respond: async ({ req, res }) => send(res, 200, {
+      intervals: tokensJobs.intervals, speedSampleWindowMs: SPEED_SAMPLE_WINDOW_MS, notesEnabled: notes.isEnabled(), ...await releaseMetadata(req)
     }) });
     routes.set('GET ' + TOKENS_LEADERBOARD + '/snapshot', { rate: rankingRate, respond: readSnapshot });
     routes.set('GET ' + TOKENS_LEADERBOARD + '/account', { respond: pluginSession(({ res }, account) => {
