@@ -1009,7 +1009,11 @@
       padding-inline: 0; border-radius: 0; background: transparent; color: var(--blue);
       font-size: 15px; line-height: 1.15; font-weight: 800; text-align: end; overflow-wrap: anywhere; max-width: 15ch;
     }
-    .ladder-time { grid-area: time; color: var(--muted); font-size: 10.5px; }
+    .ladder-upload {
+      grid-area: time; display: flex; align-items: baseline; justify-content: space-between;
+      min-width: 0; gap: 6px; color: var(--muted); font-size: 10.5px;
+    }
+    .ladder-version { flex: none; max-width: 45%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .ladder-rows .ladder-speed-row { --ladder-row-size: 28px; }
     .ladder-speed-row .ladder-total { color: var(--speed); white-space: nowrap; }
     .ladder-speed-tokens { flex: none; color: var(--blue); font-weight: 650; white-space: nowrap; }
@@ -4275,6 +4279,16 @@
         return bubble;
       }
 
+      function rankingTime(row, speedBoard) {
+        const at = speedBoard ? row.submittedAt : (row.lastUploadAt ?? row.submittedAt);
+        const label = speedBoard ? leaderboardTime(at) : t('last-upload-at', clock(at));
+        const version = !speedBoard && row.pluginVersion ? `v${row.pluginVersion}` : '';
+        return el('div.ladder-upload', {},
+          el('time.ladder-time', { 'data-localized-text': '', datetime: new Date(at).toISOString(),
+            text: label + (row.complete === false ? ` · ${t('leaderboard-usage-incomplete')}` : '') }),
+          version ? el('bdi.ladder-version', { dir: 'ltr', text: version, title: version }) : null);
+      }
+
       function renderRows(rows, username, ranking) {
         const now = Date.now();
         const speedBoard = rankDays === 0;
@@ -4314,8 +4328,6 @@
         rankingNodes = updateList(element('rows'), rows, rankingNodes, keyOf, row => {
           const avatar = el('span.ladder-avatar', { 'aria-hidden': 'true' });
           setAvatar(avatar, row.username);
-          const shownAt = speedBoard ? row.submittedAt : (row.lastUploadAt ?? row.submittedAt);
-          const shownTime = speedBoard ? leaderboardTime(shownAt) : clock(shownAt);
           const rowNote = showNotes && typeof row.note === 'string' && row.note ? row.note : '';
           const rowNoteColor = rowNote && typeof row.noteColor === 'string' ? row.noteColor : '';
           return el(`li${username && row.username === username ? '.ladder-self' : ''}${speedBoard ? '.ladder-speed-row' : ''}${rowNote ? '.has-note' : ''}`, {},
@@ -4327,8 +4339,7 @@
             speedBoard ? el('div.ladder-recent.ladder-recent-meta', {}, toolLabel(row.topModel, row.topCli),
               Number.isSafeInteger(row.deltaTokens) && el('bdi.ladder-speed-tokens', { text: `${locale.number(row.deltaTokens)} tokens` }))
               : usageCard(row, now, Infinity, ranking.windowStart),
-            el('time.ladder-time', { 'data-localized-text': '', datetime: new Date(shownAt).toISOString(),
-              text: (speedBoard ? shownTime : t('last-upload-at', shownTime)) + (row.complete === false ? ` · ${t('leaderboard-usage-incomplete')}` : '') }),
+            rankingTime(row, speedBoard),
             rowNote && buildNoteBubble(rowNote, rowNoteColor));
         }, undefined, releaseRowObservers);
         if (todayBoard) {

@@ -1,3 +1,8 @@
+import { once } from 'node:events';
+import { statSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { parentPort, Worker, workerData } from 'node:worker_threads';
+
 // A request can have a deduplication marker long after its detail expires. Full sync also
 // delivers markers, details and channel associations in separate, resumable batches.
 const requestTables = `
@@ -164,7 +169,115 @@ export function prepareDetailPruning(db, limit) {
     SELECT rowid AS rid, row_number() OVER (PARTITION BY ${field} ORDER BY channel_at DESC, id) AS n
     FROM request_rows WHERE ${field} IS NOT NULL AND id>=:lo AND id<:hi
   ) WHERE n<=${limit}`;
-  return db.prepare(`UPDATE request_rows SET ${clearDetail}
+  return db.prepare(`UPDATE request_rows INDEXED BY request_detail_day SET ${clearDetail}
     WHERE id>=:lo AND id<:hi AND detail_day<:detailDay
       AND (detail_day<:firstDay OR rowid NOT IN (${latest('cwd_id')} UNION ALL ${latest('session_id')}))`);
+}
+
+// Ranking a large group of tied timestamps can require sorting the entire group.
+// The live collector uses a separate connection for these reads and WAL checkpoints.
+function prepareChannelFilter(db) {
+  const latest = field => db.prepare(`SELECT rowid FROM request_rows INDEXED BY request_${field} WHERE ${field}_id=?
+    AND id>=? AND id<? ORDER BY channel_at DESC, id LIMIT ?`);
+  const byCwd = latest('cwd'), bySession = latest('session');
+
+  const folders = new Map(), sessions = new Map();
+  return ({ lo, hi, limit, rows, reset }) => {
+    if (reset) { folders.clear(); sessions.clear(); }
+    function kept(cache, query, key, rowid) {
+      if (key === null) return false;
+      let ids = cache.get(key);
+      if (!ids) {
+        if (cache.size >= 256) cache.clear();
+        ids = new Set(query.all(key, lo, hi, limit).map(row => row.rowid));
+        cache.set(key, ids);
+      }
+      return ids.has(rowid);
+    }
+    return rows.filter(row => kept(folders, byCwd, row.cwd_id, row.rowid) ||
+      kept(sessions, bySession, row.session_id, row.rowid)).map(row => row.rowid);
+  };
+}
+
+export function startPruneReader(filename, { dev, ino }) {
+  const worker = new Worker(new URL(import.meta.url), {
+    workerData: { tpsPrune: { filename, dev, ino } }, execArgv: []
+  });
+  const closed = new Promise(resolve => worker.once('exit', resolve));
+  return {
+    async read(query, checkpoint) {
+      const reply = once(worker, 'message');
+      worker.postMessage({ query, checkpoint });
+      return (await reply)[0];
+    },
+    close() { worker.postMessage(null); return closed; }
+  };
+}
+
+if (workerData?.tpsPrune) {
+  const { filename, dev, ino } = workerData.tpsPrune;
+  const file = statSync(filename, { bigint: true });
+  if (file.dev !== dev || file.ino !== ino) throw new Error('Usage database changed before cleanup');
+  const db = new DatabaseSync(filename, { enableExtensionLoading: false });
+  db.exec('PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=0');
+  const filter = prepareChannelFilter(db);
+  parentPort.on('message', task => {
+    if (!task) { db.close(); parentPort.close(); return; }
+    if (task.checkpoint) db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    parentPort.postMessage(task.query ? filter(task.query) : null);
+  });
+}
+
+// Seek by date, including across retained rows, so protected details cannot
+// stall the next page. Never keep a transaction open while waiting on the reader.
+export function prepareRequestPruning(db, limit, batchSize) {
+  const seen = db.prepare(`UPDATE request_rows SET seen_day=NULL WHERE rowid IN (
+    SELECT rowid FROM request_rows INDEXED BY request_seen_day
+    WHERE seen_day<? AND id>=? AND id<? LIMIT ?)`);
+  const page = db.prepare(`SELECT rowid, detail_day, seen_day, id, cwd_id, session_id FROM request_rows
+    INDEXED BY request_detail_day WHERE (detail_day,id)>(?,?) AND detail_day<? AND id>=? AND id<?
+    ORDER BY detail_day,id LIMIT ?`);
+  const remove = db.prepare('DELETE FROM request_rows WHERE rowid=?');
+  const clear = db.prepare(`UPDATE request_rows SET ${clearDetail} WHERE rowid=?`);
+  return function* requests([lo, hi], { firstDay, detailDay }, commit, version) {
+    let day = '', id = '', lastVersion, filter;
+    for (;;) {
+      const before = version();
+      if (before === null) return;
+      const rows = page.all(day, id, detailDay, lo, hi, batchSize);
+      if (!rows.length) break;
+      const candidates = rows.filter(row => row.detail_day >= firstDay && (row.cwd_id !== null || row.session_id !== null));
+      let protectedRows;
+      if (candidates.length) {
+        const query = { lo, hi, limit, reset: before !== lastVersion,
+          rows: candidates.map(({ rowid, cwd_id, session_id }) => ({ rowid, cwd_id, session_id })) };
+        let kept = yield query;
+        if (kept === undefined) {
+          // Direct finishScan callers run the same selection synchronously.
+          filter ??= prepareChannelFilter(db);
+          kept = filter(query);
+        }
+        // A scan or merge can move a row or reuse a freed channel key while we wait.
+        if (version() !== before) { lastVersion = undefined; continue; }
+        protectedRows = new Set(kept);
+      }
+      if (protectedRows?.size !== rows.length) commit(() => {
+        let count = 0;
+        for (const row of rows) {
+          if (protectedRows?.has(row.rowid)) continue;
+          const expired = row.detail_day < firstDay && (row.seen_day === null || row.seen_day < firstDay);
+          count += (expired ? remove : clear).run(row.rowid).changes;
+        }
+        return count;
+      });
+      lastVersion = version();
+      if (rows.length < batchSize) break;
+      day = rows.at(-1).detail_day;
+      id = rows.at(-1).id;
+      yield;
+    }
+    // Details and their expired markers were removed in one pass. Clear any
+    // remaining old markers, including aliases and rows with a newer detail.
+    while (commit(() => seen.run(firstDay, lo, hi, batchSize).changes) === batchSize) yield;
+  };
 }

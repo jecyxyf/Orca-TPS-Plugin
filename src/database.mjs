@@ -3,11 +3,12 @@ import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'nod
 import { lstat, mkdir, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import { HOUR_MS, USAGE_COUNTER, countUsageRecord, emptyUsageCounters, requestTokens, usageCounterTokens, validInstallationId } from './leaderboard_stats.mjs';
 import { calendarFor, RETENTION_DAYS } from './personal_stats.mjs';
 import { harnessFamily as channelProvider, normalizeComparePath, storageRoots } from './harnesses.mjs';
 import { checkpointWithoutWaiting, openReadonlyDatabase, openWalDatabase, withTransaction } from './sqlite.mjs';
-import { createRequestStore, prepareRequestWriter, prepareDetailPruning } from './request-store.mjs';
+import { createRequestStore, prepareRequestWriter, prepareRequestPruning, startPruneReader } from './request-store.mjs';
 
 export const DETAIL_DAYS = 32;
 export const TOKENS_ROOT = storageRoots().root;
@@ -24,6 +25,8 @@ export const SYNC_TABLES = Object.freeze(syncLayout.map(([table]) => table));
 const DATABASE_VERSION = 5;
 const LEGACY_DATABASE_VERSION = 3;
 export const CHANNEL_DETAILS = 100;
+const PRUNE_BATCH = 128;
+const PRUNE_CHECKPOINT_BATCHES = 16;
 const MAIN_DATABASE = 'tpslugin.db';
 const DAILY_DATABASE = 'daily.db';
 const LEGACY_MANAGER_MARKERS = Object.freeze([
@@ -69,7 +72,7 @@ function prepare(store, sql) {
   return Object.fromEntries(Object.entries(sql).map(([name, query]) => [name, store.prepare(query)]));
 }
 
-function addBucket(buckets, calendar, record, direction, prefix = '') {
+export function addBucket(buckets, calendar, record, direction, prefix = '') {
   const day = calendar.day(record.completedAt);
   const counters = countUsageRecord(emptyUsageCounters(), record);
   for (const [kind, at] of [[0, 0], [1, calendar.hour(record.completedAt)]]) {
@@ -238,7 +241,7 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
   }
 
   ensureCurrent();
-  return {
+  const api = {
     get deviceGuid() { return current().deviceGuid; },
     get calendar() { return current().calendar; },
     get generation() { return generation; },
@@ -260,7 +263,42 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
     setTimeZone: (...args) => forWrite().setTimeZone(...args),
     finishScan(at, expectedGeneration) {
       ensureCurrent(expectedGeneration);
-      database.finishScan(at);
+      for (const _ of database.pruneDevices(at ?? now())) { /* synchronous callers drain all batches */ }
+    },
+    async finishScanInBackground(at, expectedGeneration = generation, signal) {
+      ensureCurrent(expectedGeneration);
+      const batches = database.pruneDevices(at ?? now());
+      let reader, restore, result, writes = 0;
+      try {
+        for (;;) {
+          await yieldToLoop(undefined, { signal });
+          const step = await serializedMerge(api, () => {
+            signal?.throwIfAborted();
+            ensureCurrent(expectedGeneration);
+            const before = database.revision;
+            const step = batches.next(result);
+            if (database.revision !== before) writes++;
+            return step;
+          });
+          if (step.done) {
+            if (reader && writes) await reader.read(null, true);
+            return step.value;
+          }
+          result = undefined;
+          // A normal scan needs no helper. On sustained writes checkpoint between
+          // batches so SQLite doesn't have to flush a large WAL in a UI request.
+          if (writes >= 2) restore ??= database.deferHistoryCheckpoints();
+          const checkpoint = writes >= PRUNE_CHECKPOINT_BATCHES;
+          if (step.value || checkpoint) {
+            reader ??= startPruneReader(filename, identity);
+            result = await reader.read(step.value, checkpoint);
+            if (checkpoint) writes = 0;
+          }
+        }
+      } finally {
+        restore?.();
+        await reader?.close();
+      }
     },
     register(guid, platform, zone, expectedGeneration) {
       ensureCurrent(expectedGeneration);
@@ -319,6 +357,11 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
       ensureCurrent(expectedGeneration);
       return database.mergeDeviceDetails(guid, rows, metadata, options);
     },
+    mergeHistoryBatch(batch, expectedGeneration) {
+      ensureCurrent(expectedGeneration);
+      return database.mergeHistoryBatch(batch);
+    },
+    deferHistoryCheckpoints: () => current().deferHistoryCheckpoints(),
     mergeDeviceAliases(guid, rows, expectedGeneration) {
       ensureCurrent(expectedGeneration);
       return database.mergeDeviceAliases(guid, rows);
@@ -405,6 +448,7 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
       }
     }
   };
+  return api;
 }
 
 function initializePrimary(root, filename, { owner, deviceGuid, timeZone, now, revisionFloor, minSnapshotRevision }) {
@@ -531,11 +575,9 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
     saveSetting('deviceGuid', guid);
   });
 
-  // Reclaim pages once the migration has committed. The new tables are usable even
-  // if concurrent readers or insufficient temporary space prevent compaction.
-  const freePages = main.prepare('PRAGMA freelist_count').get().freelist_count;
-  // Retry on the next open after an interruption between COMMIT and VACUUM.
-  if (migrated || (freePages > 0 && freePages * 2 >= main.prepare('PRAGMA page_count').get().page_count)) {
+  // Opening an already-current primary must not rewrite the whole database.
+  // Free pages are reused by subsequent inserts.
+  if (migrated) {
     try { main.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE);'); }
     catch (error) {
       if (![5, 6, 13].includes(error.errcode & 0xff)) throw error;
@@ -634,6 +676,14 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
     if (entryBytes > MAX_SINGLE_CHANGE_BYTES) {
       clearChangeLog(nextRevision);
       return;
+    }
+    // Consecutive batches of one prune describe the same operation on a replica.
+    // Keep its newest revision without evicting the history needed for live sync.
+    const last = changeLog.at(-1);
+    if (entry.prunes.length && last?.prunes[0] === entry.prunes[0] &&
+        !last.settings.length && !entry.settings.length) {
+      changeLog.pop();
+      changeLogBytes -= changeSizes.pop();
     }
     changeLog.push(entry);
     changeSizes.push(entryBytes);
@@ -787,8 +837,14 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
     rotateGeneration, setTimeZone,
     get revision() { return revision; },
     get deltaBase() { return deltaBase; },
-    finishScan: (at = now()) => db.pruneDevices(at),
     readSyncBatch, changesSince,
+    deferHistoryCheckpoints() {
+      // The history reader runs passive checkpoints between batches. Keep a
+      // finite fallback limit if another reader pins the WAL.
+      const { wal_autocheckpoint } = main.prepare('PRAGMA wal_autocheckpoint').get();
+      main.exec('PRAGMA wal_autocheckpoint=16384');
+      return () => { if (main.isOpen) main.exec('PRAGMA wal_autocheckpoint=' + wal_autocheckpoint); };
+    },
     checkpoint() { checkpointWithoutWaiting(main); },
     close() { main.close(); }
   };
@@ -857,11 +913,12 @@ function pluginDatabaseViews(main, m, db, ops) {
   const buckets = main.prepare(`SELECT day, at, project, provider, model, counters FROM buckets
     WHERE kind=? AND project>=? AND project<? AND +day>=?`);
   const cursors = main.prepare('SELECT source, stamp FROM scan_progress WHERE source>=? AND source<?');
-  // Older details stay only while they are among the newest requests of a folder or session.
-  const pruneDetails = prepareDetailPruning(main, CHANNEL_DETAILS);
-  const pruneBuckets = main.prepare('DELETE FROM buckets WHERE kind=? AND day<? AND project>=? AND project<?');
-  const pruneSeen = main.prepare('UPDATE request_rows SET seen_day=NULL WHERE seen_day<? AND id>=? AND id<?');
-  const pruneCursors = main.prepare('DELETE FROM scan_progress WHERE scanned_at<? AND source>=? AND source<?');
+  const pruneRequests = prepareRequestPruning(main, CHANNEL_DETAILS, PRUNE_BATCH);
+  const pruneBuckets = main.prepare(`DELETE FROM buckets WHERE (kind, day, at, project, provider, model) IN (
+    SELECT kind, day, at, project, provider, model FROM buckets
+    WHERE kind=? AND day<? AND project>=? AND project<? ORDER BY day, at, project, provider, model LIMIT ?)`);
+  const cursorPage = main.prepare('SELECT source, scanned_at FROM scan_progress WHERE source>? AND source<? ORDER BY source LIMIT ?');
+  const pruneCursor = main.prepare('DELETE FROM scan_progress WHERE source=?');
   const retireBuckets = main.prepare('DELETE FROM buckets WHERE project>=? AND project<?');
   const retireRequests = main.prepare('DELETE FROM request_rows WHERE id>=? AND id<?');
   const retireCursors = main.prepare('DELETE FROM scan_progress WHERE source>=? AND source<?');
@@ -885,7 +942,8 @@ function pluginDatabaseViews(main, m, db, ops) {
     manifestDigestCache.delete(guid);
   };
 
-  function pruneDevices(at) {
+  function* pruneDevices(at) {
+    let changed = false;
     for (const [guid, source] of sources) {
       const calendar = calendarFor(source.timeZone);
       const today = calendar.day(at);
@@ -894,22 +952,48 @@ function pluginDatabaseViews(main, m, db, ops) {
       const firstDay = calendar.dayAgo(at, RETENTION_DAYS - 1);
       const detailDay = calendar.dayAgo(at, DETAIL_DAYS - 1);
       const cursorCutoff = Date.parse(firstDay + 'T00:00:00Z') - DAY_MS;
-      let removedCount = 0;
-      ops.runChangeTransaction(change => {
-        const count = pruneBuckets.run(0, firstDay, ...limits).changes + pruneBuckets.run(1, firstDay, ...limits).changes +
-          pruneSeen.run(firstDay, ...limits).changes +
-          pruneDetails.run({ lo: limits[0], hi: limits[1], detailDay, firstDay }).changes +
-          pruneCursors.run(cursorCutoff, ...limits).changes;
+      const plan = { guid, firstDay, detailDay, cursorCutoff };
+      pruned.set(guid, plan);
+      function commit(remove) {
+        // A replacement, retirement or new import invalidates this device's cursor.
+        if (pruned.get(guid) !== plan) return 0;
+        let count;
+        ops.runChangeTransaction(change => {
+          count = remove();
+          if (count) change.prunes.push(plan);
+          return count;
+        });
         if (count) {
-          removedCount = count;
-          change.prunes.push({ guid, firstDay, detailDay, cursorCutoff });
-          return true;
+          changed = true;
+          bumpDevice(guid);
         }
-        return false;
-      });
-      if (removedCount > 0) bumpDevice(guid);
-      pruned.set(guid, today);
+        return count;
+      }
+      for (const kind of [0, 1]) {
+        while (commit(() => pruneBuckets.run(kind, firstDay, ...limits, PRUNE_BATCH).changes) === PRUNE_BATCH) yield;
+      }
+      yield* pruneRequests(limits, plan, commit, () =>
+        pruned.get(guid) === plan ? (deviceVersions.get(guid) ?? 0) + ':' + db.dataVersion() : null);
+      let after = guid;
+      for (;;) {
+        let more;
+        commit(() => {
+          const rows = cursorPage.all(after, limits[1], PRUNE_BATCH);
+          more = rows.length === PRUNE_BATCH;
+          let count = 0;
+          for (const row of rows) {
+            after = row.source;
+            if (after >= limits[0] && row.scanned_at < cursorCutoff) count += pruneCursor.run(after).changes;
+          }
+          return count;
+        });
+        if (!more) break;
+        yield;
+      }
+      if (pruned.get(guid) === plan) pruned.set(guid, today);
+      yield;
     }
+    return changed;
   }
 
   function register(guid, platform, timeZone = db.calendar.timeZone) {
@@ -1427,7 +1511,7 @@ function pluginDatabaseViews(main, m, db, ops) {
     return applied;
   }
 
-  function mergeDeviceDetails(guid, detailRows, metadata, { requireRegistered = false } = {}) {
+  function mergeDeviceDetails(guid, detailRows, metadata, { requireRegistered = false, preserveExisting = false } = {}) {
     if (!validInstallationId(guid) || !Array.isArray(detailRows) || !detailRows.length) return { applied: 0 };
     if (requireRegistered && !sources.has(guid)) return { applied: 0 };
     const source = ensureSourceRegistered(guid, metadata);
@@ -1448,7 +1532,7 @@ function pluginDatabaseViews(main, m, db, ops) {
             typeof record.provider !== 'string' || !record.provider) continue;
         const day = sourceCalendar.day(record.completedAt);
         const previous = m.request.get(rawId);
-        if (previous?.record === body) continue;
+        if (previous?.record === body || (preserveExisting && previous?.record != null)) continue;
         const priorRecord = previous?.record != null ? JSON.parse(previous.record) : null;
         if (priorRecord && !shouldReplaceRecord(priorRecord, record)) continue;
         if (record.completedAt > maxMergedAt) maxMergedAt = record.completedAt;
@@ -1472,6 +1556,36 @@ function pluginDatabaseViews(main, m, db, ops) {
     });
     if (applied > 0) bumpDevice(guid);
     return { applied };
+  }
+
+  // The reader works on a different thread. Keep writes on the same connection as live
+  // scans so request deduplication, publication, and replica revisions stay atomic.
+  function mergeHistoryBatch({ kind, guid, metadata, rows }) {
+    ensureSourceRegistered(guid, metadata);
+    if (kind === 'details') return mergeDeviceDetails(guid, rows, metadata, { preserveExisting: true });
+    if (kind === 'cursors') return mergeDeviceCursors(guid, rows, { preserveExisting: true });
+    if (kind === 'metadata') return syncDeviceMetadata(guid, metadata);
+    const prefix = keyPrefix(guid);
+    ops.runChangeTransaction(change => {
+      if (kind === 'markers') {
+        for (const [id, day] of rows) {
+          if (!id.startsWith(prefix) || m.seen.get(id)) continue;
+          m.remember.run(id, day);
+          change.seen.push([id, day]);
+        }
+      } else if (kind === 'totals') {
+        for (const [row, expected] of rows) {
+          if (!validBucketRow(row, prefix)) throw new Error('Invalid historical totals');
+          const current = m.bucket.get(...row.slice(0, 6))?.counters ?? null;
+          if (current === row[6]) continue;
+          if (current !== expected) throw new Error('Totals changed during migration');
+          m.saveBucket.run(...row);
+          change.buckets.push(row);
+        }
+      } else throw new Error('Invalid history batch');
+      return change.seen.length + change.buckets.length > 0;
+    });
+    bumpDevice(guid);
   }
 
   function mergeDeviceAliases(guid, aliasRows) {
@@ -1619,7 +1733,7 @@ function pluginDatabaseViews(main, m, db, ops) {
     syncManifest, dayDetailCount, dayTokens, deviceTokens, missingDetailIds, findDuplicateDevice, pruneDuplicateDevices,
     isSyncedDevice, markDirectDevice,
     beginDeviceFullImport, cancelDeviceFullImport, applyDeviceFullBatch, finishDeviceFullImport,
-    replaceDeviceDay, mergeDeviceDetails, mergeDeviceAliases, syncDeviceMetadata, mergeDeviceCursors,
+    replaceDeviceDay, mergeDeviceDetails, mergeHistoryBatch, mergeDeviceAliases, syncDeviceMetadata, mergeDeviceCursors,
     devices: () => [...sources.keys()],
     dataVersion: () => dataVersion.get().data_version,
     deviceVersion: guid => deviceVersions.get(guid) ?? 0,

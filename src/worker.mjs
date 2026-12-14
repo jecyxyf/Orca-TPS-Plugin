@@ -8,7 +8,6 @@ import { createChannelCache } from './channel-cache.mjs';
 import { TOKENS_ROOT } from './database.mjs';
 import { openLocalUsageDb } from './local-usage-db.mjs';
 import { legacyLocalUsageDatabasePath, localUsageDatabasePath } from './harnesses.mjs';
-import { prepareStorageMigration } from './storage-migration.mjs';
 import { startLeaderboard } from './leaderboard.mjs';
 import { compareReleaseVersions, releaseVersionFromManifest, validInstallationId } from './leaderboard_stats.mjs';
 import { createPluginCollection } from './plugin-collection.mjs';
@@ -30,10 +29,9 @@ let registrations = [];
 
 export default async function activate(orca) {
   await deactivate();
-  const migration = await prepareStorageMigration(TOKENS_ROOT, { log: message => orca.log?.(message) });
   const cachePath = localUsageDatabasePath();
   db = openLocalUsageDb(cachePath);
-  const migrationGuid = migration?.deviceGuid ?? db.legacyDeviceGuid();
+  const migrationGuid = db.legacyDeviceGuid();
   const deviceGuid = validInstallationId(migrationGuid) ? migrationGuid : await orca.storage.get(INSTALLATION_KEY);
   const language = locales = await createLocalePreferences(orca.storage);
   const icons = readFile(new URL('./harness-icons.svg', import.meta.url), 'utf8')
@@ -63,7 +61,7 @@ export default async function activate(orca) {
   registrations.push(orca.panels.handle('tps.versions', versionStatus));
   const setZoneFromSettings = () => orca.settings?.get('timeZone').catch(() => undefined);
   const client = collection = await createPluginCollection(orca, {
-    endpoint, deviceGuid, migration, initialZone: await setZoneFromSettings(), releaseVersion: pluginVersion,
+    endpoint, deviceGuid, initialZone: await setZoneFromSettings(), releaseVersion: pluginVersion,
     onServerVersion: updateServiceVersion,
     onPeersChanged() { void controller?.checkActive({ force: true }); },
     onChange(summary) {
@@ -142,8 +140,8 @@ export default async function activate(orca) {
       onServiceVersion: updateServiceVersion
     });
   } catch { orca.log(language.t('notice.leaderboard-url-invalid')); }
-  client.start();
-  migration?.finish();
+  // Orca sends ready only after activate returns. No scan or history work on this turn.
+  setImmediate(() => { if (collection === client) client.start(); });
 }
 
 function registerPanelView(orca, t) {

@@ -33,6 +33,7 @@ export function createLeaderboardReporter({
   onIntervals = () => {}, onUploadState = () => {}, onUploaded = () => {}
 }) {
   const abort = new AbortController();
+  const versionHeaders = releaseVersion ? { [RELEASE_VERSION_HEADER]: releaseVersion } : undefined;
   let credential, endpoint, uploadState;
   let extendedSpeedOrigin, serverReleaseVersion;
   let intervals = tokensIntervals();
@@ -82,8 +83,7 @@ export function createLeaderboardReporter({
     if (!endpoint || clock() < nextConfig) return configuring;
     const origin = endpoint;
     nextConfig = clock() + CONFIG_REFRESH_MS;
-    const headers = releaseVersion ? { [RELEASE_VERSION_HEADER]: releaseVersion } : undefined;
-    const job = fetcher(origin + TOKENS_LEADERBOARD + '/config', { headers, redirect: 'error', signal: requestSignal() })
+    const job = fetcher(origin + TOKENS_LEADERBOARD + '/config', { headers: versionHeaders, redirect: 'error', signal: requestSignal() })
       .then(response => response.ok ? response.json() : null).then(result => {
         if (origin !== endpoint || !result || abort.signal.aborted) return;
         const observed = compareReleaseVersions(result.releaseVersion, releaseVersion) === undefined ? null : result.releaseVersion;
@@ -120,7 +120,8 @@ export function createLeaderboardReporter({
       try {
         const response = await fetcher(active.origin + TOKENS_LEADERBOARD + '/packets', {
           method: 'POST', redirect: 'error', signal: requestSignal(),
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + active.token }, body: JSON.stringify(body)
+          headers: { ...versionHeaders, 'Content-Type': 'application/json', Authorization: 'Bearer ' + active.token },
+          body: JSON.stringify(body)
         });
         if (response.ok) return { code: 'accepted', retryAfterMs: 0 };
         if (response.status === 401) return { code: 'login_required', retryAfterMs: 0 };

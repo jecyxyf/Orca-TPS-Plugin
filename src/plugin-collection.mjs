@@ -5,7 +5,7 @@ import path from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { openRemoteCollector, removeRemoteTpsDirectory, transferFile, transferId } from './collection-transport.mjs';
 import {
-  adoptLocalPrimaryId, cleanupLegacyManager, legacyDatabasePath,
+  adoptLocalPrimaryId, cleanupLegacyManager,
   mergeFromDatabaseFile, openPluginDatabase, PluginDatabaseReinitialized,
   readRemoteDeviceCache, readSyncPeersConfig, refreshSyncStateConfig, replicaDatabasePath,
   saveSyncPeersConfig, serializedMerge, syncFromSource, syncStateFingerprint, TOKENS_ROOT
@@ -21,6 +21,7 @@ import { sourceMessage } from './locales.mjs';
 import { calendarFor, createPersonalMerger, inStatisticsTimeZone, makePersonalPacket, RETENTION_DAYS } from './personal_stats.mjs';
 import { createConnectedSshLookup } from './remote-channel.mjs';
 import { createReplicaSync } from './sqlite-replica.mjs';
+import { localStorageMigration } from './storage-migration.mjs';
 
 const PRIMARY_KEY = 'tps:database-primary';
 const REPLICA_SYNC_KEY = 'tps:replica-sync-enabled';
@@ -45,7 +46,7 @@ function collectRoots(targets, platform) {
 }
 
 export async function createPluginCollection(orca, {
-  endpoint, root = TOKENS_ROOT, deviceGuid, migration, initialZone, releaseVersion, clock = Date.now,
+  endpoint, root = TOKENS_ROOT, deviceGuid, initialZone, releaseVersion, clock = Date.now,
   fetcher = fetch, lookup = createConnectedSshLookup(orca), openRemote = openRemoteCollector,
   removeRemote = removeRemoteTpsDirectory,
   copy = transferFile, parser = new HarnessParser(), scanEvery = 1000, replicaEvery = 3000,
@@ -56,8 +57,10 @@ export async function createPluginCollection(orca, {
     : (replicaEvery > 0 ? Math.max(500, Math.floor(replicaEvery * 0.5)) : 0);
   await cleanupLegacyManager(root);
   let owner = await orca.storage.get(PRIMARY_KEY);
+  const migration = localStorageMigration(root, { owner });
+  deviceGuid = migration?.deviceGuid ?? deviceGuid;
   if (!validInstallationId(owner)) {
-    owner = adoptLocalPrimaryId(root, deviceGuid) ?? randomUUID();
+    owner = adoptLocalPrimaryId(root, deviceGuid) ?? migration?.owner ?? randomUUID();
     await orca.storage.set(PRIMARY_KEY, owner);
   }
   let replicaSyncEnabled = (await orca.storage.get(REPLICA_SYNC_KEY).catch(() => undefined)) === true;
@@ -68,7 +71,7 @@ export async function createPluginCollection(orca, {
   let localReplicaJob = null, nextLocalReplicaCheck = 0;
   const peerPullJobs = new Map();
   let timeZone;
-  try { timeZone = calendarFor(initialZone || undefined).timeZone; }
+  try { timeZone = calendarFor(initialZone || migration?.timeZone || undefined).timeZone; }
   catch { timeZone = calendarFor().timeZone; }
   const db = openPluginDatabase(root, { owner, deviceGuid, timeZone, now: clock });
   const abort = new AbortController();
@@ -106,10 +109,25 @@ export async function createPluginCollection(orca, {
     return job;
   }
 
-  function scanned(source, generation) {
+  let historyPending = Boolean(migration), pruning;
+  function schedulePruning(at, generation) {
+    // Migration verifies against the destination before removing the old file.
+    if (historyPending || pruning || signal.aborted) return;
+    pruning = track(db.finishScanInBackground(at, generation, signal).then(async changed => {
+      if (!changed || signal.aborted) return;
+      publishRound();
+      await refreshLocalSyncState();
+    }).catch(error => {
+      if (!(error instanceof PluginDatabaseReinitialized)) log('cleanup', error);
+    }).finally(() => { pruning = undefined; }));
+  }
+
+  function scanned(source, generation, at) {
+    const first = source.scannedGeneration !== generation;
     db.recordScan(source.guid, generation);
     source.scannedGeneration = generation;
-    if (!summary && source === local) publishRound();
+    if (first && source === local) publishRound();
+    schedulePruning(at, generation);
   }
 
   function refreshLocalSyncState() {
@@ -372,13 +390,7 @@ export async function createPluginCollection(orca, {
         signal.throwIfAborted();
         db.ensureCurrent(generation);
         if (db.view(local.guid)) return;
-        try {
-          db.importHistory(local.guid, legacyDatabasePath(root), local.platform, legacyDatabasePath(root, 'daily.db'), generation);
-        } catch (error) {
-          if (error instanceof PluginDatabaseReinitialized) throw error;
-          log('legacy import', error);
-        }
-        db.register(local.guid, local.platform, undefined, generation);
+        db.register(local.guid, local.platform, migration?.sourceZone, generation);
       });
     }
     const view = db.view(local.guid);
@@ -392,8 +404,7 @@ export async function createPluginCollection(orca, {
       progress: value => { localProgress = value; }
     })) view.commitSource(key, stamp, records, at);
     signal.throwIfAborted();
-    db.finishScan(at, generation);
-    scanned(local, generation);
+    scanned(local, generation, at);
     if (db.setting('revision', 0) !== beforeRevision) track(refreshLocalSyncState().catch(() => {}));
   }
 
@@ -509,8 +520,7 @@ export async function createPluginCollection(orca, {
           records = [];
         }
       });
-      db.finishScan(at, generation);
-      scanned(peer, generation);
+      scanned(peer, generation, at);
       if (db.setting('revision', 0) !== beforeRevision) track(refreshLocalSyncState().catch(() => {}));
     } catch (error) {
       await peer.collector?.close();
@@ -603,9 +613,12 @@ export async function createPluginCollection(orca, {
     clearTimeout(roundTimer);
     if (signal.aborted) return;
     try {
-      if (local.scannedGeneration !== db.generation) return;
+      // Existing records in the live store are usable while the first scan is
+      // still walking logs. Reporting and replica publication wait for a scan.
+      if (!running) return;
+      const scanComplete = local.scannedGeneration === db.generation;
       const now = clock();
-      const accountId = reporter.accountId;
+      const accountId = scanComplete ? reporter.accountId : null;
       // Record who owns this machine, so peers that merge our database know whose usage it is.
       if (accountId && db.setting('account:' + local.guid) !== accountId) {
         try { db.saveSetting('account:' + local.guid, accountId, undefined, { sync: true }); } catch {}
@@ -627,7 +640,8 @@ export async function createPluginCollection(orca, {
       const sources = [];
       const reports = [];
       for (const guid of activeGuids) {
-        const publishedAt = db.setting('published:' + guid, 0);
+        const publishedAt = db.setting('published:' + guid, 0) ||
+          (!scanComplete && guid === local.guid ? db.deviceMaxAt(guid) : 0);
         if (!publishedAt) continue;
         const version = db.deviceVersion(guid);
         const devHour = hourStart(publishedAt);
@@ -844,19 +858,30 @@ export async function createPluginCollection(orca, {
       return vals.length > 0 && Math.max(...vals) > startupRev;
     });
     if (rolledBack) db.rotateGeneration(db.generation);
-    await migration?.apply(db);
-    const cached = await readRemoteDeviceCache(root);
-    for (const packet of cached.personal.values()) db.retainArchive(packet, cached.relays.get(packet.deviceGuid));
-    db.pruneDuplicateDevices(new Set([local.guid]), db.generation);
-    // Replicas pushed to this machine are merged by the first tick in the background, so startup never
-    // waits for a large first merge.
-    await refreshLocalSyncState().catch(() => {});
     await setReplicaHosts();
     reporter.initialize(db, endpoint);
   } catch (error) {
     await replicas.close();
     db.close();
     throw error;
+  }
+
+  async function initializeHistory() {
+    const generation = db.generation;
+    const cached = await readRemoteDeviceCache(root);
+    signal.throwIfAborted();
+    db.ensureCurrent(generation);
+    for (const packet of cached.personal.values()) db.retainArchive(packet, cached.relays.get(packet.deviceGuid));
+    if (migration) {
+      await migration.run(db, { signal, log: message => orca.log?.(message) });
+      signal.throwIfAborted();
+      db.ensureCurrent(generation);
+    }
+    db.pruneDuplicateDevices(new Set([local.guid]), generation);
+    if (migration || cached.personal.size) {
+      await refreshLocalSyncState();
+      if (!signal.aborted) publishRound();
+    }
   }
 
   async function setReplicaHosts() {
@@ -933,9 +958,15 @@ export async function createPluginCollection(orca, {
   let scanning;
   return {
     start() {
-      if (running) return;
+      if (running || signal.aborted) return;
       running = true;
+      // Prime file identities before the first replica merge, outside activate().
+      track(refreshLocalSyncState().catch(() => {}));
       tick();
+      track(initializeHistory().catch(error => log('history', error)).finally(() => {
+        historyPending = false;
+        if (local.scannedGeneration === db.generation) schedulePruning(clock(), db.generation);
+      }));
       if (scanEvery > 0) scanning = setInterval(tick, scanEvery);
       scanning?.unref?.();
       publishRound();

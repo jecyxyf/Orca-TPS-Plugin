@@ -76,8 +76,9 @@ Turn on **Rankings** to view the boards. Sign in with GitHub and confirm in your
 - **Your ranks** — The flags show your 1-day, 7-day, and 30-day positions from left to right. In the example, the account ranks 2nd, 3rd, and 1st. Each flag matches the color of its tier badge.
 - **Tiers** run from Challenger through Grandmaster, Master, Diamond, Emerald, and Platinum to Gold.
 - **Usage** — The daily board shows animated characters and a heartbeat based on uploads in the last five minutes. Switch to 7 days for daily usage curves or 30 days for a dot chart.
+- **Last upload** shows the time in your local time zone. On each usage card, the version on the right identifies the plugin used for the last successful upload. In the screenshot, the second-place user ran `v1.7.3`. The first-place user’s plugin sent no version, so that space is blank.
 - **Speed** ranks each account by its best average generation speed and shows the model, tool, and token count. The top three earn an `S` badge.
-- **Updates** — Once you sign in or enable rankings, the plugin checks the server version. If the server has a newer version, a **NEW** flag appears beside the version number. Hover over it or focus it with Tab to see the latest version and update advice.
+- **Updates** — Once you sign in or enable rankings, the plugin checks for new releases. A **NEW** flag beside the version in the header means an update is available. Hover over it or focus it with Tab to see the latest version and update advice.
 
 **Post a note on your ranking card**
 
@@ -88,7 +89,7 @@ Turn on **Rankings** to view the boards. Sign in with GitHub and confirm in your
 If an administrator turns off notes, everyone’s notes are hidden.
 
 <p align="center">
-  <a href="./assets/readme/en/leaderboard.png"><img src="./assets/readme/en/leaderboard.webp" width="270" alt="The sample account ranks second, third and first over 1, 7 and 30 days. Two daily ranking cards show gradient notes."></a>
+  <a href="./assets/readme/en/leaderboard.png"><img src="./assets/readme/en/leaderboard.webp" width="270" alt="The second daily usage card shows v1.7.3 beside the last upload time. Both cards have gradient notes."></a>
 </p>
 
 ### 3.4 Theme Customization
@@ -123,7 +124,7 @@ Click the palette at the top right to open **Theme** and preview changes as you 
 ## 5. How it works
 
 - The desktop plugin scans local usage every second. By default, it stores the main database at `sync/tpslugin.db` under `~/.local/share/orca-tps-tests/otter/live/`. The same directory holds `panel-cache.sqlite`, the device ID and sync files. An explicit `ORCA_TPS_TOKENS_ROOT` still takes precedence.
-- Once per startup, the plugin checks `~/.orca/tpsplugin/` and the earlier panel cache. It imports history, compacts the primary and fills missing records if both databases exist. It removes an old database only after opening the new one and verifying integrity and data. If a file is busy, corrupt or inconsistent, the original remains until a future startup can verify it. Allow temporary disk space for conversion.
+- The panel opens with the data already in the new database. You can keep using it while the plugin imports history from `~/.orca/tpsplugin/` and the earlier panel cache in small batches. No restart is needed. The plugin removes each old database after verification. If a file is busy, corrupt or inconsistent, the plugin keeps it and checks again on the next startup.
 - To return to 1.6.9–1.6.11, close Orca and run `node src/restore-legacy-database.mjs` from the current plugin directory. After it succeeds, set `ORCA_TPS_TOKENS_ROOT` to the absolute path of the data directory above before starting the older build. Requests collected since the upgrade are retained.
 - Before writing, the plugin checks that the local database is still at that path. If the file is missing, it creates a new database and rescans the available usage records without restarting Orca.
 - **SSH data sync** in Personal Stats is off by default. While off, the plugin makes no SSH connections and can still merge complete local replicas in `sync/replicas/`. When enabled, the first connection to each host runs the migration check. Reconnecting or toggling sync during the same plugin session does not repeat cleanup. The collector verifies files independently and checks a primary from another device in read-only mode, preserving its identity.
@@ -131,7 +132,7 @@ Click the palette at the top right to open **Theme** and preview changes as you 
 - Each remote replica uses `sync/replicas/<primaryId>.db` so different sources cannot overwrite each other. Sync supports compressed batches, incremental updates, resumable transfers, interrupted rebuilds and optional `replicaHosts` filtering. Turning it off immediately closes all SSH collectors.
 - A computer running an older version may recreate a replica in the old directory. The plugin keeps that replica while the new copy is incomplete or behind. Once the sender upgrades and sync catches up, the next startup can verify and remove the old copy.
 - The optional leaderboard uses `https://itps8.com` by default. You can view rankings without signing in. Signing in enables usage uploads. When signed out with rankings off, the plugin skips both ranking downloads and version checks. Remote SSH hosts never contact the leaderboard or receive your sign-in token. See the [server guide](./server/README.md).
-- Signed-in devices send request timestamps, token counts, generation speeds, model and tool names, the reporting time zone, and a device ID. Prompts, code, file paths, and raw transcripts stay off the leaderboard. The server calculates rankings in memory and keeps GitHub account IDs, usernames, sign-in sessions and ban states in `leaderboard.bin`.
+- Signed-in devices send request timestamps, token counts, generation speeds, model and tool names, the reporting time zone, a device ID, and the plugin version. Prompts, code, file paths, and raw transcripts stay off the leaderboard. The server calculates rankings in memory and keeps GitHub account IDs, usernames, sign-in sessions and ban states in `leaderboard.bin`. Plugin versions stay in memory and are excluded from the server database and local ranking cache.
 - The plugin sends your note and color only when you click **Post** or press Enter. The server stores notes and the global switch in `notes.json`. Starting with v1.7.1, the plugin removes notes and colors before writing rankings to the local cache.
 - For manual cleanup, **Remove Local TPS Data** deletes the current local data directory, plugin storage and saved leaderboard tokens. **Remove TPS Data from SSH Hosts** turns off SSH sync and clears the default data directory on connected hosts.
 
@@ -150,7 +151,12 @@ Click the palette at the top right to open **Theme** and preview changes as you 
 
 ## 7. Version history
 
-### 🆕 v1.7.2
+### 🆕 v1.7.3
+
+- **Startup and migration** — Large databases could cause a startup timeout. The panel now shows the data already in the new database while the plugin imports older records in batches. You can keep using Orca throughout the upgrade.
+- **Leaderboard** — Usage cards show the plugin version beside **Last upload**. The timestamp uses your local time zone.
+
+### v1.7.2
 
 - **Smaller download** — The store cover and three screenshots keep their original dimensions and use less space. This release includes the sidebar and leaderboard changes listed below.
 

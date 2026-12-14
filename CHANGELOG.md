@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.7.3] - 2026-12-14
+
+### Fixed
+
+- Fixed a startup timeout when upgrading with a large usage history. The panel opens with the data already in the new database while the plugin imports older records in batches. You can keep using Orca without restarting it.
+- Reduced pauses during history cleanup by processing expired records in small batches.
+
+### Added
+
+- Usage leaderboard cards show the plugin version used for the last successful upload beside **Last upload**. Times use your local time zone. The version stays blank when an older plugin omits it.
+
+### Changed
+
+- The leaderboard service can announce a new plugin release without restarting or clearing the rankings.
+
 ## [1.7.2] - 2026-12-14
 
 ### Smaller download
