@@ -17,6 +17,99 @@
       ],
       "releases": [
         {
+          "version": "1.7.1",
+          "commit": "40c5da8f4cfcae8d7690dd7703fa36a14605f47d",
+          "contentHash": "a916b3f1c149b6559943c88c684aa2088fe45ed9d7347d55b55c7b127a70b1b2",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.260",
+          "name": "TPS Plugin",
+          "license": "MIT",
+          "repository": "https://github.com/jecyxyf/Orca-TPS-Plugin",
+          "homepage": "https://github.com/jecyxyf/Orca-TPS-Plugin#readme",
+          "updatedAt": "2026-12-14",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "TPS Plugin"
+            },
+            {
+              "kind": "commands",
+              "name": "Refresh TPS Data"
+            },
+            {
+              "kind": "commands",
+              "name": "Remove TPS Data from SSH Hosts"
+            },
+            {
+              "kind": "commands",
+              "name": "Remove Local TPS Data"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "workspace:read",
+            "agent:read",
+            "secrets:own",
+            "settings:own"
+          ],
+          "images": {
+            "icon": {
+              "path": "assets/1.6.3/icon.png",
+              "alt": "TPS Plugin",
+              "sha256": "1472b8516e267e29fa651aa50c600eb1f7739610463137237cbd9f147abac353",
+              "width": 128,
+              "height": 128
+            },
+            "cover": {
+              "path": "assets/1.7.1/cover.jpg",
+              "alt": "TPS Plugin v1.7.1 in Compact mode with request cards, model statistics and leaderboard notes",
+              "sha256": "15c7af840027e30364ffea5a3e77cc1d381bb9fdd9910ae4d209b6bc8cebabb9",
+              "width": 800,
+              "height": 500
+            },
+            "screenshots": [
+              {
+                "path": "assets/1.7.1/current-data.jpg",
+                "alt": "Current Data shows five requests using 115.8 K tokens and the Reset button for the active channel",
+                "sha256": "7f9e7301f8ddf3d70d6c5018fd985e1065056b9d19e7120c454b0c175481fe7d",
+                "width": 1280,
+                "height": 800
+              },
+              {
+                "path": "assets/1.7.1/personal-stats.jpg",
+                "alt": "Personal Stats shows models sorted by token use above a collapsible 365-day activity star map",
+                "sha256": "707935df7b89510124be27301a0d1ee158a52dbdde1d188f41878181bd694e1d",
+                "width": 1280,
+                "height": 800
+              },
+              {
+                "path": "assets/1.7.1/leaderboard.jpg",
+                "alt": "Flags show the sample account’s 1-day, 7-day and 30-day ranks above two cards with gradient notes and emoji",
+                "sha256": "12446d4ecfba754473592566b11d3fd6f6c3dd279e0597c7a894153b53d5f5a1",
+                "width": 1280,
+                "height": 800
+              }
+            ]
+          },
+          "changelog": "All three tabs adapt to the sidebar. Choose a display density or set zoom from 70% to 120%, adjust the theme dialog opacity, and collapse the activity star map. Share a note with a three-color gradient and emoji. Only your latest note appears on the boards where you rank."
+        },
+        {
           "version": "1.7.0",
           "commit": "45245271fa543c5866ee4a1e79fb541e947aa3b7",
           "contentHash": "a8390fefb2bb8448a1b1bcdad6d52ead6efb6b3b79c769089a720f2947887335",
