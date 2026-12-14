@@ -151,7 +151,7 @@ Click the palette at the top right to open **Theme** and preview changes as you 
 
 ## 7. Version history
 
-### 🆕 v1.7.3 (preview)
+### 🆕 v1.7.3
 
 - **Startup and migration** — Large databases could cause a startup timeout. The panel now shows the data already in the new database while the plugin imports older records in batches. You can keep using Orca throughout the upgrade.
 - **Leaderboard** — Usage cards show the plugin version beside **Last upload**. The timestamp uses your local time zone.
