@@ -1,6 +1,6 @@
 # Token 天梯榜服务
 
-榜单和管理后台运行在同一个 Node.js 服务。Tokens 管家通过 HTTPS 提交汇总，实时榜单保存在内存。GitHub 账号、登录和管理状态保存在 `leaderboard.bin`。该文件用 UTF-8 字节保存一个 JSON 对象。
+榜单和管理后台运行在同一个 Node.js 服务。Tokens 管家通过 HTTPS 提交汇总，实时榜单保存在内存。GitHub 账号、登录和管理状态保存在 `leaderboard.bin`（UTF-8 JSON），天梯榜留言（Note）与全局开关保存在同目录的 `notes.json`（原子刷盘，重启不丢）。
 
 ## GitHub 登录配置
 
@@ -13,7 +13,7 @@
 
 未登录用户和被封禁的账号都可以查看榜单。提交需要有效的 GitHub 登录，封禁后服务端会拒绝提交。
 
-管理员封禁账号时须填写原因。管理页支持查询账号、封禁、解封以及查看最近 25 条账号管理操作。
+管理员封禁账号时须填写原因。管理页支持查询账号、封禁、解封、查看最近 25 条账号管理操作，以及一键开启/关闭天梯榜留言（Note）和清空单人留言。封禁账号时会自动清空该账号留言；关闭总开关后，所有榜单和接口立即隐藏留言并拒绝提交，已有留言仍保留在服务端。
 
 在服务器配置以下环境变量。将包含应用密钥的文件设为仅所有者可读。仓库内的 `server/.env` 已忽略。
 
@@ -25,7 +25,8 @@
 | `LEADERBOARD_BASE_URL` | 使用上表的服务地址。默认 `http://127.0.0.1:8787` |
 | `LEADERBOARD_HOST` | 监听地址，默认 `127.0.0.1`。Compose 在容器内设为 `0.0.0.0` |
 | `LEADERBOARD_PORT` | 监听端口，默认 `8787` |
-| `LEADERBOARD_STATE_FILE` | 状态文件路径。默认 `server/.data/leaderboard.bin`。Compose 使用 `/data/leaderboard.bin`。 |
+| `LEADERBOARD_STATE_FILE` | 状态文件路径。默认 `server/.data/leaderboard.bin`。Compose 使用 `/data/leaderboard.bin`。同目录自动保存 `notes.json`。 |
+| `LEADERBOARD_NOTES_ENABLED` | 可选。首次创建 `notes.json` 时的留言总开关默认值，默认开启（设 `false` 或 `0` 初始关闭）；之后以管理页切换并保存的状态为准。 |
 | `LEADERBOARD_MAX_TOKENS` | 可选。设置允许提交的 Token 上限，默认使用接口支持的最大整数 |
 | `LEADERBOARD_TRUSTED_PROXY_IPS` | 可选。额外信任的转发 IP，多个地址用逗号分隔。默认信任 `127.0.0.1` 和 `::1`。 |
 
@@ -39,7 +40,8 @@
 | --- | --- |
 | `GET /healthz` | 公开读取服务状态和发布版本 |
 | `GET /api/tokens-manager/config` | 公开读取服务发布版本和扫描、个人统计、上传、榜单发布及读取间隔 |
-| `GET /api/tokens-manager/account` | 用 GitHub 登录凭证获取绑定的账号 ID |
+| `GET /api/tokens-manager/account` | 用 GitHub 登录凭证获取绑定的账号 ID、留言开关状态与当前留言 |
+| `POST /api/tokens-manager/note` | 用 GitHub 登录凭证发布或清空天梯榜留言（限 40 个可见字符 / 256 字节，每账号每分钟最多 6 次，总开关关闭或被封禁时拒绝） |
 | `POST /api/tokens-manager/packets` | 上传一台来源设备的小时、每日用量和速度样本 |
 | `GET /api/tokens-manager/snapshot` | 公开读取近 24、168、720 个完整小时的用量榜和近 24 个完整小时的速度榜 |
 | `GET /api/tokens-manager/snapshot?mode=calendar` | 公开读取北京时间今日、近 7 天、近 30 天用量榜和当日速度榜 |

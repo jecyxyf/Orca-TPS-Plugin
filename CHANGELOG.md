@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added leaderboard **Notes** with a compact inline editor placed between the account card and rankings, featuring collapsible 3-color gradient palette and emoji picker buttons beside Post, a 40 visible character limit, and speech-bubble display beneath ranked cards across usage and speed boards.
+- Added server-side atomic persistence in `notes.json` (zero local database/cache storage on clients) and a global admin toggle (`/admin`) to hide or restore notes across all users.
+
 ## [1.7.0] - 2026-12-13
 
 ### Added

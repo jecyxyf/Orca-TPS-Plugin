@@ -300,16 +300,39 @@ export function leaderboardSnapshotForMode({ calendar, ...hourly }, mode) {
   if (calendar) return { ...hourly, ...calendar, mode };
 }
 
-export function createTokensRankings(bans = new Map()) {
+function normalizeRankNote(value, fallbackColor = '') {
+  if (typeof value === 'string') return value ? { text: value, color: typeof fallbackColor === 'string' ? fallbackColor : '' } : null;
+  if (value && typeof value === 'object' && typeof value.text === 'string' && value.text) {
+    return { text: value.text, color: typeof value.color === 'string' ? value.color : '' };
+  }
+  return null;
+}
+
+export function createTokensRankings(bans = new Map(), { notesEnabled: initialNotesEnabled = true, notes: initialNotes = new Map() } = {}) {
   let version = 0, snapshot, lastHourCutoff, lastMidnight;
+  let notesEnabled = initialNotesEnabled !== false;
+  const notes = new Map();
+  for (const [id, value] of initialNotes ?? []) {
+    const entry = normalizeRankNote(value);
+    if (entry) notes.set(id, entry);
+  }
   const accounts = new Map();
   const accountsWithRecent = new Set();
   const leaders = boardLimits.map(() => []);
   const dirty = boardLimits.map(() => false);
   const score = (row, board) => board < usageBoardCount ? row.scores[board] : row.speeds[board - usageBoardCount]?.avgTps ?? 0;
 
+  function isVisibleLeader(accountId) {
+    for (const board of leaders) {
+      const limit = Math.min(board.length, publicLimit);
+      for (let i = 0; i < limit; i++) if (board[i].id === accountId) return true;
+    }
+    return false;
+  }
+
   function setBan(accountId, banned, sequence, evict = banned) {
     bans.set(accountId, { banned, sequence });
+    if (banned) notes.delete(accountId);
     const existing = accounts.get(accountId);
     const removed = evict && accounts.delete(accountId);
     if (removed) {
@@ -317,6 +340,22 @@ export function createTokensRankings(bans = new Map()) {
       dirty.fill(true);
     }
     return removed;
+  }
+
+  function setNotesEnabled(nextEnabled) {
+    const target = Boolean(nextEnabled);
+    if (target === notesEnabled) return false;
+    notesEnabled = target;
+    return true;
+  }
+
+  function setNote(accountId, note, noteColor = '') {
+    const next = normalizeRankNote(note, noteColor);
+    const previous = notes.get(accountId);
+    if ((previous?.text ?? '') === (next?.text ?? '') && (previous?.color ?? '') === (next?.color ?? '')) return false;
+    if (next) notes.set(accountId, next);
+    else notes.delete(accountId);
+    return notesEnabled && isVisibleLeader(accountId);
   }
 
   function updateLeaders() {
@@ -584,11 +623,15 @@ export function createTokensRankings(bans = new Map()) {
     }
 
     function usageRows(board, count, byDate) {
-      return leaders[board].slice(0, visibleLimit).map((row, i) => ({
-        rank: i + 1, username: row.username, submittedAt: row.submittedAt, lastUploadAt: row.latest.receivedAt,
-        complete: true, recent: row.recent, tokens: row.scores[board],
-        ...(count > 1 && { daily: details(row, byDate).slice(-count) })
-      }));
+      return leaders[board].slice(0, visibleLimit).map((row, i) => {
+        const entry = notesEnabled ? notes.get(row.id) : undefined;
+        return {
+          rank: i + 1, username: row.username, submittedAt: row.submittedAt, lastUploadAt: row.latest.receivedAt,
+          complete: true, recent: row.recent, tokens: row.scores[board],
+          ...(count > 1 && { daily: details(row, byDate).slice(-count) }),
+          ...(entry ? { note: entry.text, ...(entry.color ? { noteColor: entry.color } : {}) } : {})
+        };
+      });
     }
 
     for (const [index, hours] of RANKING_HOURS.entries()) {
@@ -600,17 +643,21 @@ export function createTokensRankings(bans = new Map()) {
     }
     function speedBoard(board, windowStart, cutoffAt) {
       const index = board - usageBoardCount;
-      return { windowStart, cutoffAt, rows: leaders[board].map((row, i) => ({
-        rank: i + 1, username: row.username, ...row.speeds[index], lastUploadAt: row.latest.receivedAt
-      })) };
+      return { windowStart, cutoffAt, rows: leaders[board].map((row, i) => {
+        const entry = notesEnabled ? notes.get(row.id) : undefined;
+        return {
+          rank: i + 1, username: row.username, ...row.speeds[index], lastUploadAt: row.latest.receivedAt,
+          ...(entry ? { note: entry.text, ...(entry.color ? { noteColor: entry.color } : {}) } : {})
+        };
+      }) };
     }
     boards[0] = speedBoard(hourlySpeedIndex, cutoffAt - dayMs, cutoffAt);
     calendarBoards[0] = speedBoard(calendarSpeedIndex, midnight, at);
-    snapshot = { version: ++version, serverTime: at, refreshAt: at + intervals.readMs, cutoffAt, nextAt, boards,
+    snapshot = { version: ++version, serverTime: at, refreshAt: at + intervals.readMs, cutoffAt, nextAt, notesEnabled, boards,
       calendar: { cutoffAt: at, nextAt: at + intervals.publishMs, boards: calendarBoards } };
     return snapshot;
   }
-  return { publish, setBan, snapshot: () => snapshot };
+  return { publish, setBan, setNote, setNotesEnabled, snapshot: () => snapshot };
 }
 
 export function createPacketReceiver(buffer, maxTokens, reply, flushMs = 1000) {
@@ -648,12 +695,28 @@ if (parentPort && workerData?.mode === 'validate') {
 
 if (parentPort && workerData?.mode === 'rank') {
   const buffer = openPacketBuffer(workerData.buffer);
-  const rankings = createTokensRankings(workerData.bans);
+  const rankings = createTokensRankings(workerData.bans, {
+    notesEnabled: workerData.notesEnabled,
+    notes: workerData.notes
+  });
   const encoder = new TextEncoder();
-  parentPort.on('message', ({ at, takePackets, changes }) => {
-    for (const [accountId, { banned, sequence, evict }] of changes) rankings.setBan(accountId, banned, sequence, evict);
+  let published = false;
+  parentPort.on('message', ({ at, takePackets, changes = [], noteChanges = [], notesEnabled }) => {
+    let needsPublish = !published || takePackets;
+    for (const [accountId, { banned, sequence, evict }] of changes) {
+      if (rankings.setBan(accountId, banned, sequence, evict)) needsPublish = true;
+    }
+    if (typeof notesEnabled === 'boolean' && rankings.setNotesEnabled(notesEnabled)) needsPublish = true;
+    for (const [accountId, note] of noteChanges) {
+      if (rankings.setNote(accountId, note)) needsPublish = true;
+    }
+    if (!needsPublish) {
+      parentPort.postMessage({ unchanged: true });
+      return;
+    }
     const entries = takePackets ? buffer.take() : [];
     const snapshot = rankings.publish(entries, at, workerData.intervals, publicLimit);
+    published = true;
     const hourly = encoder.encode(JSON.stringify(leaderboardSnapshotForMode(snapshot, 'hourly')));
     const calendar = encoder.encode(JSON.stringify(leaderboardSnapshotForMode(snapshot, 'calendar')));
     parentPort.postMessage({ hourly, calendar }, [hourly.buffer, calendar.buffer]);

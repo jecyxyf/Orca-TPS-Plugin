@@ -1311,3 +1311,39 @@ test('panel title links to the repository and shows an animated star badge besid
   assert.match(html, /@keyframes star-sparkle/);
 });
 
+test('leaderboard places collapsible color and emoji controls beside post and styles notes as 3-color gradient bubbles', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const css = cascadeTopLevelCss(html.match(/<style>([\s\S]*?)<\/style>/)[1]);
+  assert.match(html, /id="ladder-controls"[\s\S]*?id="ladder-note-editor"[^>]+hidden[\s\S]*?id="ladder-note-input"[\s\S]*?id="ladder-color-toggle"[^>]+aria-expanded="false"[\s\S]*?id="ladder-emoji-toggle"[^>]+aria-expanded="false"[\s\S]*?id="ladder-note-save"[\s\S]*?id="ladder-color-drawer"[^>]+hidden[\s\S]*?id="ladder-color-1"[\s\S]*?id="ladder-color-2"[\s\S]*?id="ladder-color-3"[\s\S]*?id="ladder-emoji-drawer"[^>]+hidden[\s\S]*?id="ladder-note-meta"[^>]+hidden[\s\S]*?id="ladder-note-count"[\s\S]*?<section class="ladder-rank-card"/);
+  assert.equal(css.get('.ladder-note-editor').flex, 'none');
+  assert.equal(css.get('.ladder-rows li.has-note')['grid-template-rows'], 'var(--ladder-row-size) auto auto auto');
+  assert.equal(css.get('.ladder-row-note')['grid-area'], 'note');
+  assert.equal(css.get('.ladder-row-note')['border-radius'], '11px');
+  assert.equal(css.get('.ladder-row-note::before').transform, 'rotate(45deg)');
+  assert.equal(css.get('.ladder-note-gradient')['background-clip'], 'text');
+  assert.equal(css.get('.ladder-note-emoji')['-webkit-text-fill-color'], 'initial');
+  assert.match(html, /rowNote && buildNoteBubble\(rowNote, rowNoteColor\)/);
+  assert.doesNotMatch(html, /ladder-note-clear|note-clear|note-saved|note-cleared/);
+});
+
+test('panel note sanitizer matches server grapheme counting, 40-character limit, and keeps emojis vivid in rainbow notes', async () => {
+  const html = await readFile(panelPath, 'utf8');
+  const snippet = /const MAX_NOTE_LENGTH = 40[\s\S]*?function inspectNote\(value\) \{[\s\S]*?\n      \}/.exec(html)?.[0];
+  const rainbowSnippet = /function splitRainbowNote\(text\) \{[\s\S]*?\n      \}/.exec(html)?.[0];
+  assert.ok(snippet && rainbowSnippet);
+  const { inspectNote, splitRainbowNote } = new Function(`${snippet}\n${rainbowSnippet}\nreturn { inspectNote, splitRainbowNote };`)();
+  const ok = inspectNote('  🚀 Hello\n👨‍👩‍👧‍👦\u202e world  ');
+  assert.equal(ok.note, '🚀 Hello 👨‍👩‍👧‍👦 world');
+  assert.equal(ok.length, 15);
+  assert.equal(ok.over, false);
+  assert.equal(inspectNote('🔥'.repeat(40)).over, false);
+  assert.equal(inspectNote('🔥'.repeat(41)).over, true);
+  assert.equal(inspectNote('   \u200d  ').note, '');
+  assert.deepEqual(splitRainbowNote('🚀 Hi 👨‍👩‍👧‍👦!'), [
+    { kind: 'emoji', value: '🚀' },
+    { kind: 'text', value: ' Hi ' },
+    { kind: 'emoji', value: '👨‍👩‍👧‍👦' },
+    { kind: 'text', value: '!' }
+  ]);
+});
+

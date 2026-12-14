@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
 import { isIP, SocketAddress } from 'node:net';
 import { adminLogin, adminPage, localTimes, pluginLoginConfirm, pluginLoginResult } from './admin-page.mjs';
+import { openNotesStore } from './notes-store.mjs';
 import {
   compareReleaseVersions, loginConfirmationCode, RELEASE_VERSION_HEADER, SPEED_SAMPLE_WINDOW_MS, TOKENS_LEADERBOARD
 } from '../src/leaderboard_stats.mjs';
@@ -14,6 +15,7 @@ const BROWSER_LOGIN_MS = 10 * 60 * 1000;
 const PACKET_MINUTE_LIMIT = 1500;
 const PACKET_BURST_LIMIT = 128;
 const PACKET_BURST_MS = 3000;
+const NOTE_MINUTE_LIMIT = 6;
 const MAX_PACKET_BODY_BYTES = 2 * 1024 * 1024;
 const DIAG_LOG_COOLDOWN_MS = 60_000;
 const MAX_PENDING_LOGINS = 4096;
@@ -91,9 +93,10 @@ function redirect(res, location) {
 }
 
 export function createLeaderboardServer({
-  store, baseUrl, clientId, clientSecret, adminEmail = '', maxTokens = Number.MAX_SAFE_INTEGER,
+  store, notesStore, baseUrl, clientId, clientSecret, adminEmail = '', maxTokens = Number.MAX_SAFE_INTEGER,
   fetcher = fetch, now = Date.now, log = () => {}, tokensJobs, trustedProxyIps = [], releaseVersion
 }) {
+  const notes = notesStore ?? openNotesStore(null);
   const base = new URL(baseUrl);
   const secure = base.protocol === 'https:';
   if (!secure && (base.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname))) {
@@ -423,11 +426,14 @@ export function createLeaderboardServer({
       const search = (url.searchParams.get('q') ?? '').slice(0, 39);
       const message = feedback[url.searchParams.get('feedback')];
       if (!permitted) return send(res, 200, adminLogin(message, githubConfigured), 'text/html; charset=utf-8');
+      const view = store.adminView(search);
       return send(res, 200, adminPage({
-        search, username: account.username, feedback: message, ...store.adminView(search)
+        search, username: account.username, feedback: message, notesEnabled: notes.isEnabled(),
+        audit: view.audit,
+        accounts: view.accounts.map(row => ({ ...row, note: notes.get(row.id) }))
       }), 'text/html; charset=utf-8');
     }
-    if (req.method !== 'POST' || !['/admin/logout', '/admin/ban'].includes(url.pathname)) {
+    if (req.method !== 'POST' || !['/admin/logout', '/admin/ban', '/admin/notes-toggle', '/admin/note-remove'].includes(url.pathname)) {
       return send(res, 404, { code: 'not_found' });
     }
     if (!permitted || req.headers.origin !== base.origin) return send(res, 403, { code: 'forbidden' });
@@ -437,10 +443,30 @@ export function createLeaderboardServer({
       return redirect(res, '/admin');
     }
     const form = new URLSearchParams(await readBody(req) ?? '');
+    if (url.pathname === '/admin/notes-toggle') {
+      const value = form.get('enabled');
+      const valid = value === '0' || value === '1';
+      if (valid) {
+        const next = value === '1';
+        await notes.setEnabled(next);
+        tokensJobs?.setNotesEnabled?.(next);
+      }
+      return redirect(res, '/admin?' + new URLSearchParams({ q: form.get('q')?.slice(0, 39) ?? '', feedback: valid ? 'updated' : 'rejected' }));
+    }
+    if (url.pathname === '/admin/note-remove') {
+      const target = Number(form.get('account'));
+      const valid = Number.isSafeInteger(target) && target > 0;
+      const result = valid ? await notes.deleteNote(target) : { changed: false };
+      if (result.changed) tokensJobs?.setNote?.(target, '');
+      return redirect(res, '/admin?' + new URLSearchParams({ q: form.get('q')?.slice(0, 39) ?? '', feedback: result.changed ? 'updated' : 'rejected' }));
+    }
     const target = Number(form.get('account')), action = form.get('ban');
     const changed = Number.isSafeInteger(target) && target > 0 && ['0', '1'].includes(action) &&
       store.setBan(account.id, target, action === '1', time, form.get('reason') ?? '');
-    if (changed) tokensJobs?.setBan?.(target, action === '1');
+    if (changed) {
+      if (action === '1') await notes.deleteNote(target);
+      tokensJobs?.setBan?.(target, action === '1');
+    }
     redirect(res, '/admin?' + new URLSearchParams({ q: form.get('q')?.slice(0, 39) ?? '', feedback: changed ? 'updated' : 'rejected' }));
   }
 
@@ -531,6 +557,21 @@ export function createLeaderboardServer({
     return send(res, 400, { code: 'invalid' });
   }
 
+  async function receiveNote({ req, res, time }, account) {
+    if (account.banned) return send(res, 403, { code: 'banned', username: account.username });
+    if (!notes.isEnabled()) return send(res, 403, { code: 'notes_disabled' });
+    if (!allowRequest('note/' + account.id, NOTE_MINUTE_LIMIT)) return rateLimited(res, time);
+    const input = parseJson(await readBody(req, 4096));
+    if (!input || typeof input.note !== 'string') return send(res, 400, { code: 'invalid' });
+    const result = await notes.setNote(account.id, input.note, { requireEnabled: true, color: input.noteColor });
+    if (!result.ok) {
+      if (result.reason === 'disabled') return send(res, 403, { code: 'notes_disabled' });
+      return send(res, 400, { code: result.reason === 'too_long' ? 'note_too_long' : 'invalid' });
+    }
+    if (result.changed) tokensJobs?.setNote?.(account.id, result.note, result.noteColor);
+    return send(res, 200, { ok: true, note: result.note, noteColor: result.noteColor, notesEnabled: notes.isEnabled() });
+  }
+
   const githubLogin = handler => context => githubConfigured ? handler(context)
     : send(context.res, 503, { code: 'github_unavailable' });
   const authStartRate = { bucket: 'auth-start/', limit: 20 };
@@ -538,7 +579,7 @@ export function createLeaderboardServer({
   const otherRate = { bucket: 'other/', limit: 240 };
   const rankingRate = { bucket: 'ranking/', limit: 2400 };
   const routes = new Map([
-    ['GET /healthz', { respond: ({ req, res }) => send(res, 200, { ok: true, githubConfigured, ...releaseMetadata(req) }) }],
+    ['GET /healthz', { respond: ({ req, res }) => send(res, 200, { ok: true, githubConfigured, notesEnabled: notes.isEnabled(), ...releaseMetadata(req) }) }],
     ['GET /', { respond: ({ res }) => redirect(res, '/admin') }],
     ['GET /auth/github/start', { rate: authStartRate, respond: ({ res }) => githubConfigured ? adminStart(res) : redirect(res, '/admin') }],
     ['GET /auth/plugin/start', { rate: authStartRate, respond: ({ req, res, url, time, ip }) => pluginStart(req, res, url, time, ip) }],
@@ -555,11 +596,18 @@ export function createLeaderboardServer({
   ]);
   if (tokensJobs) {
     routes.set('GET ' + TOKENS_LEADERBOARD + '/config', { rate: rankingRate, respond: ({ req, res }) => send(res, 200, {
-      intervals: tokensJobs.intervals, speedSampleWindowMs: SPEED_SAMPLE_WINDOW_MS, ...releaseMetadata(req)
+      intervals: tokensJobs.intervals, speedSampleWindowMs: SPEED_SAMPLE_WINDOW_MS, notesEnabled: notes.isEnabled(), ...releaseMetadata(req)
     }) });
     routes.set('GET ' + TOKENS_LEADERBOARD + '/snapshot', { rate: rankingRate, respond: readSnapshot });
-    routes.set('GET ' + TOKENS_LEADERBOARD + '/account', { respond: pluginSession(({ res }, account) =>
-      send(res, 200, { accountId: account.id, username: account.username, banned: Boolean(account.banned) })) });
+    routes.set('GET ' + TOKENS_LEADERBOARD + '/account', { respond: pluginSession(({ res }, account) => {
+      const notesEnabled = notes.isEnabled();
+      const entry = notesEnabled && !account.banned ? notes.getEntry(account.id) : { note: '', noteColor: '' };
+      return send(res, 200, {
+        accountId: account.id, username: account.username, banned: Boolean(account.banned),
+        notesEnabled, note: entry.note, noteColor: entry.noteColor
+      });
+    }) });
+    routes.set('POST ' + TOKENS_LEADERBOARD + '/note', { respond: pluginSession(receiveNote) });
     routes.set('POST ' + TOKENS_LEADERBOARD + '/packets', { rate: false, respond: pluginSession(receivePacket, { packet: true }) });
   }
 

@@ -88,6 +88,7 @@ Turn on **Rankings** to view the boards. Sign in with GitHub and confirm in your
 - **Tiers** run from Challenger through Grandmaster, Master, Diamond, Emerald, and Platinum to Gold.
 - **Usage** — The daily board shows animated characters and a heartbeat based on uploads in the last five minutes. Switch to 7 days for daily usage curves or 30 days for a dot chart.
 - **Speed** ranks each account by its best average generation speed and shows the model, tool, and token count. The top three earn an `S` badge.
+- **Notes** — When enabled on the leaderboard server, signed-in users get a compact note bar between their profile card and the rankings, with collapsible buttons beside Post for a 3-color gradient palette and an emoji picker. Notes support up to 40 visible characters, appear as speech bubbles beneath each ranked card across usage and speed boards, and are never stored in local databases.
 - **Updates** — Once you sign in or enable rankings, the plugin checks the server version. If the server has a newer version, a **NEW** flag appears beside the version number. Hover over it or focus it with Tab to see the latest version and update advice.
 
 <p align="center">
@@ -132,7 +133,7 @@ Click the palette at the top right to open **Theme** and preview changes as you 
 - Each remote replica uses `sync/replicas/<primaryId>.db` so different sources cannot overwrite each other. Sync supports compressed batches, incremental updates, resumable transfers, interrupted rebuilds and optional `replicaHosts` filtering. Turning it off immediately closes all SSH collectors.
 - A computer running an older version may recreate a replica in the old directory. The plugin keeps that replica while the new copy is incomplete or behind. Once the sender upgrades and sync catches up, the next startup can verify and remove the old copy.
 - The optional leaderboard uses `https://itps8.com` by default. You can view rankings without signing in. Signing in enables usage uploads. When signed out with rankings off, the plugin skips both ranking downloads and version checks. Remote SSH hosts never contact the leaderboard or receive your sign-in token. See the [server guide](./server/README.md).
-- Signed-in devices send request timestamps, token counts, generation speeds, model and tool names, the reporting time zone, and a device ID. Prompts, code, file paths, and raw transcripts stay off the leaderboard. The server calculates rankings in memory and keeps only GitHub account IDs, usernames, sign-in sessions, and ban states in `leaderboard.bin`.
+- Signed-in devices send request timestamps, token counts, generation speeds, model and tool names, the reporting time zone, and a device ID. Prompts, code, file paths, and raw transcripts stay off the leaderboard. The server calculates rankings in memory, keeps GitHub account IDs, usernames, sign-in sessions, and ban states in `leaderboard.bin`, and stores optional leaderboard notes and their global toggle in `notes.json` beside it (leaving local databases note-free).
 - For manual cleanup, **Remove Local TPS Data** deletes the current local data directory, plugin storage and saved leaderboard tokens. **Remove TPS Data from SSH Hosts** turns off SSH sync and clears the default data directory on connected hosts.
 
 ## 6. Installation

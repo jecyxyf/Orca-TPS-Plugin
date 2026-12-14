@@ -12,7 +12,8 @@ const DIAG_LOG_COOLDOWN_MS = 60_000;
 
 export function createTokensManagerJobs({
   maxTokens, now, intervals: input, log, receiverCount = 8, flushMs = 100,
-  roundBytes, maxRoundBytesPerAccount = MAX_ROUND_BYTES_PER_ACCOUNT
+  roundBytes, maxRoundBytesPerAccount = MAX_ROUND_BYTES_PER_ACCOUNT,
+  notesEnabled: initialNotesEnabled = true, notes: initialNotes = new Map()
 }) {
   if (!Number.isSafeInteger(receiverCount) || receiverCount < 1) throw new Error('Invalid LEADERBOARD_TOKENS_RECEIVERS');
   if (!Number.isSafeInteger(flushMs) || flushMs < 1 || flushMs > 2_147_483_647) {
@@ -23,14 +24,16 @@ export function createTokensManagerJobs({
   const { release } = openPacketBuffer(buffer);
   const source = new URL('./tokens-manager-rankings.mjs', import.meta.url);
   const bans = new Map();
+  let notesEnabled = initialNotesEnabled !== false;
+  const notes = new Map(initialNotes ?? []);
   const start = mode => new Worker(source, {
     name: mode === 'validate' ? 'tps-receiver' : 'tps-ranker',
-    workerData: { mode, buffer, intervals, maxTokens, flushMs, ...(mode === 'rank' && { bans }) }
+    workerData: { mode, buffer, intervals, maxTokens, flushMs, ...(mode === 'rank' && { bans, notesEnabled, notes }) }
   });
   const counters = Array.from({ length: receiverCount }, () => start('validate'));
   let rank = start('rank'), snapshot, sequence = 0, stopped = false;
-  let rankBusy = false, roundPending = false, pendingBytes = 0;
-  const pending = new Map(), pendingByAccount = new Map(), roundBytesByAccount = new Map(), changes = new Map();
+  let rankBusy = false, roundPending = false, notesEnabledDirty = false, pendingBytes = 0;
+  const pending = new Map(), pendingByAccount = new Map(), roundBytesByAccount = new Map(), changes = new Map(), noteChanges = new Map();
   const diagLogAt = new Map();
 
   function logDiag(account, kind, detail, bytes) {
@@ -62,9 +65,15 @@ export function createTokensManagerJobs({
     rankBusy = true;
     const takePackets = roundPending;
     if (takePackets) roundBytesByAccount.clear();
-    rank.postMessage({ at: now(), takePackets, changes: [...changes] });
+    const message = {
+      at: now(), takePackets, changes: [...changes], noteChanges: [...noteChanges],
+      ...(notesEnabledDirty ? { notesEnabled } : {})
+    };
+    rank.postMessage(message);
     roundPending = false;
     changes.clear();
+    noteChanges.clear();
+    notesEnabledDirty = false;
   }
 
   function scheduleRound() {
@@ -76,14 +85,16 @@ export function createTokensManagerJobs({
     const owner = worker.threadId;
     worker.on('message', result => {
       if (stopped) return;
-      snapshot = result;
+      if (!result?.unchanged) snapshot = result;
       rankBusy = false;
-      if (roundPending || changes.size) dispatchRank();
+      if (roundPending || changes.size || noteChanges.size || notesEnabledDirty) dispatchRank();
     });
     worker.on('error', () => { snapshot = undefined; log('Tokens manager ranking worker restarted'); });
     worker.on('exit', () => {
       release(owner);
       if (stopped) return;
+      noteChanges.clear();
+      notesEnabledDirty = false;
       rank = start('rank');
       observeRank(rank);
       rankBusy = false;
@@ -125,12 +136,40 @@ export function createTokensManagerJobs({
   return {
     intervals,
     snapshot: mode => snapshot?.[mode],
+    notesEnabled: () => notesEnabled,
+    getNote: accountId => {
+      const entry = notes.get(accountId);
+      return typeof entry === 'string' ? entry : entry?.text ?? '';
+    },
     setBan(accountId, banned) {
       if (stopped) return;
       const state = { banned, sequence };
       bans.set(accountId, state);
+      if (banned && notes.delete(accountId)) noteChanges.set(accountId, null);
       // Coalesce repeated admin changes while keeping the eviction from an intervening ban.
       changes.set(accountId, { ...state, evict: banned || changes.get(accountId)?.evict });
+      dispatchRank();
+    },
+    setNote(accountId, note, noteColor = '') {
+      if (stopped) return;
+      const text = typeof note === 'string' ? note : (typeof note?.text === 'string' ? note.text : '');
+      const color = text ? (typeof note === 'object' && note ? (note.color ?? '') : (typeof noteColor === 'string' ? noteColor : '')) : '';
+      const next = text ? { text, color } : null;
+      const previous = notes.get(accountId);
+      const prevText = typeof previous === 'string' ? previous : previous?.text ?? '';
+      const prevColor = typeof previous === 'object' && previous ? (previous.color ?? '') : '';
+      if (prevText === text && prevColor === color) return;
+      if (next) notes.set(accountId, next);
+      else notes.delete(accountId);
+      noteChanges.set(accountId, next);
+      dispatchRank();
+    },
+    setNotesEnabled(enabled) {
+      if (stopped) return;
+      const target = Boolean(enabled);
+      if (target === notesEnabled) return;
+      notesEnabled = target;
+      notesEnabledDirty = true;
       dispatchRank();
     },
     receive(account, raw) {
