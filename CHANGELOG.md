@@ -4,7 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [1.7.1] - 2026-12-14
+## [1.7.2] - 2026-12-14
+
+### Smaller download
+
+- The store cover and three screenshots keep their original dimensions and take up 45% less space than in v1.7.1. The plugin code is unchanged from that withdrawn release.
+
+### Highlights since v1.7.0
+
+- All three tabs adapt to the sidebar. Choose Comfortable, Standard or Compact, or set a custom zoom from 70% to 120%.
+- Adjust the Theme dialog background from 0% to 100% opacity. The default is 50%.
+- Collapse the activity star map to see more models in Personal Stats.
+- Share a leaderboard note with emoji and a three-color gradient. Only your latest note appears on the boards where you rank.
+
+## [1.7.1] - 2026-12-14 (withdrawn)
 
 ### Added
 
