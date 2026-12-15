@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'nod
 import { lstat, mkdir, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { setImmediate as yieldToLoop } from 'node:timers/promises';
+import { setImmediate as yieldToLoop, setTimeout as delay } from 'node:timers/promises';
 import { HOUR_MS, USAGE_COUNTER, countUsageRecord, emptyUsageCounters, requestTokens, usageCounterTokens, validInstallationId } from './leaderboard_stats.mjs';
 import { calendarFor, RETENTION_DAYS } from './personal_stats.mjs';
 import { harnessFamily as channelProvider, normalizeComparePath, storageRoots } from './harnesses.mjs';
@@ -25,6 +25,9 @@ export const SYNC_TABLES = Object.freeze(syncLayout.map(([table]) => table));
 const DATABASE_VERSION = 5;
 const LEGACY_DATABASE_VERSION = 3;
 export const CHANNEL_DETAILS = 100;
+export const CATCH_UP_BATCH_SIZE = 128;
+const CATCH_UP_INTERVAL_MS = 3000;
+const CATCH_UP_BUDGET_MS = 1500;
 const PRUNE_BATCH = 128;
 const PRUNE_CHECKPOINT_BATCHES = 16;
 const MAIN_DATABASE = 'tpslugin.db';
@@ -55,6 +58,24 @@ const validTime = value => Number.isSafeInteger(value) && value >= 0 && value <=
 const sessionKey = ({ provider, sessionId }) => provider && sessionId ? JSON.stringify([channelProvider(provider), sessionId]) : null;
 const keyPrefix = guid => guid + '\x1f';
 const scoped = (prefix, key) => key === null ? null : prefix + key;
+
+// One clock and one cancellable timer per collection. Never wait in a transaction
+// or the merge queue, so foreground work can run during the quiet half of a round.
+export function createCatchUpGate(signal) {
+  let started, pause;
+  return async function waitForHistory() {
+    for (;;) {
+      signal?.throwIfAborted();
+      const now = performance.now();
+      started ??= now;
+      const elapsed = (now - started) % CATCH_UP_INTERVAL_MS;
+      if (elapsed < CATCH_UP_BUDGET_MS) return;
+      pause ??= delay(Math.ceil(CATCH_UP_INTERVAL_MS - elapsed), undefined, { signal })
+        .finally(() => { pause = undefined; });
+      await pause;
+    }
+  };
+}
 
 export function readDeviceGuid(root, fallback) {
   const file = path.join(root, 'device-guid');
@@ -431,6 +452,22 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
         commitSource(...args) {
           ensureCurrent(openedAt);
           return view.commitSource(...args);
+        },
+        async commitSourceInBatches(key, stamp, records, at, signal, { onFirstBatch, waitForHistory } = {}) {
+          // Only the final transaction advances the cursor. Replaying after
+          // cancellation is safe because each request and its totals commit together.
+          let changed = false;
+          for (let offset = 0; ; offset += CATCH_UP_BATCH_SIZE) {
+            if (waitForHistory) await waitForHistory();
+            signal.throwIfAborted();
+            ensureCurrent(openedAt);
+            const last = offset + CATCH_UP_BATCH_SIZE >= records.length;
+            const batch = offset === 0 && last ? records : records.slice(offset, offset + CATCH_UP_BATCH_SIZE);
+            if (view.commitSource(key, last ? stamp : null, batch, at)) changed = true;
+            if (last) return changed;
+            if (offset === 0 && changed) onFirstBatch?.();
+            await yieldToLoop();
+          }
         }
       };
     },
@@ -1034,6 +1071,7 @@ function pluginDatabaseViews(main, m, db, ops) {
       commitSource: (key, stamp, records, at) => {
         const changed = ops.commitSource(key, stamp, records, at, prefix, currentCalendar(), currentSource().platform);
         if (changed) bumpDevice(guid);
+        return changed;
       },
       details: streamDetails ? readDetails : from => [...readDetails(from)],
       buckets: (kind, from = '') => rowValues(kind, from),

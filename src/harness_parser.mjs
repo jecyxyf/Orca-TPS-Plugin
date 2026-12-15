@@ -134,9 +134,10 @@ async function fileUnit(provider, file, cutoff, read, { companions = [], databas
   const stamp = before.map(version).join('|');
   return {
     key: `harness:${provider}:${sha(file)}`,
+    mtimeMs: Math.max(...before.map(item => Number(item?.mtimeMs ?? 0))),
     stamp,
-    async read() {
-      const result = await read(file, Number(before[0].size));
+    async read(pace) {
+      const result = await read(file, Number(before[0].size), pace);
       const after = await snapshot();
       const unchanged = stamp === after.map(version).join('|');
       const stalePartial = unchanged && Number.isFinite(Number(before[0].mtimeMs)) &&
@@ -164,8 +165,8 @@ async function* fileChunks(file, size, signal) {
   } finally { await handle.close(); }
 }
 
-async function readJsonLines(file, bytes, consume, signal) {
-  return !bytes || readJsonChunks(fileChunks(file, bytes, signal), consume);
+async function readJsonLines(file, bytes, consume, signal, pace) {
+  return !bytes || readJsonChunks(fileChunks(file, bytes, signal), consume, { pace });
 }
 
 const COMPACT_STRING_BYTES = 4096;
@@ -252,7 +253,7 @@ async function readBoundedRegularFile(file, maxBytes, signal) {
   }
 }
 
-async function readGemini(file, bytes, signal) {
+async function readGemini(file, bytes, signal, pace) {
   let sessionId = null, cwd = null;
   const messages = new Map();
   const upsert = msg => {
@@ -286,7 +287,7 @@ async function readGemini(file, bytes, signal) {
       } else if (string(row.id)) upsert(row);
       else if (object(row.$set)) update(row.$set, true);
       else if (string(row.sessionId)) update(row);
-    }, signal);
+    }, signal, pace);
   }
   const records = [];
   for (const msg of messages.values()) {
@@ -300,7 +301,7 @@ async function readGemini(file, bytes, signal) {
   return { records, complete };
 }
 
-async function readGrok(file, bytes, signal) {
+async function readGrok(file, bytes, signal, pace) {
   const directory = path.dirname(file);
   const sessionId = path.basename(directory);
   const summaryFile = await readBoundedRegularFile(path.join(directory, 'summary.json'), MAX_SIDECAR_TEXT_BYTES, signal).catch(error => {
@@ -332,7 +333,7 @@ async function readGrok(file, bytes, signal) {
       if (!prompt) record.alternateId = `grok_session:${sessionId}:off${offset}:${model}`;
       records.push(record);
     }
-  }, signal);
+  }, signal, pace);
   return { records, complete };
 }
 
@@ -342,7 +343,7 @@ const canonicalJson = value => {
   return JSON.stringify(value);
 };
 
-async function readKimi(file, bytes, signal) {
+async function readKimi(file, bytes, signal, pace) {
   const agent = path.basename(path.dirname(file)), main = agent === 'main';
   const sessionId = path.basename(path.resolve(file, '../../..'));
   const requests = new Map(), pending = [];
@@ -372,7 +373,7 @@ async function readKimi(file, bytes, signal) {
       usage = event.usage;
     }
     if (object(usage)) pending.push({ meta, usage, time: timestamp(row.time), identity: string(meta.messageId) ?? sha(canonicalJson(row)) });
-  }, signal);
+  }, signal, pace);
   const records = pending.map(({ meta, usage, time, identity }) => {
     const request = requests.get(meta.messageId);
     const model = string(meta.model?.model);
@@ -397,7 +398,7 @@ function workspaceDirectory(text) {
   return value;
 }
 
-async function readCopilot(file, bytes, signal) {
+async function readCopilot(file, bytes, signal, pace) {
   const directory = path.dirname(file), sessionId = path.basename(directory);
   const workspaceFile = await readBoundedRegularFile(path.join(directory, 'workspace.yaml'), MAX_SIDECAR_TEXT_BYTES, signal).catch(() => null);
   let cwd = workspaceDirectory(workspaceFile?.text ?? '');
@@ -422,7 +423,7 @@ async function readCopilot(file, bytes, signal) {
       output: detail('output') ?? usage.outputTokens, cacheRead, cacheWrite,
       duration: usage.duration, firstToken: usage.timeToFirstTokenMs
     }));
-  }, signal);
+  }, signal, pace);
   return { records: records.filter(Boolean).map(record => ({ ...record, cwd })), complete };
 }
 
@@ -444,7 +445,7 @@ async function workBuddyDirectory(file) {
   } finally { await handle.close(); }
 }
 
-async function readWorkBuddy(file, bytes, signal) {
+async function readWorkBuddy(file, bytes, signal, pace) {
   const parent = workBuddyParent(file), records = [];
   let cwd = parent ? await workBuddyDirectory(parent + '.jsonl') : null;
   const complete = await readJsonLines(file, bytes, row => {
@@ -471,11 +472,11 @@ async function readWorkBuddy(file, bytes, signal) {
     const model = string(data.model ?? data.requestModelId)?.replace(/^custom-[^:]+:(?=.)/, '');
     records.push(makeRecord('workbuddy', { id: `workbuddy:${sessionId}:${identity}`, sessionId,
       model, completedAt: timestamp(row.timestamp), input, output, cacheRead, cacheWrite }));
-  }, signal);
+  }, signal, pace);
   return { records: records.filter(Boolean).map(record => ({ ...record, cwd })), complete };
 }
 
-async function readDeepSeek(file, bytes, signal) {
+async function readDeepSeek(file, bytes, signal, pace) {
   const steps = new Map(), records = [];
   let sessionId = path.basename(path.dirname(file)), cwd, completeFrames = true;
   const consume = row => {
@@ -507,8 +508,8 @@ async function readDeepSeek(file, bytes, signal) {
     }
   };
   const complete = file.endsWith('.zstd')
-    ? await readJsonChunks(readZstdFrames(file, bytes, signal, () => { completeFrames = false; }), consume)
-    : await readJsonLines(file, bytes, consume, signal);
+    ? await readJsonChunks(readZstdFrames(file, bytes, signal, () => { completeFrames = false; }), consume, { pace })
+    : await readJsonLines(file, bytes, consume, signal, pace);
   return { records, complete: complete && completeFrames };
 }
 
@@ -561,7 +562,7 @@ function ompId(entry, kind, usage, carrier) {
   return `omp_session_semantic:${hash.digest()}`;
 }
 
-async function readOmp(file, bytes, signal, shared) {
+async function readOmp(file, bytes, signal, pace, shared) {
   let header, first = true, eligible = !shared;
   const records = [];
   const complete = await readJsonLines(file, bytes, row => {
@@ -586,7 +587,7 @@ async function readOmp(file, bytes, signal, shared) {
       input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite,
       duration: attributed ? carrier.duration ?? estimatedLatencyMs(start, end) : null
     }));
-  }, signal);
+  }, signal, pace);
   return { records, complete };
 }
 
@@ -599,23 +600,26 @@ function openClawRecord(entry, sessionId, cwd) {
     input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 }
 
-async function readOpenClaw(file, bytes, signal) {
+async function readOpenClaw(file, bytes, signal, pace) {
   let sessionId = path.basename(file, '.jsonl'), cwd;
   const records = [];
   const complete = await readJsonLines(file, bytes, row => {
     if (row.type === 'session') { sessionId = string(row.id) ?? sessionId; cwd = string(row.cwd); }
     else records.push(openClawRecord(row, sessionId, cwd));
-  }, signal);
+  }, signal, pace);
   return { records, complete };
 }
 
-async function readHarnessDatabase(file, read, signal) {
+async function readHarnessDatabase(file, read, signal, pace) {
   const db = openReadonlyDatabase(file);
   try {
     const records = [];
     let index = 0;
     for (const row of read(db)) {
-      if (++index % 512 === 0) { signal?.throwIfAborted(); await yieldToRequests(); }
+      if (++index % 512 === 0) {
+        signal?.throwIfAborted();
+        await pace(512 * 1024);
+      }
       if (row) records.push(row);
     }
     return { records };
@@ -676,14 +680,14 @@ async function desktopRoots(home, env) {
   return [...new Set(roots.map(root => path.resolve(root, 'local-agent-mode-sessions')))];
 }
 
-async function readDesktopAudit(file, bytes, signal) {
+async function readDesktopAudit(file, bytes, signal, pace) {
   const parser = createClaudeParser({ limit: Infinity });
   let sessionId, cwd;
   const complete = await readJsonLines(file, bytes, row => {
     sessionId ??= string(row.session_id ?? row.sessionId);
     cwd ??= string(row.cwd);
     parser.feed([row]);
-  }, signal);
+  }, signal, pace);
   const records = parser.finish().map(record => ({
     ...record, id: `desktop-audit:${record.rawId}`, provider: 'claude-desktop',
     sessionId: sessionId ?? path.basename(path.dirname(file)).replace(/^local_/, ''), cwd, dataSource: 'claude_desktop_audit'
@@ -693,7 +697,7 @@ async function readDesktopAudit(file, bytes, signal) {
 
 const ledgerNumber = value => typeof value === 'number' || string(value) ? Number(value) : NaN;
 
-async function readDesktopLedger(file, bytes, signal) {
+async function readDesktopLedger(file, bytes, signal, pace) {
   const records = [];
   const complete = await readJsonLines(file, bytes, row => {
     // Code-tab transcripts already enter through the Claude Code collector.
@@ -710,7 +714,7 @@ async function readDesktopLedger(file, bytes, signal) {
       });
       if (record) records.push({ ...record, dataSource: 'claude_desktop_ledger' });
     }
-  }, signal);
+  }, signal, pace);
   return { records, complete };
 }
 
@@ -765,7 +769,7 @@ async function desktopUsageUnit(home, env, cutoff, signal, cache) {
   for (const file of [...files].sort()) {
     const isAudit = path.basename(file) === 'audit.jsonl';
     const reader = isAudit ? readDesktopAudit : readDesktopLedger;
-    const unit = await fileUnit('claude-desktop', file, cutoff, (name, bytes) => reader(name, bytes, signal)).catch(() => null);
+    const unit = await fileUnit('claude-desktop', file, cutoff, (name, bytes, pace) => reader(name, bytes, signal, pace)).catch(() => null);
     if (unit) units.push({ ...unit, isAudit });
   }
   const present = new Set(units.map(unit => unit.key));
@@ -774,14 +778,15 @@ async function desktopUsageUnit(home, env, cutoff, signal, cache) {
   return {
     key: 'harness:claude-desktop:local',
     stamp: sha(JSON.stringify(units.map(({ key, stamp }) => [key, stamp]))),
-    async read() {
+    mtimeMs: Math.max(...units.map(unit => unit.mtimeMs)),
+    async read(pace) {
       const audit = new Map(), ledger = new Map();
       let complete = true;
       for (const unit of units) {
         signal?.throwIfAborted();
         let saved = cache.get(unit.key);
         if (!saved || saved.stamp !== unit.stamp || saved.cutoff !== cutoff) {
-          const result = await unit.read().catch(() => null);
+          const result = await unit.read(pace).catch(() => null);
           saved = { stamp: unit.stamp, cutoff, result };
           if (result?.complete) cache.set(unit.key, saved);
         }
@@ -1053,28 +1058,86 @@ async function hermesSessionMetadata(root, sessionIds) {
   finally { db?.close(); }
 }
 
+function prioritize(sources, sessions) {
+  const current = new Set();
+  for (const { provider, sessionId, transcriptPath } of sessions) {
+    const family = harnessFamily(provider);
+    for (const source of sources) {
+      if (source.provider !== family) continue;
+      // Orca normally gives us an ID only. Rollout names include a date before it.
+      const matchesId = sessionId && (source.sessionId === sessionId ||
+        source.name === sessionId || source.name?.endsWith('-' + sessionId));
+      if (matchesId || (transcriptPath && source.file === transcriptPath)) current.add(source.key);
+    }
+  }
+  sources.sort((a, b) => Number(current.has(b.key)) - Number(current.has(a.key)) || b.mtimeMs - a.mtimeMs);
+  return current;
+}
+
 export class HarnessParser {
   #desktopCache = new Map();
+  #pending;
+  #reading = new Set();
 
-  async *readSince(cutoff, { signal, roots, needsRead = () => true, progress = () => {} } = {}) {
+  async *#read(source, cutoff, signal, current, waitForHistory) {
+    this.#reading.add(source.key);
+    try {
+      const result = await source.read(readPacer(current, waitForHistory)).catch(() => null);
+      signal?.throwIfAborted();
+      if (result?.complete || result?.records?.length) {
+        const records = result.records.filter(record => record.completedAt >= cutoff);
+        yield { key: source.key, stamp: result.complete ? source.stamp : null, records, current };
+      }
+    } finally {
+      // Keep ownership through the consumer's last write, including across yields.
+      this.#reading.delete(source.key);
+    }
+  }
+
+  async *readSince(cutoff, { signal, roots, sessions = [], needsRead = () => true, progress = () => {}, waitForHistory } = {}) {
     const sources = await this.#discover(cutoff, signal, roots);
+    const current = prioritize(sources, sessions);
     const total = sources.length;
     let done = 0;
-    progress({ done, total });
-    for (const source of sources) {
-      signal?.throwIfAborted();
-      if (needsRead(source)) {
-        const result = await source.read().catch(() => null);
+    const pending = new Map(sources.map(source => [source.key, source.stamp]));
+    this.#pending = pending;
+    try {
+      progress({ done, total });
+      for (const source of sources) {
         signal?.throwIfAborted();
-        if (result?.complete || result?.records?.length) {
-          const records = result.records.filter(record => record.completedAt >= cutoff);
-          yield { key: source.key, stamp: result.complete ? source.stamp : null, records };
+        const focused = current.has(source.key);
+        const wait = focused ? undefined : waitForHistory;
+        const needed = pending.has(source.key) && !this.#reading.has(source.key) && needsRead(source);
+        // Leave the source in the queue during a pause so readActive can take it.
+        if (needed && wait) await wait();
+        if (pending.delete(source.key) && needed) {
+          signal?.throwIfAborted();
+          yield* this.#read(source, cutoff, signal, focused, wait);
         }
+        done++;
+        if (done < total && done % 20 === 0) progress({ done, total });
+        if (done % 128 === 0) await yieldToRequests();
       }
-      done++;
-      if (done < total && done % 20 === 0) progress({ done, total });
+      signal?.throwIfAborted();
+    } finally { this.#pending = undefined; }
+  }
+
+  async *readActive(cutoff, { signal, roots, sessions = [], needsRead }) {
+    const pending = this.#pending;
+    if (!pending) return;
+    // Keep the normal polling cadence during a long backfill. Only take over
+    // queued logs if they changed or the user switched to that conversation.
+    const sources = await this.#discover(cutoff, signal, roots);
+    const current = prioritize(sources, sessions);
+    for (const [index, source] of sources.entries()) {
+      if (index && index % 128 === 0) await yieldToRequests();
+      signal.throwIfAborted();
+      if (pending !== this.#pending) return;
+      if (this.#reading.has(source.key)) continue;
+      if (!current.has(source.key) && pending.get(source.key) === source.stamp) continue;
+      pending.delete(source.key);
+      if (needsRead(source)) yield* this.#read(source, cutoff, signal, true);
     }
-    signal?.throwIfAborted();
   }
 
   async #discover(cutoff, signal, extraRoots = {}) {
@@ -1093,12 +1156,12 @@ export class HarnessParser {
     const files = [], databases = [];
     const addLogs = async (provider, root, matches, depth, reader, companions = () => []) => {
       for (const file of await logFiles(root, matches, depth, signal)) {
-        const unit = await fileUnit(provider, file, cutoff, (name, bytes) => reader(name, bytes, signal), { companions: companions(file) });
+        const unit = await fileUnit(provider, file, cutoff, (name, bytes, pace) => reader(name, bytes, signal, pace), { companions: companions(file) });
         if (unit) files.push(unit);
       }
     };
     const addDb = async (provider, file, reader) => {
-      const unit = await fileUnit(provider, file, cutoff, name => readHarnessDatabase(name, db => reader(db, cutoff), signal),
+      const unit = await fileUnit(provider, file, cutoff, (name, bytes, pace) => readHarnessDatabase(name, db => reader(db, cutoff), signal, pace),
         { database: true, companions: [file + '-wal'] });
       if (unit) databases.push(unit);
     };
@@ -1126,7 +1189,7 @@ export class HarnessParser {
       addLogs('kimi', path.join(kimi, 'sessions'), (name, file) => name === 'wire.jsonl' &&
         path.basename(path.dirname(path.dirname(file))) === 'agents', 4, readKimi),
       ...ompRoots.map(directory => addLogs('omp', directory, name => name.endsWith('.jsonl'), 8,
-        (file, size, abort) => readOmp(file, size, abort, path.resolve(directory) === path.resolve(sharedSessionDir || path.join(piAgent, 'sessions'))))),
+        (file, size, abort, pace) => readOmp(file, size, abort, pace, path.resolve(directory) === path.resolve(sharedSessionDir || path.join(piAgent, 'sessions'))))),
       addLogs('copilot', copilot, (name, file) => name === 'events.jsonl' && path.dirname(path.dirname(file)) === copilot,
         1, readCopilot, file => [path.join(path.dirname(file), 'workspace.yaml')]),
       addLogs('workbuddy', workBuddy, (name, file) => {
@@ -1441,11 +1504,15 @@ async function walkRecentJsonl(root, cutoffMs, onUnavailable) {
 }
 
 
-function readPacer() {
+function readPacer(current = false, waitForHistory) {
   let spent = 0;
   return async bytes => {
+    if (waitForHistory) {
+      await yieldToRequests();
+      return waitForHistory();
+    }
     spent += bytes;
-    if (spent >= BACKFILL_BYTES) { spent %= BACKFILL_BYTES; await delay(250); }
+    if (!current && spent >= BACKFILL_BYTES) { spent %= BACKFILL_BYTES; await delay(250); }
     else await yieldToRequests();
   };
 }
@@ -1541,10 +1608,11 @@ async function fileUsageUnit(provider, file, onUnavailable, excludeOhMyPi = fals
   return {
     // A switch between mirrored files replaces the same logical unit, including its retained counts.
     key: identity(`${provider}|${path.basename(file.path)}`),
+    provider, file: file.path, name: path.basename(file.path, '.jsonl'),
     stamp,
     bytes: file.size + subagents.reduce((sum, item) => sum + item.size, 0),
-    mtimeMs: file.mtimeMs,
-    read: async () => {
+    mtimeMs: Math.max(file.mtimeMs, ...subagents.map(item => item.mtimeMs)),
+    read: async (pace = readPacer()) => {
       if (excludeOhMyPi && provider === 'pi') {
         // Pi and Oh My Pi can share a session directory. Only Oh My Pi writes a title slot before the header.
         const handle = await open(file.path, 'r');
@@ -1553,7 +1621,6 @@ async function fileUsageUnit(provider, file, onUnavailable, excludeOhMyPi = fals
         finally { await handle.close(); }
         if (json(first)?.type === 'title') return { records: [], complete: true };
       }
-      const pace = readPacer();
       const result = provider === 'codex' ? await codexFileRecords(file.path, pace)
         : await sessionFileRecords(provider, file.path, false, pace,
           provider === 'claude' ? { sessionId: path.basename(file.path, '.jsonl') } : undefined);
@@ -1574,13 +1641,13 @@ async function fileUsageUnit(provider, file, onUnavailable, excludeOhMyPi = fals
   };
 }
 
-async function readOpenCodeSession(dbPath, v2, sessionId, cwd) {
+async function readOpenCodeSession(dbPath, v2, sessionId, cwd, pace) {
   const db = openReadonlyDatabase(dbPath);
   try {
     const messageTable = v2 ? 'session_message' : 'message', orderColumn = v2 ? 'seq' : 'rowid';
     const rows = db.prepare(`SELECT id,${v2 ? 'type' : 'NULL AS type'},time_created,${projectedData()}
       FROM ${messageTable} WHERE session_id=? ORDER BY ${orderColumn} ASC`).iterate(sessionId);
-    const records = new Map(), pace = readPacer();
+    const records = new Map();
     let batch = [];
     function collect() {
       for (const record of parseOpenCodeRows(batch, v2, { limit: Infinity })) records.set(record.id, record);
@@ -1627,10 +1694,11 @@ async function openCodeUsageUnits(dbPath, cutoffMs, onUnavailable) {
         const count = Number(row.n);
         units.push({
           key: identity(`${provider}|${dbPath}|${row.id}`),
+          provider: harnessFamily(provider), sessionId: row.id,
           stamp: `${row.time_updated}:${count}`,
           bytes: count * 1024,
           mtimeMs: Number(row.time_updated) || 0,
-          read: () => readOpenCodeSession(dbPath, v2, row.id, row.directory)
+          read: (pace = readPacer()) => readOpenCodeSession(dbPath, v2, row.id, row.directory, pace)
         });
         if (units.length % 64 === 0) await yieldToRequests();
       }
@@ -1653,23 +1721,24 @@ async function antigravityUsageUnits(brainRoot, cutoffMs, onUnavailable) {
     if (!metadata?.isFile() || metadata.mtimeMs < cutoffMs) continue;
     units.push({
       key: identity(`antigravity|${transcript}`),
+      provider: 'antigravity', sessionId: entry.name,
       stamp: `${metadata.size}:${metadata.mtimeMs}:${await antigravityNativeStamp(transcript)}:v2`,
       bytes: metadata.size,
       mtimeMs: metadata.mtimeMs,
-      read: () => readAntigravityUsage(transcript, entry.name)
+      read: (pace = readPacer()) => readAntigravityUsage(transcript, entry.name, pace)
     });
   }
   return units;
 }
 
-async function readAntigravityUsage(transcript, conversationId) {
+async function readAntigravityUsage(transcript, conversationId, pace) {
   const metadata = await stat(transcript);
   if (!metadata.isFile()) throw new Error('not_a_regular_file');
   if (metadata.size > USAGE_MAX_FILE_BYTES) throw Object.assign(new Error('session_file_too_large'), { code: 'too_large' });
   const native = await readAntigravityTimings(transcript);
   const cursor = createJsonlCursor('', 'antigravity', '', { sessionId: conversationId, limit: Infinity });
   // Antigravity reads its model switches from message text, so its long strings stay whole.
-  const complete = await readSessionRows(transcript, row => cursor.add(row), readPacer(), false);
+  const complete = await readSessionRows(transcript, row => cursor.add(row), pace, false);
   const records = cursor.finish(native);
   const cwd = await antigravityWorkspace(transcript, process.platform).catch(() => null);
   return { complete, records: records.map(record => ({ ...record, sessionId: conversationId, cwd, provider: 'antigravity' })) };
@@ -1713,7 +1782,7 @@ export async function discoverUsageUnits(cutoffMs, options = {}) {
       stamp: source.stamp,
       bytes: source.bytes,
       mtimeMs: source.mtimeMs,
-      read: async () => ({ complete: true, records: await readHermesRecords(source, readPacer()) })
+      read: async (pace = readPacer()) => ({ complete: true, records: await readHermesRecords(source, pace) })
     });
   }
   return units;

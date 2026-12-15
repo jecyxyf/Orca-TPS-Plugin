@@ -190,7 +190,7 @@ export function createTpsController(orca, {
     openTargets = context.openTargets;
     const visible = current && !openTargets.some(item => targetKey(item) === targetKey(current))
       ? [current, ...openTargets] : openTargets;
-    onOpenTargets(visible);
+    onOpenTargets(visible, current);
     const keys = new Set(visible.map(targetKey));
     for (const value of channelReadAt.keys()) if (!keys.has(value)) channelReadAt.delete(value);
   }

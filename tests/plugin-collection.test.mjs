@@ -10,11 +10,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { openRemoteCollector } from '../src/collection-transport.mjs';
 import {
-  cleanupLegacyManager, createSchema, exportDatabaseDeviceBatch, mergeFromDatabaseFile, openPluginDatabase, planDeviceSync,
+  cleanupLegacyManager, createCatchUpGate, createSchema, exportDatabaseDeviceBatch, mergeFromDatabaseFile, openPluginDatabase, planDeviceSync,
   PluginDatabaseReinitialized, pluginDatabasePath, readDatabaseSyncManifest, readDeviceGuid,
   readSyncPeersConfig, refreshSyncStateConfig, replicaDatabasePath, syncFromSource, syncPeersPath, syncStatePath
 } from '../src/database.mjs';
 import { makeLeaderboardPacket } from '../src/leaderboard_stats.mjs';
+import { HarnessParser } from '../src/harness_parser.mjs';
 import { calendarFor, inStatisticsTimeZone, makePersonalPacket } from '../src/personal_stats.mjs';
 import { createPluginCollection } from '../src/plugin-collection.mjs';
 import { createRemoteOperations, replicaRevision } from '../src/remote-collector.mjs';
@@ -65,7 +66,7 @@ function launchFixture(root, extra = {}) {
   return (_route, _token, script) => spawn(process.execPath, ['--input-type=module', '-e', script], {
     windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
     env: { ...process.env, CODEX_HOME: path.join(root, '.codex'), ORCA_USER_DATA_PATH: path.join(root, '.config', 'orca'),
-      ORCA_TPS_TOKENS_ROOT: root, ...extra }
+      ORCA_TPS_TOKENS_ROOT: root, APPDATA: root, LOCALAPPDATA: root, ...extra }
   });
 }
 
@@ -88,6 +89,163 @@ async function waitFor(predicate) {
   } while (Date.now() < deadline);
   assert.fail('Timed out waiting for the plugin');
 }
+
+test('empty or old-only scans cannot replace a score, and live records upload before scan completion', async t => {
+  for (const existing of [true, false]) {
+    const root = await directory(t);
+    const record = request(250, now - 1000);
+    if (existing) seedLocalDeviceData(root, randomUUID(), [record]);
+    const packets = [], startLive = Promise.withResolvers(), finish = Promise.withResolvers();
+    const client = await makeTestCollection(root, {
+      scanEvery: 0, replicaEvery: 0, syncEnabled: false,
+      parser: { async *readSince() {
+        yield { key: 'empty', stamp: '0', records: [] };
+        yield { key: 'old', stamp: '1', records: [{ ...request(1, now - 45 * 86400000), id: 'old' }] };
+        await startLive.promise;
+        yield { key: 'session', stamp: '2', records: [record] };
+        await finish.promise;
+      } },
+      fetcher: async (url, options) => {
+        if (url.endsWith('/packets')) packets.push(JSON.parse(options.body));
+        return Response.json({ ok: true });
+      }
+    });
+    try {
+      client.setCredential({ accountId: 47, token: randomBytes(32).toString('base64url') });
+      client.start();
+      if (existing) await waitFor(() => client.lastUploaded());
+      else {
+        await waitFor(() => client.summary().windows);
+        client.upload();
+        assert.equal(packets.length, 0);
+      }
+      startLive.resolve();
+      await waitFor(() => client.lastUploaded());
+      assert.equal(packets[0].hours.reduce((sum, row) => sum + row[1], 0), 850);
+      finish.resolve();
+      await waitFor(() => client.summary().windows.past365.requests === 2);
+      assert.equal(client.summary().windows.past365.tokens, 1451);
+    } finally {
+      startLive.resolve();
+      finish.resolve();
+      await client.close();
+    }
+  }
+});
+
+test('a slow history scan yields to the focused session, new requests and a workspace switch', async t => {
+  const root = await directory(t);
+  const environment = {
+    HOME: root, USERPROFILE: root, APPDATA: root, LOCALAPPDATA: root, ORCA_USER_DATA_PATH: root,
+    CODEX_HOME: path.join(root, '.codex'), CLAUDE_CONFIG_DIR: root, HERMES_HOME: root, XDG_DATA_HOME: root
+  };
+  for (const [key, value] of Object.entries(environment)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous == null) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const target = id => ({ key: id, worktreeId: id, worktreePath: '/' + id, sessions: [{ provider: 'codex', sessionId: id }] });
+  const a = target('focus'), b = target('other');
+  const log = async (id, age) => {
+    const file = await writeCodexLog(root, { sessionId: id, cwd: '/' + id, at: now - age });
+    await utimes(file, new Date(now - age), new Date(now - age));
+    return file;
+  };
+  const file = await log('focus', 60000);
+  await log('other', 30000);
+  await log('recent', 10000);
+  const resume = Promise.withResolvers(), order = [], packets = [];
+  let waiting = false;
+  class SlowParser extends HarnessParser {
+    async *readSince(cutoff, options) {
+      const waitForHistory = async () => {
+        await options.waitForHistory();
+        if (!waiting) {
+          waiting = true;
+          await resume.promise;
+        }
+      };
+      for await (const unit of super.readSince(cutoff, { ...options, waitForHistory })) {
+        order.push(unit.records[0]?.sessionId);
+        yield unit;
+      }
+    }
+  }
+  const client = await makeTestCollection(path.join(root, 'live'), {
+    scanEvery: 0, replicaEvery: 0, syncEnabled: false, parser: new SlowParser(),
+    fetcher: async (url, options) => {
+      if (url.endsWith('/packets')) packets.push(JSON.parse(options.body));
+      return Response.json({ ok: true });
+    }
+  });
+  try {
+    client.setTargets([b, a], a);
+    client.setCredential({ accountId: 47, token: randomBytes(32).toString('base64url') });
+    client.start();
+    await waitFor(() => waiting && client.lastUploaded());
+    assert.deepEqual(order, ['focus'], 'the focused conversation bypasses the history gate');
+    assert.equal(client.summary().windows.past365.requests, 1);
+    await appendFile(file, JSON.stringify({ type: 'event_msg', timestamp: new Date(now).toISOString(),
+      payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 300, output_tokens: 600 } } }
+    }) + '\n');
+    client.tick();
+    await waitFor(() => client.summary().windows.past365.requests === 2);
+    assert.equal((await client.read(a)).session.records.length, 2);
+    client.setTargets([a, b], b);
+    await log('created', 5000);
+    client.tick();
+    await waitFor(() => client.summary().windows.past365.requests === 4);
+    assert.equal((await client.read(b)).session.records.length, 1);
+    resume.resolve();
+    await waitFor(() => client.summary().windows.past365.requests === 5);
+    assert.equal(client.summary().windows.past365.tokens, 4700);
+    assert.equal(packets.at(-1).hours.reduce((sum, row) => sum + row[1], 0), 4700);
+    assert.deepEqual(order, ['focus', 'recent'], 'the queued older copy was skipped');
+  } finally { resume.resolve(); await client.close(); }
+});
+
+test('initialization pauses after 128 records and cancellation wakes every waiting importer', async t => {
+  const db = openPluginDatabase(await directory(t), { owner: randomUUID(), timeZone: 'UTC' });
+  const stop = new AbortController();
+  const waitForHistory = createCatchUpGate(stop.signal);
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  try {
+    db.register(db.deviceGuid, process.platform);
+    const view = db.view(db.deviceGuid);
+    const records = Array.from({ length: 300 }, (_, i) => ({ ...request(150, now - i), id: String(i) }));
+    const job = view.commitSourceInBatches('large', 'end', records, now, stop.signal, {
+      waitForHistory, onFirstBatch: () => { elapsed = 1500; }
+    });
+    await delay(30);
+    assert.equal(view.details().length, 128);
+    assert.equal(view.sourceStamp('large'), undefined);
+    const other = waitForHistory();
+    stop.abort();
+    await Promise.all([job, other].map(p => assert.rejects(p, { name: 'AbortError' })));
+  } finally { stop.abort(); db.close(); }
+});
+
+test('an interrupted large log is visible between batches and resumes without duplicate usage', async t => {
+  const db = openPluginDatabase(await directory(t), { owner: randomUUID(), timeZone: 'UTC' });
+  try {
+    db.register(db.deviceGuid, process.platform);
+    const view = db.view(db.deviceGuid);
+    const records = Array.from({ length: 1000 }, (_, i) => ({ ...request(150, now - i), id: String(i) }));
+    const stop = new AbortController();
+    const job = view.commitSourceInBatches('large', 'v1', records, now, stop.signal);
+    await new Promise(resolve => setImmediate(resolve));
+    const count = view.details().length;
+    assert(count > 0 && count < records.length);
+    assert.equal(view.sourceStamp('large'), undefined);
+    stop.abort();
+    await assert.rejects(job, { name: 'AbortError' });
+    await view.commitSourceInBatches('large', 'v1', records, now, new AbortController().signal);
+    assert.equal(view.sourceStamp('large'), 'v1');
+    assert.equal(view.details().length, 1000);
+    assert.equal(view.buckets(0).reduce((total, row) => total + row.counters[0], 0), 1000);
+  } finally { db.close(); }
+});
 
 test('combined database isolates per-device counters, channel lookups, and rank packets', async t => {
   const root = await directory(t);
