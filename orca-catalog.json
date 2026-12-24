@@ -17,6 +17,99 @@
       ],
       "releases": [
         {
+          "version": "1.7.4",
+          "commit": "c76840646e5093f8c6b08745a1ac299ea1929847",
+          "contentHash": "704b6e49e69c0b54c26a14532549f616c3e3e0ac55e45fcc2d455765396d2726",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.260",
+          "name": "TPS Plugin",
+          "license": "MIT",
+          "repository": "https://github.com/jecyxyf/Orca-TPS-Plugin",
+          "homepage": "https://github.com/jecyxyf/Orca-TPS-Plugin#readme",
+          "updatedAt": "2026-12-24",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "TPS Plugin"
+            },
+            {
+              "kind": "commands",
+              "name": "Refresh TPS Data"
+            },
+            {
+              "kind": "commands",
+              "name": "Remove TPS Data from SSH Hosts"
+            },
+            {
+              "kind": "commands",
+              "name": "Remove Local TPS Data"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "workspace:read",
+            "agent:read",
+            "secrets:own",
+            "settings:own"
+          ],
+          "images": {
+            "icon": {
+              "path": "assets/1.6.3/icon.png",
+              "alt": "TPS Plugin",
+              "sha256": "1472b8516e267e29fa651aa50c600eb1f7739610463137237cbd9f147abac353",
+              "width": 128,
+              "height": 128
+            },
+            "cover": {
+              "path": "assets/1.7.4/cover.jpg",
+              "alt": "TPS Plugin v1.7.4 in Compact mode with request cards, model statistics and leaderboard notes",
+              "sha256": "7af4172ed7578faf3e5b58610976298f90d93a565293c6644c98c52eb0eff630",
+              "width": 800,
+              "height": 500
+            },
+            "screenshots": [
+              {
+                "path": "assets/1.7.4/current-data.jpg",
+                "alt": "Current Data shows five requests using 115.8 K tokens and the Reset button for the active channel",
+                "sha256": "75ebadcfb6d72bbe081ef5851eb52a302983d1e5e07599c587497b0496993e36",
+                "width": 1280,
+                "height": 800
+              },
+              {
+                "path": "assets/1.7.4/personal-stats.jpg",
+                "alt": "Personal Stats shows models sorted by token use above a collapsible 365-day activity star map",
+                "sha256": "7e44830b375306338b7b4e207a757b4bd947468f59f8657561628ada830440f4",
+                "width": 1280,
+                "height": 800
+              },
+              {
+                "path": "assets/1.7.4/leaderboard.jpg",
+                "alt": "The second usage card shows v1.7.4 beside the last upload time. Both ranked users have gradient notes with emoji.",
+                "sha256": "9fd49dc252707fb7985dd5039dde20367b0c29b4d8da8d7043f763d66afa3c8c",
+                "width": 1280,
+                "height": 800
+              }
+            ]
+          },
+          "changelog": "TPS now reads large and compressed Codex logs locally and over SSH. Background scans recover missing requests while new requests take priority. This update also improves average speed calculations and corrects Antigravity and OpenCode usage counts."
+        },
+        {
           "version": "1.7.3",
           "commit": "d1d78832f65f8e93286ef68d792dbabd809a4d66",
           "contentHash": "70cb967f0a9ef21d0a48f21e8ecf0ab127c4eda4bd0dd169d06e64f18bc3c806",
