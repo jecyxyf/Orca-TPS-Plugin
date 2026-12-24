@@ -76,7 +76,7 @@ Turn on **Rankings** to view the boards. Sign in with GitHub and confirm in your
 - **Your ranks** — The flags show your 1-day, 7-day, and 30-day positions from left to right. In the example, the account ranks 2nd, 3rd, and 1st. Each flag matches the color of its tier badge.
 - **Tiers** run from Challenger through Grandmaster, Master, Diamond, Emerald, and Platinum to Gold.
 - **Usage** — The daily board shows animated characters and a heartbeat based on uploads in the last five minutes. Switch to 7 days for daily usage curves or 30 days for a dot chart.
-- **Last upload** shows the time in your local time zone. On each usage card, the version on the right identifies the plugin used for the last successful upload. In the screenshot, the second-place user ran `v1.7.3`. The first-place user’s plugin sent no version, so that space is blank.
+- **Last upload** shows the time in your local time zone. On each usage card, the version on the right identifies the plugin used for the last successful upload. In the screenshot, the second-place user ran `v1.7.4`. The first-place user’s plugin sent no version, so that space is blank.
 - **Speed** ranks each account by its best average generation speed and shows the model, tool, and token count. The top three earn an `S` badge.
 - **Updates** — Once you sign in or enable rankings, the plugin checks for new releases. A **NEW** flag beside the version in the header means an update is available. Hover over it or focus it with Tab to see the latest version and update advice.
 
@@ -89,7 +89,7 @@ Turn on **Rankings** to view the boards. Sign in with GitHub and confirm in your
 If an administrator turns off notes, everyone’s notes are hidden.
 
 <p align="center">
-  <a href="./assets/readme/en/leaderboard.png"><img src="./assets/readme/en/leaderboard.webp" width="270" alt="The second daily usage card shows v1.7.3 beside the last upload time. Both cards have gradient notes."></a>
+  <a href="./assets/readme/en/leaderboard.png"><img src="./assets/readme/en/leaderboard.webp" width="270" alt="The second daily usage card shows v1.7.4 beside the last upload time. Both cards have gradient notes."></a>
 </p>
 
 ### 3.4 Theme Customization
@@ -154,7 +154,12 @@ Click the palette at the top right to open **Theme** and preview changes as you 
 
 ## 7. Version history
 
-### 🆕 v1.7.3
+### 🆕 v1.7.4
+
+- **Codex history** — Local and SSH collectors now read `.jsonl` and `.jsonl.zst` files larger than 256 MiB. After an upgrade, the plugin checks available logs in the background, fills gaps and skips repeated requests. New requests take priority.
+- **Usage and speed** — Updated counting rules follow CC Switch 4.0.25 more closely. TPS counts only completed Antigravity responses and avoids counting the same OpenCode request twice after migration. When timing data is complete, average speed equals total output tokens divided by total elapsed seconds.
+
+### v1.7.3
 
 - **Startup and migration** — Large databases could cause a startup timeout. The panel now shows the data already in the new database while the plugin imports older records in batches. You can keep using Orca throughout the upgrade.
 - **Leaderboard** — Usage cards show the plugin version beside **Last upload**. The timestamp uses your local time zone.
