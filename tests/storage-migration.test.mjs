@@ -12,7 +12,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   createSchema, openPluginDatabase, pluginDatabasePath, readDeviceGuid,
-  refreshSyncStateConfig, replicaDatabasePath, syncPeersPath, syncStatePath
+  refreshSyncStateConfig, replicaDatabasePath, serializedMerge, syncPeersPath, syncStatePath
 } from '../src/database.mjs';
 import { localUsageDatabasePath, storageRoots } from '../src/harnesses.mjs';
 import { openLocalUsageDb } from '../src/local-usage-db.mjs';
@@ -245,6 +245,161 @@ test('an existing live database is visible without waiting for the first log sca
     release();
     await client.close();
   }
+});
+
+test('catch-up fills the default day, week and month before older rows and counts each boundary once', async t => {
+  const f = fixture(t);
+  const at = Date.UTC(2026, 9, 8, 13);
+  const old = f.create(f.previous, []);
+  const ages = [721, 720, 169, 168, 25, 24, 0];
+  try {
+    old.view(f.deviceGuid).commitSource('ages', 'v1', ages.map(hours => ({
+      id: String(hours), provider: 'codex', completedAt: at - hours * 3600000, outputTokens: 25
+    })), at);
+  } finally { old.close(); }
+  const live = f.create(f.root, []);
+  const merge = live.mergeHistoryBatch;
+  const batches = [];
+  live.mergeHistoryBatch = (batch, generation) => {
+    if (batch.kind === 'details') batches.push(batch.rows.map(row => (at - row[2]) / 3600000));
+    return merge(batch, generation);
+  };
+  try {
+    await localStorageMigration(f.root, f).run(live, { rankingHour: at });
+    assert.deepEqual(batches, [[24, 0], [168, 25], [720, 169], [721]]);
+    assert.equal(live.view(f.deviceGuid).details().length, ages.length);
+    assert(!existsSync(pluginDatabasePath(f.previous)));
+  } finally { live.close(); }
+});
+
+test('catch-up pauses at the batch boundary without holding the merge queue or blocking a live request', async t => {
+  const f = fixture(t);
+  const ids = Array.from({ length: 400 }, (_, i) => 'old-' + i);
+  f.create(f.previous, ids).close();
+  const live = f.create(f.root, []);
+  const times = [];
+  const merge = live.mergeHistoryBatch;
+  live.mergeHistoryBatch = (batch, generation) => {
+    merge(batch, generation);
+    if (batch.kind !== 'details') return;
+    assert(batch.rows.length <= 128);
+    times.push(performance.now());
+    if (times.length === 1) {
+      // Simulate another merge using up this round, without blocking the event loop.
+      void serializedMerge(live, () => new Promise(resolve => setTimeout(resolve, 1600)));
+    }
+    if (times.length === 2) {
+      void serializedMerge(live, () => f.add(live, ['during-pause']));
+    }
+    if (times.length === 3) assert.equal(live.view(f.deviceGuid).sourceStamp('fixture'), 'during-pause');
+  };
+  try {
+    await localStorageMigration(f.root, f).run(live);
+    assert.equal(times.length, 4);
+    assert(times[1] - times[0] >= 2900, 'the next batch must wait for the next 3-second round');
+    f.check(live, [...ids, 'during-pause']);
+  } finally { live.close(); }
+});
+
+test('initialization and migration share a quiet half-round while live collection continues', async t => {
+  const f = fixture(t);
+  const at = Date.UTC(2026, 9, 8, 13);
+  const previous = f.open(f.root);
+  previous.register(f.deviceGuid, process.platform);
+  f.add(previous, ['migrated']);
+  previous.close();
+  const file = pluginDatabasePath(f.root);
+  const legacy = new DatabaseSync(file);
+  try { assert(restoreLegacyRequestStore(legacy)); }
+  finally { legacy.close(); }
+  const unit = id => ({ key: id, stamp: id, records: [{
+    id, provider: 'codex', completedAt: at, model: 'test', sessionId: id, cwd: '/test', outputTokens: 100
+  }] });
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  const client = await createPluginCollection({
+    storage: { get: async () => undefined, set: async () => {} }
+  }, {
+    root: f.root, endpoint: 'https://example.invalid', clock: () => at, scanEvery: 0, replicaEvery: 0,
+    parser: {
+      async *readSince(cutoff, { waitForHistory }) {
+        await waitForHistory();
+        elapsed = 1500; // Parsing used the first half of this round.
+        yield unit('initialized');
+      },
+      async *readActive() { yield unit('live'); }
+    }
+  });
+  const count = () => client.summary().windows?.past365.requests;
+  try {
+    client.start();
+    await new Promise(resolve => setTimeout(resolve, 250));
+    client.tick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(count(), 1);
+    assert(existsSync(file + '.migrating'));
+    elapsed = 3000;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && (existsSync(file + '.migrating') || count() !== 3)) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(count(), 3);
+    assert.equal(client.summary().windows.past365.tokens, 300);
+    assert(!existsSync(file + '.migrating'));
+  } finally { await client.close(); }
+});
+
+test('the first live request uploads immediately and committed migration batches replace it without duplicates', async t => {
+  const f = fixture(t);
+  const at = Date.UTC(2026, 9, 8, 13);
+  const old = f.open(f.root);
+  old.register(f.deviceGuid, process.platform);
+  const view = old.view(f.deviceGuid);
+  const make = (id, age) => ({ id, provider: 'codex', sessionId: 'work', cwd: '/project',
+    completedAt: at - age, model: 'test', freshInputTokens: 100, outputTokens: 400 });
+  const recent = Array.from({ length: 300 }, (_, i) => make(String(i), i + 1));
+  view.commitSource('mixed', 'v1', [make('older', 45 * 86400000), ...recent], at);
+  old.recordScan(f.deviceGuid, old.generation);
+  old.close();
+  const file = pluginDatabasePath(f.root);
+  const legacy = new DatabaseSync(file);
+  try { assert(restoreLegacyRequestStore(legacy)); }
+  finally { legacy.close(); }
+  const packets = [], resume = Promise.withResolvers();
+  const client = await createPluginCollection({
+    storage: { get: async () => undefined, set: async () => {} }
+  }, {
+    root: f.root, endpoint: 'https://example.invalid', clock: () => at, scanEvery: 0, replicaEvery: 0,
+    parser: { async *readSince() {
+      yield { key: 'live', stamp: 'new', records: [recent[0], make('live', 0)] };
+      await resume.promise;
+    } },
+    fetcher: async (url, options) => {
+      if (url.endsWith('/packets')) packets.push({
+        packet: JSON.parse(options.body), count: client.summary().windows.past365.requests,
+        migrating: existsSync(file + '.migrating')
+      });
+      return Response.json({ ok: true });
+    }
+  });
+  try {
+    client.setCredential({ accountId: 47, token: 'x'.repeat(43) });
+    client.start();
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline && (existsSync(file + '.migrating') ||
+      client.summary().windows?.past365.requests !== 302)) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(client.summary().windows.past365.requests, 302);
+    assert.equal(client.summary().windows.past365.tokens, 151000);
+    assert.equal(packets[0].migrating, true);
+    assert.equal(packets[0].count, 2);
+    assert(packets.some(({ count, migrating }) => migrating && count > 2 && count < 301));
+    assert.equal(packets.at(-1).count, 302);
+    for (const { packet, count } of packets) {
+      assert.equal(packet.deviceGuid, f.deviceGuid);
+      assert.equal(packet.hours.reduce((n, [, tokens]) => n + tokens, 0), Math.min(count, 301) * 500);
+    }
+    assert(!existsSync(file + '.migrating'));
+  } finally { resume.resolve(); await client.close(); }
 });
 
 test('an interrupted 1.7.0 copy at the live path becomes a background source, not a blocking schema conversion', async t => {

@@ -163,7 +163,7 @@ test('channel reads merge 2xx proxy rows from cc-switch.db in read-only mode wit
   assert.deepEqual(await readFile(ccDbFile), bytes);
 });
 
-test('SQLite usage reads old sessions, separates v1/v2, stays read-only and reads live WAL', sqliteTestOptions, async t => {
+test('OpenCode prefers migrated v2 tables, falls back to v1 and reads live WAL without writing', sqliteTestOptions, async t => {
   const root = await fixture(t), file = path.join(root, 'opencode.db');
   const db = new DatabaseSync(file);
   try {
@@ -183,14 +183,18 @@ test('SQLite usage reads old sessions, separates v1/v2, stays read-only and read
     insert1.run('a1', 'v1', JSON.stringify({ role: 'assistant', finish: 'stop', tokens: { output: 200, input: 10, cache: { read: 0, write: 0 } }, time: { created: 1000, streamed: 5000, completed: 8000 } }), 1000);
     const before = db.prepare('SELECT count(*) AS n FROM session_message').get().n;
     const records = await usageRecords({ opencode: [file] });
-    assert.equal(records.length, 2);
-    const v2 = records.find(record => record.provider === 'opencode2'), v1 = records.find(record => record.provider === 'opencode');
+    assert.equal(records.length, 1);
+    const [v2] = records;
+    assert.equal(v2.provider, 'opencode2');
     assert.equal(v2.tokensPerSecond, 100);
     assert.equal(v2.sessionId, 'v2');
     assert.equal(v2.cwd, '/project');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM session_message').get().n, before);
+    db.exec('DROP TABLE session_message; DROP TABLE session_v2');
+    const [v1] = await usageRecords({ opencode: [file] });
+    assert.equal(v1.provider, 'opencode');
     assert.equal(v1.tokensPerSecond, 50);
     assert.equal(v1.sessionId, 'v1');
-    assert.equal(db.prepare('SELECT count(*) AS n FROM session_message').get().n, before);
   } finally { db.close(); }
 });
 
@@ -307,7 +311,7 @@ test('channel views merge registered panes and same-folder sessions across provi
 
   // 6. Registered Antigravity session in the same channel (no workspace in its store, resolved via target.sessions)
   await writeFile(path.join(agyBrain, 'transcript.jsonl'), jsonl([
-    { step_index: 1, created_at: '2026-11-13T01:00:07Z', input_tokens: 80, output_tokens: 220, cache_read_tokens: 20 }
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-13T01:00:07Z', input_tokens: 80, output_tokens: 220, cache_read_tokens: 20 }
   ]));
 
   const records = await usageRecords({
@@ -323,7 +327,7 @@ test('channel views merge registered panes and same-folder sessions across provi
   assert.equal(channel.session.title, 'Orca-TPS-Plugin/1.5.0');
   assert.deepEqual(
     channel.session.records.map(r => `${r.provider}:${r.model ?? 'agy'}`),
-    ['antigravity:agy', 'opencode2:glm-5.3', 'codex:gpt-6.1-sol', 'claude:claude-opus-5-5', 'claude:claude-haiku-5-5'],
+    ['antigravity:agy', 'codex:gpt-6.1-sol', 'opencode2:glm-5.3', 'claude:claude-opus-5-5', 'claude:claude-haiku-5-5'],
     'all 5 channel requests appear newest-first with no mirror duplicates and no parent-repo leaks'
   );
   assert.ok(!JSON.stringify(channel).includes('SECRET_'));

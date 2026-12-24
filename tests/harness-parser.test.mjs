@@ -123,7 +123,7 @@ test('the manager reads all 16 harnesses and keeps native request IDs on upgrade
     { type: 'session', id: 'claw', cwd: project }, openClaw('claw-msg')
   ]);
   await files('.gemini/antigravity-cli/brain/1ab2468a-0000-4000-8000-00000000abcd/.system_generated/logs/transcript.jsonl', [
-    { step_index: 7, type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: iso, input_tokens: 30, output_tokens: 220 }
+    { step_index: 7, type: 'PLANNER_RESPONSE', status: 'DONE', source: 'MODEL', created_at: iso, input_tokens: 30, output_tokens: 220 }
   ]);
   await files('.copilot/session-state/copilot/workspace.yaml', `cwd: ${JSON.stringify(project)}\n`);
   await files('.copilot/session-state/copilot/events.jsonl', [

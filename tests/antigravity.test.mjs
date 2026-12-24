@@ -92,7 +92,7 @@ test('native step and generation metadata decode to request start, model ID, and
 });
 
 test('model priority is the generation display name, then the latest Model Selection, then the bare family', () => {
-  const planner = step => ({ step_index: step, type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: '2026-10-23T03:32:48Z', input_tokens: 100, cache_read_tokens: 0, output_tokens: 300 });
+  const planner = step => ({ step_index: step, type: 'PLANNER_RESPONSE', status: 'DONE', source: 'MODEL', created_at: '2026-10-23T03:32:48Z', input_tokens: 100, cache_read_tokens: 0, output_tokens: 300 });
   const selection = { step_index: 1, type: 'USER_INPUT', source: 'USER', created_at: '2026-10-23T03:32:00Z', content: 'The user changed setting `Model Selection` from None to Gemini 3.8 Flash (High). No need to comment' };
   const rows = [
     selection, planner(2), planner(3), planner(4),
@@ -131,7 +131,7 @@ test('display names become the model IDs agy uses; unknown labels are dropped', 
 
 const transcriptRows = () => [
   { step_index: 0, type: 'USER_INPUT', source: 'USER', created_at: '2026-10-23T03:32:48Z', content: 'PRIVATE-PROMPT' },
-  { step_index: 7, type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: '2026-10-23T03:32:48Z', input_tokens: 1000, cache_read_tokens: 5000, output_tokens: 280, thinking: 'PRIVATE-THINKING', tool_calls: [{ name: 'run', args: { cmd: 'PRIVATE-ARGS' } }] },
+  { step_index: 7, type: 'PLANNER_RESPONSE', status: 'DONE', source: 'MODEL', created_at: '2026-10-23T03:32:48Z', input_tokens: 1000, cache_read_tokens: 5000, output_tokens: 280, thinking: 'PRIVATE-THINKING', tool_calls: [{ name: 'run', args: { cmd: 'PRIVATE-ARGS' } }] },
   { step_index: 8, type: 'GENERIC', source: 'SYSTEM', created_at: '2026-10-23T03:33:00Z', content: 'PRIVATE-TOOL-OUTPUT' },
   { step_index: 9, type: 'CHECKPOINT', source: 'SYSTEM', created_at: '2026-10-23T03:34:00Z', input_tokens: 2000, cache_read_tokens: 0, output_tokens: 50 }
 ];
@@ -139,7 +139,7 @@ const transcriptRows = () => [
 test('without the native store, Antigravity rows keep tokens and cache counters but no speed or TTFT', () => {
   const parsed = parseJsonl(jsonl(transcriptRows()), 'antigravity', '', { sessionId: 'conv-1' });
   assert.equal(parsed.sessionId, 'conv-1');
-  assert.deepEqual(parsed.records.map(record => record.rawId).sort(), ['7', '9']);
+  assert.deepEqual(parsed.records.map(record => record.rawId).sort(), ['7']);
   const byId = Object.fromEntries(parsed.records.map(record => [record.rawId, record]));
   assert.equal(byId['7'].durationMs, null);
   assert.equal(byId['7'].tokensPerSecond, null);
@@ -164,13 +164,13 @@ test('with the native store, rows carry model, exact latency, TTFT, and session-
   assert.equal(record.model, 'gemini-3.8-flash-high');
   assert.equal(record.durationMs, 2808);
   assert.equal(record.firstTokenMs, 2804);
-  assert.equal(record.completedAt, CREATED_MS + 2808);
-  assert.equal(record.createdAtSec, CREATED_SEC);
+  assert.equal(record.completedAt, Date.parse('2026-10-23T03:32:48Z'));
+  assert.equal(record.createdAtSec, Math.floor(record.completedAt / 1000));
   assert.equal(record.dataSource, 'antigravity_session');
   assert.ok(Math.abs(record.tokensPerSecond - 280 / 2.808) < 1e-9);
   assert.equal(record.isEstimatedSpeed, true);
   // Steps without a native generation still count their tokens.
-  assert.equal(parsed.records.find(item => item.rawId === '9').durationMs, null);
+  assert.equal(parsed.records.some(item => item.rawId === '9'), false, 'checkpoints do not count as requests');
 });
 
 test('discovery joins the transcript with the native conversation store', sqliteTestOptions, async t => {
@@ -245,23 +245,23 @@ test('ignores Model Selection mentions outside USER_INPUT setting changes', () =
       content: '✔ model priority is the generation display name, then the latest Model Selection, then the bare family\n(Use `node --trace-warnings ...` to show where the warning was created)' },
     { step_index: 2, type: 'GENERIC', source: 'SYSTEM', created_at: '2026-10-23T03:32:15Z',
       content: 'changed setting `Model Selection` from X to Fake Model (Low).' },
-    { step_index: 3, type: 'CHECKPOINT', source: 'SYSTEM', created_at: '2026-10-23T03:32:20Z', input_tokens: 2000, cache_read_tokens: 50000, output_tokens: 4000 }
+    { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', source: 'MODEL', created_at: '2026-10-23T03:32:20Z', input_tokens: 2000, cache_read_tokens: 50000, output_tokens: 4000 }
   ];
   const parsed = parseJsonl(jsonl(rows), 'antigravity', '', { sessionId: 'conv-strict-selection' });
   assert.equal(parsed.records.length, 1);
   assert.equal(parsed.records[0].model, 'gemini-4-neon-xhigh');
 });
 
-test('decodes proto3-omitted generationIndex 0 and reads checkpoint models without borrowing latency', sqliteTestOptions, async t => {
+test('decodes proto3-omitted generationIndex 0 and excludes checkpoints with model metadata', sqliteTestOptions, async t => {
   const root = await fixture(t), conversation = 'c1b2c3d4-0000-4000-8000-00000000abcd';
   const logs = path.join(root, 'brain', conversation, '.system_generated', 'logs');
   await mkdir(logs, { recursive: true });
   await mkdir(path.join(root, 'conversations'));
   await writeFile(path.join(logs, 'transcript.jsonl'), jsonl([
     { step_index: 0, type: 'USER_INPUT', source: 'USER', created_at: '2026-10-23T03:32:00Z', content: 'subagent task without settings header' },
-    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: '2026-10-23T03:32:01Z', input_tokens: 7888, cache_read_tokens: 0, output_tokens: 250 },
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', source: 'MODEL', created_at: '2026-10-23T03:32:01Z', input_tokens: 7888, cache_read_tokens: 0, output_tokens: 250 },
     { step_index: 2, type: 'CHECKPOINT', source: 'SYSTEM', created_at: '2026-10-23T03:33:00Z', input_tokens: 2746, cache_read_tokens: 510691, output_tokens: 4905 },
-    { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: '2026-10-23T03:33:50Z', input_tokens: 5180, cache_read_tokens: 10575, output_tokens: 263 }
+    { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', source: 'MODEL', created_at: '2026-10-23T03:33:50Z', input_tokens: 5180, cache_read_tokens: 10575, output_tokens: 263 }
   ]));
 
   const stepMetaWithStepIndex = ({ createdSec, stepIndex, generation }) => Buffer.concat([
@@ -296,9 +296,7 @@ test('decodes proto3-omitted generationIndex 0 and reads checkpoint models witho
   assert.equal(byId['1'].model, 'claude-opus-5.5-high');
   assert.equal(byId['1'].durationMs, 3053);
   assert.equal(byId['1'].firstTokenMs, 1333);
-  assert.equal(byId['2'].model, 'gemini-4-neon-xhigh');
-  assert.equal(byId['2'].durationMs, null, 'checkpoint must not borrow adjacent generation latency');
-  assert.equal(byId['2'].firstTokenMs, null);
+  assert.equal(byId['2'], undefined);
   assert.equal(byId['3'].model, 'gemini-4-neon-xhigh');
   assert.equal(byId['3'].durationMs, 10233);
 });

@@ -7,11 +7,12 @@ import {
 import path from 'node:path';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
 import {
-  addBucket, adoptLocalPrimaryId, cleanupLegacyManager, openPluginDatabase, pluginDatabasePath,
-  readRemoteDeviceCache, replicaDatabasePath, serializedMerge, syncPeersPath, syncStatePath
+  addBucket, adoptLocalPrimaryId, CATCH_UP_BATCH_SIZE, cleanupLegacyManager, createCatchUpGate,
+  openPluginDatabase, pluginDatabasePath, readRemoteDeviceCache, replicaDatabasePath,
+  serializedMerge, syncPeersPath, syncStatePath, whenMergesIdle
 } from './database.mjs';
 import { legacyLocalUsageDatabasePath, storageRoots } from './harnesses.mjs';
-import { USAGE_COUNTER, validInstallationId } from './leaderboard_stats.mjs';
+import { HOUR_MS, RANKING_HOURS, USAGE_COUNTER, validInstallationId } from './leaderboard_stats.mjs';
 import { calendarFor } from './personal_stats.mjs';
 import { openReadonlyDatabase, openWalDatabase, sealSnapshot, snapshotDatabase } from './sqlite.mjs';
 
@@ -173,27 +174,42 @@ function checkSplitTotals(old, prefix) {
 
 // Keep at most one batch outstanding. Reading/verification never blocks Orca's event
 // loop and the reader cannot build a queue ahead of scans or interactive requests.
-async function runMigration(db, paths, { signal, log = () => {} } = {}) {
+async function runMigration(db, paths, {
+  signal, log = () => {}, rankingHour, onLocalChange, waitForHistory = createCatchUpGate(signal)
+} = {}) {
   signal?.throwIfAborted();
   const generation = db.ensureCurrent();
   const identity = { deviceGuid: db.deviceGuid, owner: db.setting('primaryId') };
   const reader = new Worker(new URL(import.meta.url), {
-    workerData: { tpsMigration: { ...paths, identity } }, execArgv: []
+    workerData: { tpsMigration: { ...paths, identity, rankingHour } }, execArgv: []
   });
   const restore = db.deferHistoryCheckpoints();
   const stop = () => { void reader.terminate(); };
   signal?.addEventListener('abort', stop, { once: true });
-  let failure;
-  reader.on('message', batch => {
-    if (signal?.aborted) return;
-    if (batch.warning) return log(batch.warning);
-    void serializedMerge(db, () => {
+  let failure, receivedDetails = false;
+  async function applyBatch(batch) {
+    // The reader waits for the acknowledgement, so at most one batch is pending.
+    // A busy merge can consume the remainder of the current round.
+    await whenMergesIdle(db);
+    await waitForHistory();
+    await serializedMerge(db, () => {
       signal?.throwIfAborted();
       db.ensureCurrent(generation);
       if (batch.kind === 'archive') db.retainArchive(batch.packet, batch.relays);
       else db.mergeHistoryBatch(batch, generation);
+      // Publish the first rows immediately and the completed local totals before
+      // acknowledging the last batch. The worker may remove the old file next.
+      if (batch.guid === db.deviceGuid && (batch.kind === 'metadata' || (!receivedDetails && batch.kind === 'details'))) {
+        if (batch.kind === 'details') receivedDetails = true;
+        onLocalChange?.();
+      }
       reader.postMessage(true);
-    }).catch(error => { failure = error; stop(); });
+    });
+  }
+  reader.on('message', batch => {
+    if (signal?.aborted) return;
+    if (batch.warning) return log(batch.warning);
+    void applyBatch(batch).catch(error => { failure = error; stop(); });
   });
   try {
     const [code] = await once(reader, 'exit');
@@ -211,9 +227,7 @@ async function sendBatch(batch) {
   await once(parentPort, 'message');
 }
 
-const BATCH_LIMIT = 128;
-
-async function streamHistory(entry) {
+async function streamHistory(entry, rankingHour) {
   const old = openReadonlyDatabase(entry.file);
   let checkpoint;
   try {
@@ -235,7 +249,8 @@ async function streamHistory(entry) {
     const compact = old.prepare("SELECT type FROM sqlite_schema WHERE name='details'").get().type === 'view';
     const table = compact ? 'request_rows' : 'details';
     const day = compact ? 'detail_day' : 'day';
-    for (const [guid, source] of Object.entries(sources)) {
+    const devices = Object.entries(sources).sort(([a], [b]) => Number(b === entry.guid) - Number(a === entry.guid));
+    for (const [guid, source] of devices) {
       if (!validInstallationId(guid)) continue;
       const metadata = {
         ...source, direct: !synced.includes(guid),
@@ -251,24 +266,37 @@ async function streamHistory(entry) {
       // Keyset reads end each SQLite statement before yielding, so a live WAL
       // checkpoint is never held back by the entire import. Committed IDs are
       // the resume point even when the previous process was killed mid-batch.
-      async function stream(kind, sql, tuple, byRowId = false) {
+      async function stream(kind, sql, tuple, byRowId = false, extra = []) {
         const query = old.prepare(sql);
         let cursor = byRowId ? 0 : range[0];
         const bounds = byRowId ? range : [range[1]];
         for (;;) {
-          const rows = query.all(cursor, ...bounds, prefix, BATCH_LIMIT);
+          const rows = query.all(cursor, ...bounds, ...extra, prefix, CATCH_UP_BATCH_SIZE);
           if (!rows.length) break;
           await send(kind, rows.map(tuple));
           cursor = rows.at(-1).cursor ?? rows.at(-1).id;
-          if (rows.length < BATCH_LIMIT) break;
+          if (rows.length < CATCH_UP_BATCH_SIZE) break;
         }
       }
       // Physical order keeps adjacent turns of the same session together. Sorting
       // random request IDs dirties most time and channel index pages on every batch.
-      await stream('details', `SELECT rowid AS cursor, id, ${day} AS day, at, record FROM main.${table} o
-        WHERE rowid>? AND +id>=? AND +id<? AND ${day} IS NOT NULL AND
+      const details = (condition = '', args = []) => stream('details',
+        `SELECT rowid AS cursor, id, ${day} AS day, at, record FROM main.${table} o
+        WHERE rowid>? AND +id>=? AND +id<? AND ${day} IS NOT NULL ${condition} AND
           NOT EXISTS (SELECT 1 FROM newer.details n WHERE n.id=(? || o.id)) ORDER BY rowid LIMIT ?`,
-        row => [prefix + row.id, row.day, row.at, row.record], true);
+        row => [prefix + row.id, row.day, row.at, row.record], true, args);
+      if (guid === entry.guid && Number.isSafeInteger(rankingHour)) {
+        // Fill the default one-day view first, then the rest of each longer
+        // window. Keep the boundaries fixed across pauses and separate batches.
+        let until;
+        for (const hours of RANKING_HOURS) {
+          const from = rankingHour - hours * HOUR_MS;
+          if (until === undefined) await details('AND +at>=?', [from]);
+          else await details('AND +at>=? AND +at<?', [from, until]);
+          until = from;
+        }
+        await details('AND +at<?', [until]);
+      } else await details();
       await stream('markers', 'SELECT id, day FROM main.seen o WHERE id>? AND id<? AND ' +
         'NOT EXISTS (SELECT 1 FROM newer.seen n WHERE n.id=(? || o.id)) ORDER BY id LIMIT ?',
         row => [prefix + row.id, row.day]);
@@ -317,7 +345,7 @@ async function streamTotals(old, entry, guid, metadata, prefix, range, send) {
       if (before === row[6] || !counts[0]) continue;
       if (before && !includesCounters(row[6], JSON.parse(before))) throw new Error('Conflicting historical totals');
       batch.push([row, before]);
-      if (batch.length === BATCH_LIMIT) { await send('totals', batch); batch = []; }
+      if (batch.length === CATCH_UP_BATCH_SIZE) { await send('totals', batch); batch = []; }
     }
   }
   if (batch.length) await send('totals', batch);
@@ -614,7 +642,7 @@ export async function prepareStorageMigration(root, {
 
   return {
     deviceGuid,
-    async apply(db) {
+    async apply(db, rankingHour) {
       if (applied) return;
       applied = true;
       if (db) {
@@ -630,7 +658,7 @@ export async function prepareStorageMigration(root, {
           if (!db) throw new Error('Local primary unavailable');
           validateIdentity(entry, db.deviceGuid, local ? db.owner : db.setting('primaryId'));
           if (local) {
-            await streamHistory(entry);
+            await streamHistory(entry, rankingHour);
           } else {
             if (entry.type === 'manager' && !db.view(entry.guid)) {
               db.importHistory(entry.guid, entry.file, process.platform, entry.daily, db.generation);
@@ -724,10 +752,10 @@ export async function prepareStorageMigration(root, {
 }
 
 if (workerData?.tpsMigration) {
-  const { root, previous, legacyCache, identity } = workerData.tpsMigration;
+  const { root, previous, legacyCache, identity, rankingHour } = workerData.tpsMigration;
   const migration = await prepareStorageMigration(root, {
     previous, legacyCache, local: true, log: warning => parentPort.postMessage({ warning })
   });
-  await migration?.apply(identity);
+  await migration?.apply(identity, rankingHour);
   migration?.finish();
 }

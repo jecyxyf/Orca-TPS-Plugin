@@ -1,15 +1,16 @@
 import { sourceMessage, sourceNotice } from './locales.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { harnessFamily } from './harnesses.mjs';
-import { countUsageRecord, emptyUsageCounters, usageCounterTokens, USAGE_COUNTER, isUsageTime } from './leaderboard_stats.mjs';
+import { addTimedOutput, averageSpeed, emptyTiming, timedOutput, countUsageRecord, emptyUsageCounters, usageCounterTokens, USAGE_COUNTER, isUsageTime } from './leaderboard_stats.mjs';
 
 export const CHANNEL_RESETS_KEY = 'tps:channel-resets';
 
 function summarizeChannel(records) {
-  const totals = emptyUsageCounters();
+  const totals = emptyUsageCounters(), timing = emptyTiming();
   let durationMs = 0, hitSum = 0, hitSamples = 0;
   for (const record of records) {
     countUsageRecord(totals, record);
+    addTimedOutput(timing, timedOutput(record));
     const { durationMs: elapsed, cacheHitRate: hit } = record;
     if (Number.isFinite(elapsed) && elapsed > 0) durationMs += elapsed;
     // A reported 0% is a measurement. A missing rate isn't.
@@ -23,7 +24,7 @@ function summarizeChannel(records) {
     requests: records.length,
     tokens: usageCounterTokens(totals),
     durationMs,
-    averageTps: samples ? totals[USAGE_COUNTER.speedSum] / samples : 0,
+    averageTps: averageSpeed(timing, samples, totals[USAGE_COUNTER.speedSum]),
     averageCacheHitRate: hitSamples ? hitSum / hitSamples : records.length ? null : 0,
     estimated: totals[USAGE_COUNTER.estimatedSpeedSamples] > 0
   };
@@ -190,7 +191,7 @@ export function createTpsController(orca, {
     openTargets = context.openTargets;
     const visible = current && !openTargets.some(item => targetKey(item) === targetKey(current))
       ? [current, ...openTargets] : openTargets;
-    onOpenTargets(visible);
+    onOpenTargets(visible, current);
     const keys = new Set(visible.map(targetKey));
     for (const value of channelReadAt.keys()) if (!keys.has(value)) channelReadAt.delete(value);
   }

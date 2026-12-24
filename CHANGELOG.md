@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.7.4] - 2026-12-24
+
+### Fixed
+
+- Local and SSH collectors now stream Codex `.jsonl` and `.jsonl.zst` logs, including files larger than 256 MiB. The upgrade checks available logs for missing requests and skips repeated events in resumed or forked sessions.
+- Updated usage and speed calculations to follow CC Switch 4.0.25 more closely. TPS counts completed Antigravity planner responses, avoids double counting migrated OpenCode requests and weights average speed by elapsed time when timing data is available.
+
+### Changed
+
+- Initial scans and database migration share time in the background. The plugin prioritizes new requests and can upload usage to the leaderboard while it catches up on older records.
+
 ## [1.7.3] - 2026-12-14
 
 ### Fixed

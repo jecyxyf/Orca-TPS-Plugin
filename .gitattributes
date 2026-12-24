@@ -6,6 +6,7 @@ assets/1.6.7/ export-ignore
 assets/1.7.0/ export-ignore
 assets/1.7.1/ export-ignore
 assets/1.7.2/ export-ignore
+assets/1.7.3/ export-ignore
 tests/ export-ignore
 server/ export-ignore
 docs/ export-ignore
