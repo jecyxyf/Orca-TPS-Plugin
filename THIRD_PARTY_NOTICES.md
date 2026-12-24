@@ -12,6 +12,7 @@ This plugin is licensed under the MIT License (see `LICENSE`).
    - Project: [farion1231/cc-switch](https://github.com/farion1231/cc-switch)
    - License: MIT License
    - Scope: Per-request latency & TTFT estimation rules, anti-noise output token thresholds (`>= 200` session-log / `>= 100` proxy), Codex `RequestTimer` boundary semantics, OpenCode `time.streamed` latency priority, Claude `parentUuid` chain traversal, and cross-source `±600s` proxy deduplication semantics reimplemented independently in clean JavaScript (`ESM`) with zero external npm dependencies.
+   - The JavaScript collectors use [CC Switch 4.0.25](https://github.com/farion1231/cc-switch/tree/v4.0.25/src-tauri/src/services) as a reference for Codex streaming, replay detection and request timestamps, Antigravity completion checks, and aggregate speed calculations.
    - Tokens Manager also references the CC Switch 4.0.39 session usage fields. See [the upstream license](./native/CC-Switch-LICENSE).
 
 3. **Language Picker Flag Images**

@@ -11,7 +11,7 @@ import {
   SYNC_TABLES, syncStateFingerprint, TOKENS_ROOT
 } from './database.mjs';
 import { prepareStorageMigration } from './storage-migration.mjs';
-import { HarnessParser, enrichChannelRecords } from './harness_parser.mjs';
+import { HarnessParser, enrichChannelRecords, usageSourceChanged } from './harness_parser.mjs';
 import { prepareDetailPruning } from './request-store.mjs';
 import { validInstallationId } from './leaderboard_stats.mjs';
 import {
@@ -396,14 +396,14 @@ export function createRemoteOperations(directory = TOKENS_ROOT, { staleStageMs =
     },
     async scan({ cutoff, roots }, emit) {
       for await (const unit of parser.readSince(cutoff, {
-        roots, needsRead: source => stamps.get(source.key) !== source.stamp,
+        roots, needsRead: source => usageSourceChanged(source, stamps.get(source.key)),
         progress: progress => emit({ progress })
       })) {
         const changes = newRecords(unit);
         for (let offset = 0; offset < changes.length; offset += 128) {
           await emit({ records: changes.slice(offset, offset + 128) });
         }
-        await emit({ unit: { key: unit.key, stamp: unit.stamp } });
+        await emit({ unit: { key: unit.key, stamp: unit.stamp, ...(unit.excluded ? { excluded: unit.excluded } : {}) } });
         if (unit.stamp !== null) stamps.set(unit.key, unit.stamp);
       }
       return {};

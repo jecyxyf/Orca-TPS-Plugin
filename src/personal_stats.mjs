@@ -1,4 +1,4 @@
-import { countUsageRecord, emptyUsageCounters, HOUR_MS, USAGE_COUNTER, usageCounterTokens } from './leaderboard_stats.mjs';
+import { addTimedOutput, averageSpeed, emptyTiming, timedOutput, countUsageRecord, emptyUsageCounters, HOUR_MS, USAGE_COUNTER, usageCounterTokens } from './leaderboard_stats.mjs';
 
 const WINDOWS = [['today', 1], ['week', 7], ['month', 30], ['year', 365]];
 const ROW_LIMIT = 30;
@@ -86,6 +86,31 @@ export function calendarFor(timeZone) {
   return calendar;
 }
 
+const timingKey = (day, at, project, provider, model) => JSON.stringify([day, at, project, provider, model]);
+
+// Rebuild this per-device index from retained details only once. Normal scans
+// apply committed changes to it, including negative entries for corrections.
+export function createTimingIndex(calendar, records) {
+  const index = new Map();
+  function update(record, direction) {
+    const sample = timedOutput(record);
+    if (!sample) return;
+    const day = calendar.day(record.completedAt);
+    for (const at of [0, calendar.hour(record.completedAt)]) {
+      const key = timingKey(day, at, record.cwd ?? record.project ?? '', record.provider, record.model ?? '');
+      const timing = index.get(key) ?? emptyTiming();
+      addTimedOutput(timing, sample, direction);
+      if (timing.samples > 0) index.set(key, timing);
+      else index.delete(key);
+    }
+  }
+  for (const record of records) update(record, 1);
+  return {
+    timeZone: calendar.timeZone, update,
+    get: row => index.get(timingKey(row.day, row.at, row.project, row.provider, row.model))
+  };
+}
+
 export function makePersonalPacket(db, publishedAt) {
   const calendar = db.calendar;
   const oldest = calendar.dayAgo(publishedAt, RETENTION_DAYS - 1);
@@ -100,8 +125,13 @@ export function makePersonalPacket(db, publishedAt) {
       maxima.set(hour, { hour, day: calendar.day(row.completedAt), tokensPerSecond: speed, estimated: !!row.isEstimatedSpeed });
     }
   }
+  const index = db.timingIndex?.(calendar);
+  const rows = kind => db.buckets(kind, oldest).map(row => {
+    const timing = index?.get(row);
+    return timing ? { ...row, timing: { ...timing } } : row;
+  });
   return { deviceGuid: db.deviceGuid, publishedAt, timeZone: calendar.timeZone,
-    days: db.buckets(0, oldest), hours: db.buckets(1, oldest), maxima: [...maxima.values()] };
+    days: rows(0), hours: rows(1), maxima: [...maxima.values()] };
 }
 
 // Hourly aggregates can only move intact when both time zones share the hour boundaries.
@@ -169,9 +199,10 @@ export function inStatisticsTimeZone(source, calendar) {
 
 function group(rows) {
   const byProvider = Object.create(null);
-  for (const { provider, model, counters } of rows) {
+  for (const { provider, model, counters, timing } of rows) {
     const byModel = byProvider[provider] ??= Object.create(null);
-    const cell = byModel[model] ??= Array(8).fill(0);
+    const cell = byModel[model] ??= emptyUsageCounters();
+    if (timing) addTimedOutput(cell.timing ??= emptyTiming(), timing);
     for (let i = 0; i < cell.length; i++) cell[i] += counters[i];
   }
   return byProvider;
@@ -291,15 +322,16 @@ export function summarizeGroups(groups) {
 function addSpeed(speeds, provider, model, cell) {
   const samples = cell[USAGE_COUNTER.speedSamples] ?? 0;
   if (!samples) return;
-  const entry = speeds.get(model) ?? { model, samples: 0, sum: 0, estimated: 0, providers: new Set() };
+  const entry = speeds.get(model) ?? { model, samples: 0, sum: 0, estimated: 0, timing: emptyTiming(), providers: new Set() };
   entry.samples += samples;
+  addTimedOutput(entry.timing, cell.timing);
   entry.sum += cell[USAGE_COUNTER.speedSum] ?? 0;
   entry.estimated += cell[USAGE_COUNTER.estimatedSpeedSamples] ?? 0;
   entry.providers.add(provider);
   speeds.set(model, entry);
 }
 
-/** Models ranked by mean per-request TPS, fastest first; models with too few samples are counted, not ranked. */
+/** Models ranked by timed output per second, fastest first; models with too few samples are counted, not ranked. */
 function rankSpeeds(speeds) {
   const ranked = [];
   let sparse = 0;
@@ -307,7 +339,7 @@ function rankSpeeds(speeds) {
     if (entry.samples < SPEED_MIN_SAMPLES) { sparse += 1; continue; }
     ranked.push({
       model: entry.model,
-      tokensPerSecond: entry.sum / entry.samples,
+      tokensPerSecond: averageSpeed(entry.timing, entry.samples, entry.sum),
       samples: entry.samples,
       // Shown with ≈ when most of the samples are session-log estimates.
       estimated: entry.estimated * 2 >= entry.samples,

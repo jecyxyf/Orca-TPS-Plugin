@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "tps-plugin",
   "name": "TPS Plugin",
-  "version": "1.7.3",
+  "version": "1.7.4",
   "description": "Track tokens and speed in an adaptive sidebar. Usage is stored in local SQLite. SSH sync (passwordless keys only) and the itps8.com leaderboard are optional.",
   "author": {
     "name": "jecyxyf",
@@ -14,25 +14,25 @@
   "homepage": "https://github.com/jecyxyf/Orca-TPS-Plugin#readme",
   "icon": "assets/1.6.3/icon.png",
   "cover": {
-    "path": "assets/1.7.3/cover.jpg",
-    "alt": "TPS Plugin v1.7.3 in Compact mode with request cards, model statistics and leaderboard notes"
+    "path": "assets/1.7.4/cover.jpg",
+    "alt": "TPS Plugin v1.7.4 in Compact mode with request cards, model statistics and leaderboard notes"
   },
   "screenshots": [
     {
-      "path": "assets/1.7.3/current-data.jpg",
+      "path": "assets/1.7.4/current-data.jpg",
       "alt": "Current Data shows five requests using 115.8 K tokens and the Reset button for the active channel",
       "caption": "Current Data · Reset a channel to measure one task",
       "theme": "dark"
     },
     {
-      "path": "assets/1.7.3/personal-stats.jpg",
+      "path": "assets/1.7.4/personal-stats.jpg",
       "alt": "Personal Stats shows models sorted by token use above a collapsible 365-day activity star map",
       "caption": "Personal Stats · Sort models by token use or speed",
       "theme": "dark"
     },
     {
-      "path": "assets/1.7.3/leaderboard.jpg",
-      "alt": "The second usage card shows v1.7.3 beside the last upload time. Both ranked users have gradient notes with emoji.",
+      "path": "assets/1.7.4/leaderboard.jpg",
+      "alt": "The second usage card shows v1.7.4 beside the last upload time. Both ranked users have gradient notes with emoji.",
       "caption": "Leaderboard · See upload times, plugin versions and notes",
       "theme": "dark"
     }

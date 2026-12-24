@@ -54,7 +54,7 @@ In this example, five requests used about **115.8 K** tokens, including input, o
 After a reset, the summary includes **up to 100 of the channel’s most recent requests**. Orca remembers the reset across restarts. Your history, other channels, Personal Stats, and Leaderboard stay intact.
 
 - **Total time** adds up individual request durations. Parallel requests count separately, so the total can exceed elapsed time.
-- **Average speed and cache hit rate** each use requests that report that metric. A 0% hit rate counts. Hover over a speed to see how it was measured or estimated.
+- **Average speed** divides eligible output tokens by total elapsed seconds. Proxy measurements exclude time to first token. Session logs use request duration as an estimate. Older summaries retain their previous average when timing details are missing. **Average cache hit rate** includes reported values of 0%.
 - **Request cards** show the tool, model, timestamp, output tokens, speed, duration, and cache hit rate. Time to first token and proxy or subagent badges appear when available. New cards light up with a border sweep and a burst of stars.
 - Click the title or star icon to open the GitHub repository.
 
@@ -76,7 +76,7 @@ Turn on **Rankings** to view the boards. Sign in with GitHub and confirm in your
 - **Your ranks** — The flags show your 1-day, 7-day, and 30-day positions from left to right. In the example, the account ranks 2nd, 3rd, and 1st. Each flag matches the color of its tier badge.
 - **Tiers** run from Challenger through Grandmaster, Master, Diamond, Emerald, and Platinum to Gold.
 - **Usage** — The daily board shows animated characters and a heartbeat based on uploads in the last five minutes. Switch to 7 days for daily usage curves or 30 days for a dot chart.
-- **Last upload** shows the time in your local time zone. On each usage card, the version on the right identifies the plugin used for the last successful upload. In the screenshot, the second-place user ran `v1.7.3`. The first-place user’s plugin sent no version, so that space is blank.
+- **Last upload** shows the time in your local time zone. On each usage card, the version on the right identifies the plugin used for the last successful upload. In the screenshot, the second-place user ran `v1.7.4`. The first-place user’s plugin sent no version, so that space is blank.
 - **Speed** ranks each account by its best average generation speed and shows the model, tool, and token count. The top three earn an `S` badge.
 - **Updates** — Once you sign in or enable rankings, the plugin checks for new releases. A **NEW** flag beside the version in the header means an update is available. Hover over it or focus it with Tab to see the latest version and update advice.
 
@@ -89,7 +89,7 @@ Turn on **Rankings** to view the boards. Sign in with GitHub and confirm in your
 If an administrator turns off notes, everyone’s notes are hidden.
 
 <p align="center">
-  <a href="./assets/readme/en/leaderboard.png"><img src="./assets/readme/en/leaderboard.webp" width="270" alt="The second daily usage card shows v1.7.3 beside the last upload time. Both cards have gradient notes."></a>
+  <a href="./assets/readme/en/leaderboard.png"><img src="./assets/readme/en/leaderboard.webp" width="270" alt="The second daily usage card shows v1.7.4 beside the last upload time. Both cards have gradient notes."></a>
 </p>
 
 ### 3.4 Theme Customization
@@ -126,6 +126,9 @@ Click the palette at the top right to open **Theme** and preview changes as you 
 - The desktop plugin scans local usage every second. By default, it stores the main database at `sync/tpslugin.db` under `~/.local/share/orca-tps-tests/otter/live/`. The same directory holds `panel-cache.sqlite`, the device ID and sync files. An explicit `ORCA_TPS_TOKENS_ROOT` still takes precedence.
 - The panel opens with the data already in the new database. You can keep using it while the plugin imports history from `~/.orca/tpsplugin/` and the earlier panel cache in small batches. No restart is needed. The plugin removes each old database after verification. If a file is busy, corrupt or inconsistent, the plugin keeps it and checks again on the next startup.
 - To return to 1.6.9–1.6.11, close Orca and run `node src/restore-legacy-database.mjs` from the current plugin directory. After it succeeds, set `ORCA_TPS_TOKENS_ROOT` to the absolute path of the data directory above before starting the older build. Requests collected since the upgrade are retained.
+- Local and SSH collectors stream Codex `.jsonl` and `.jsonl.zst` logs line by line, including files larger than 256 MiB. On upgrade, the plugin checks available logs in the background and fills gaps by request ID. The limit for a single line is 64 MiB.
+- When OpenCode has migrated to v2, TPS uses the v2 tables. Matching requests already counted in both versions are counted once.
+- Antigravity counts only `PLANNER_RESPONSE` steps with status `DONE`. The plugin subtracts previously counted checkpoints, cancellations and errors when both a matching request detail and an explicit log entry are available.
 - Before writing, the plugin checks that the local database is still at that path. If the file is missing, it creates a new database and rescans the available usage records without restarting Orca.
 - **SSH data sync** in Personal Stats is off by default. While off, the plugin makes no SSH connections and can still merge complete local replicas in `sync/replicas/`. When enabled, the first connection to each host runs the migration check. Reconnecting or toggling sync during the same plugin session does not repeat cleanup. The collector verifies files independently and checks a primary from another device in read-only mode, preserving its identity.
 - SSH collection requires passwordless keys and OpenSSH with `BatchMode=yes` and `StrictHostKeyChecking=yes`. The temporary Node.js collector removes its module files after loading them and exits when Orca closes. Every three seconds, two-way sync uses file sizes, modification times and latest timestamps in `sync/sync-state.json` and `sync/sync-peers.json` to skip unchanged databases. It fetches missing devices or time ranges and deduplicates requests by ID.
@@ -151,7 +154,12 @@ Click the palette at the top right to open **Theme** and preview changes as you 
 
 ## 7. Version history
 
-### 🆕 v1.7.3
+### 🆕 v1.7.4
+
+- **Codex history** — Local and SSH collectors now read `.jsonl` and `.jsonl.zst` files larger than 256 MiB. After an upgrade, the plugin checks available logs in the background, fills gaps and skips repeated requests. New requests take priority.
+- **Usage and speed** — Updated counting rules follow CC Switch 4.0.25 more closely. TPS counts only completed Antigravity responses and avoids counting the same OpenCode request twice after migration. When timing data is complete, average speed equals total output tokens divided by total elapsed seconds.
+
+### v1.7.3
 
 - **Startup and migration** — Large databases could cause a startup timeout. The panel now shows the data already in the new database while the plugin imports older records in batches. You can keep using Orca throughout the upgrade.
 - **Leaderboard** — Usage cards show the plugin version beside **Last upload**. The timestamp uses your local time zone.

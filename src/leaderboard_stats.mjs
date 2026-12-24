@@ -136,6 +136,30 @@ export function tokensIntervals(input, previous = TOKENS_DEFAULT_INTERVALS) {
 
 export const usageCount = value => Number.isFinite(value) && value > 0 ? value : 0;
 
+// Timing weights stay outside the eight counters shared with older devices.
+// Session estimates include the whole request. A proxy measures generation alone.
+export function timedOutput(record) {
+  if (!(record.tokensPerSecond > 0 && record.outputTokens > 0)) return null;
+  const ms = record.isEstimatedSpeed ? record.durationMs : record.generationMs;
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  return { samples: 1, output: record.outputTokens, ms };
+}
+
+export function addTimedOutput(target, sample, sign = 1) {
+  if (!sample) return;
+  target.samples += sign * sample.samples;
+  target.output += sign * sample.output;
+  target.ms += sign * sample.ms;
+}
+
+export const emptyTiming = () => ({ samples: 0, output: 0, ms: 0 });
+
+// Older summaries may have outlived their request details. Keep their previous
+// average rather than weighting only the surviving fraction of a window.
+export function averageSpeed(timing, samples, sum) {
+  return timing.samples === samples && timing.ms > 0 ? timing.output * 1000 / timing.ms : samples ? sum / samples : 0;
+}
+
 // Stored counters and device packets use these positions across releases.
 export const USAGE_COUNTER = Object.freeze({
   requests: 0, freshInput: 1, output: 2, cacheRead: 3, cacheWrite: 4,
