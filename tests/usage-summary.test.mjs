@@ -201,7 +201,7 @@ test('discovery reads Antigravity conversations with native model and cache coun
   const now = Date.now(), createdSec = Math.floor(now / 1000);
   await writeFile(path.join(logs, 'transcript.jsonl'), jsonl([
     { step_index: 0, type: 'USER_INPUT', source: 'USER', created_at: new Date(now).toISOString(), content: 'PRIVATE' },
-    { step_index: 7, type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: new Date(now).toISOString(), input_tokens: 1000, cache_read_tokens: 5000, output_tokens: 280 }
+    { step_index: 7, type: 'PLANNER_RESPONSE', status: 'DONE', source: 'MODEL', created_at: new Date(now).toISOString(), input_tokens: 1000, cache_read_tokens: 5000, output_tokens: 280 }
   ]));
 
   // Minimal protobuf encoders for Antigravity's native step and generation metadata.
@@ -381,10 +381,14 @@ test('OpenCode counts late WAL-only messages in both indexed and unindexed sessi
       INSERT INTO message VALUES ('older');`);
     const read = async () => (await discoverUsageUnits(1000, { roots: { opencode: [dbPath] }, includeDefaults: false }))
       .map(unit => unit.stamp);
-    assert.deepEqual(await read(), ['1000:0', '1000:0']);
+    assert.deepEqual(await read(), ['1000:0:cc425']);
     db.exec("INSERT INTO message VALUES ('a'); INSERT INTO session_message VALUES ('a'), ('a')");
-    assert.deepEqual(await read(), ['1000:1', '1000:2']);
+    assert.deepEqual(await read(), ['1000:2:cc425']);
     db.exec("DELETE FROM session_message; INSERT INTO message VALUES ('a')");
-    assert.deepEqual(await read(), ['1000:2', '1000:0']);
+    assert.deepEqual(await read(), ['1000:0:cc425']);
+    db.exec('DROP TABLE session_v2; DROP TABLE session_message');
+    assert.deepEqual(await read(), ['1000:2:cc425']);
+    db.exec("INSERT INTO message VALUES ('a')");
+    assert.deepEqual(await read(), ['1000:3:cc425']);
   } finally { db.close(); }
 });

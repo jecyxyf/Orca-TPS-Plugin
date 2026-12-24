@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import { lstat, open, readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -9,6 +10,8 @@ import * as zlib from 'node:zlib';
 import { defaultRoots, harnessFamily, normalizeComparePath, openCodeHarness, recentRecords, SESSION_HARNESSES } from './harnesses.mjs';
 import { openReadonlyDatabase } from './sqlite.mjs';
 
+// Changing the revision schedules a non-destructive rescan with the new counting rules.
+const USAGE_REVISION = 'cc425';
 const BACKFILL_BYTES = 16 * 1024 * 1024;
 
 const MAX_LINE = 8 * 1024 * 1024;
@@ -55,7 +58,7 @@ function makeRecord(provider, { id, sessionId, cwd, completedAt, model, input, o
   const firstTokenMs = durationMs > 0 && firstToken > 0 && firstToken < durationMs ? Math.round(firstToken) : null;
   const dataSource = `${provider}_session`;
   const { tokensPerSecond, isEstimatedSpeed } = computeSpeedMetrics({
-    outputTokens, durationMs, firstTokenMs, dataSource: firstTokenMs === null ? dataSource : 'proxy'
+    outputTokens, durationMs, firstTokenMs, dataSource
   });
   return { id, provider, sessionId: string(sessionId), cwd: string(cwd), completedAt, model: string(model) ?? 'unknown',
     freshInputTokens, outputTokens, cacheReadTokens, cacheCreationTokens,
@@ -131,7 +134,7 @@ async function fileUnit(provider, file, cutoff, read, { companions = [], databas
   const snapshot = async () => Promise.all([file, ...companions].map(metadata));
   const before = await snapshot();
   if (!before[0]?.isFile() || (!database && Number(before[0].mtimeMs) + 1000 < cutoff)) return null;
-  const stamp = before.map(version).join('|');
+  const stamp = USAGE_REVISION + ':' + before.map(version).join('|');
   return {
     key: `harness:${provider}:${sha(file)}`,
     mtimeMs: Math.max(...before.map(item => Number(item?.mtimeMs ?? 0))),
@@ -139,7 +142,7 @@ async function fileUnit(provider, file, cutoff, read, { companions = [], databas
     async read(pace) {
       const result = await read(file, Number(before[0].size), pace);
       const after = await snapshot();
-      const unchanged = stamp === after.map(version).join('|');
+      const unchanged = stamp === USAGE_REVISION + ':' + after.map(version).join('|');
       const stalePartial = unchanged && Number.isFinite(Number(before[0].mtimeMs)) &&
         Date.now() - Number(before[0].mtimeMs) >= PARTIAL_TAIL_GRACE_MS;
       return {
@@ -206,7 +209,10 @@ async function readJsonChunks(chunks, consume, { compactAt = 0, maxLine = MAX_LI
     for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, start)) {
       const row = skipping || carried + end - start > maxLine ? null
         : parse(carried ? Buffer.concat([...carry, chunk.subarray(start, end)]) : chunk.subarray(start, end));
-      if (row) consume(row, lineStart);
+      if (row) {
+        const pending = consume(row, lineStart);
+        if (pending instanceof Promise) await pending;
+      }
       carry = [];
       carried = 0;
       skipping = false;
@@ -225,7 +231,7 @@ async function readJsonChunks(chunks, consume, { compactAt = 0, maxLine = MAX_LI
   const text = Buffer.concat(carry);
   if (!text.toString('utf8').trim()) return !skipping;
   const last = parse(text);
-  if (last) consume(last, lineStart);
+  if (last) await consume(last, lineStart);
   return Boolean(last);
 }
 
@@ -1074,6 +1080,32 @@ function prioritize(sources, sessions) {
   return current;
 }
 
+// Persist the boundary with the existing scan stamp. Only the last committed batch
+// advances it, so a crash or a partial tail leaves the previous boundary intact.
+export function usageSourceChanged(source, saved) {
+  if (source.provider !== 'codex') return saved !== source.stamp;
+  source.previousStamp = saved ?? '';
+  return saved !== source.stamp && !saved?.startsWith(source.stamp + '#');
+}
+
+// Parse from the start to reconstruct timing, duplicate snapshots and cumulative
+// counters. Skip the committed prefix only when every parsed request still matches.
+// This also handles compressed logs, renamed mirrors and in-place corrections.
+function codexIncrement(records, stamp, previous) {
+  const [, countText, expected] = /#(\d+):([0-9a-f]{32})$/.exec(previous) ?? [];
+  const count = Number(countText);
+  const hash = createHash('sha256');
+  let skip = 0;
+  for (let i = 0; i < records.length; i++) {
+    hash.update(JSON.stringify(records[i]));
+    if (i + 1 === count && hash.copy().digest('hex').slice(0, 32) === expected) skip = count;
+  }
+  return {
+    records: recentRecords(records.slice(skip), Infinity),
+    stamp: stamp + '#' + records.length + ':' + hash.digest('hex').slice(0, 32)
+  };
+}
+
 export class HarnessParser {
   #desktopCache = new Map();
   #pending;
@@ -1082,11 +1114,12 @@ export class HarnessParser {
   async *#read(source, cutoff, signal, current, waitForHistory) {
     this.#reading.add(source.key);
     try {
-      const result = await source.read(readPacer(current, waitForHistory)).catch(() => null);
+      const result = await source.read(readPacer(current, waitForHistory), source.previousStamp).catch(() => null);
       signal?.throwIfAborted();
       if (result?.complete || result?.records?.length) {
         const records = result.records.filter(record => record.completedAt >= cutoff);
-        yield { key: source.key, stamp: result.complete ? source.stamp : null, records, current };
+        yield { key: source.key, stamp: result.complete ? (result.stamp ?? source.stamp) : null, records, current,
+          ...(result.excluded?.length ? { excluded: result.excluded } : {}) };
       }
     } finally {
       // Keep ownership through the consumer's last write, including across yields.
@@ -1240,7 +1273,7 @@ export async function configuredRoots(custom = {}, includeDefaults = true, onUna
   return roots;
 }
 
-const MAX_SUBAGENT_FILES = 200, MAX_HEADER_BYTES = 262_144;
+const MAX_SUBAGENT_FILES = 200;
 const ccSwitchCache = new Map(), antigravityWorkspaces = new Map();
 const skippedDirectories = new Set(['node_modules', '.git', 'subagents', 'cache', 'plugins', 'skills', 'auth', 'credentials']);
 const identity = value => createHash('sha256').update(value).digest('hex').slice(0, 24);
@@ -1483,16 +1516,17 @@ export async function enrichChannelRecords(records, sessions, ccSwitchDb = defau
 
 // ---- Usage totals: every session written in the last 30 days, read whole, once per change. ----
 
-const USAGE_MAX_FILE_BYTES = 256 * 1024 * 1024, USAGE_MAX_UNITS = 20_000, USAGE_MAX_DIRECTORIES = 5_000;
+// Session JSONL is streamed. Bound work per line and per discovery, not per conversation.
+const USAGE_MAX_UNITS = 20_000, USAGE_MAX_DIRECTORIES = 5_000;
 
 /** Every JSONL session file under a root that was written at or after cutoffMs; subagent folders are skipped. */
-async function walkRecentJsonl(root, cutoffMs, onUnavailable) {
+async function walkRecentJsonl(root, cutoffMs, onUnavailable, compressed) {
   const rootStat = await info(root, onUnavailable);
   if (!rootStat?.isDirectory()) return [];
   const found = [];
   const entries = walkLogTree(root, {
     maxDirectories: USAGE_MAX_DIRECTORIES, deduplicate: true, countCanonical: true,
-    matches: name => /\.jsonl$/i.test(name),
+    matches: name => /\.jsonl$/i.test(name) || (compressed && /\.jsonl\.zst$/i.test(name)),
     skip: name => skippedDirectories.has(name.toLowerCase()),
     onError: error => reportDiscoveryError(error, onUnavailable)
   });
@@ -1522,66 +1556,142 @@ async function readSessionRows(file, consume, pace, compact = true) {
   const { size } = await stat(file);
   if (!size) return true;
   let read = 0;
-  const complete = await readJsonChunks(fileChunks(file, size), consume, {
+  const parse = chunks => readJsonChunks(chunks, consume, {
     compactAt: compact ? COMPACT_STRING_BYTES : 0, maxLine: MAX_SESSION_LINE_BYTES,
     pace: bytes => { read += bytes; return pace(bytes); }
   });
+  if (/\.jsonl\.zst$/i.test(file)) {
+    // A single compressed frame can contain the entire conversation. Apply backpressure
+    // while decoding so neither that frame nor the uncompressed log must fit in memory.
+    let complete;
+    await pipeline(createReadStream(file, { end: size - 1 }), zlib.createZstdDecompress({ chunkSize: 256 * 1024 }),
+      async chunks => { complete = await parse(chunks); });
+    return complete;
+  }
+  const complete = await parse(fileChunks(file, size));
   if (read !== size) throw new Error('TPS usage file changed while reading');
   return complete;
 }
 
-/** Codex keeps its session id and folder in the first session_meta row. */
-async function codexHeader(file) {
-  const handle = await open(file, 'r');
-  try {
-    const size = Math.min(MAX_HEADER_BYTES, (await handle.stat()).size);
-    const buffer = Buffer.alloc(size), { bytesRead } = await handle.read(buffer, 0, size, 0);
-    for (const line of buffer.subarray(0, bytesRead).toString('utf8').split('\n').slice(0, 30)) {
-      const row = json(line), payload = row?.type === 'session_meta' ? object(row.payload) : null;
-      if (payload) {
-        const forkedFrom = shortText(payload.forked_from_id);
-        const forkedAt = forkedFrom
-          ? (millisecondTimestamp(payload.timestamp) ?? millisecondTimestamp(row.timestamp))
-          : null;
-        return {
-          sessionId: shortText(payload.id), cwd: shortText(payload.cwd),
-          forkedAt: Number.isFinite(forkedAt) ? forkedAt : null
-        };
-      }
+const rolloutSuffix = /([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.jsonl$/i;
+const parentThread = payload => shortText(payload?.forked_from_id) ??
+  shortText(payload?.source?.subagent?.thread_spawn?.parent_thread_id);
+
+function codexTimeline(selected) {
+  const paths = new Map(), pages = new Map(), cache = new Map();
+  for (const [filename, file] of selected) {
+    const match = rolloutSuffix.exec(filename);
+    const id = match?.[1] ?? filename.replace(/^rollout-/, '').slice(0, -6);
+    paths.set(id, file.path);
+    // A paginated filename ends with <thread UUID>_<physical page UUID>.
+    const thread = match && filename[match.index - 1] === '_'
+      ? rolloutSuffix.exec(filename.slice(0, match.index - 1) + '.jsonl')?.[1] : null;
+    for (const key of new Set([id, thread].filter(Boolean))) {
+      if (!pages.has(key)) pages.set(key, []);
+      pages.get(key).push(filename);
     }
-    return {};
-  } finally { await handle.close(); }
+  }
+  return {
+    paths,
+    async history(file, pace) {
+      if (cache.has(file)) return cache.get(file);
+      const signatures = [];
+      let totals = null;
+      await readSessionRows(file, row => {
+        if (row.type !== 'event_msg' || row.payload?.type !== 'token_count') return;
+        const signature = codexTokenSignature(row.payload.info);
+        if (signature) signatures.push(signature);
+        const total = parseCodexTokens(row.payload.info?.total_token_usage);
+        if (total) totals = highWater(totals, total);
+      }, pace);
+      const result = { signatures, totals };
+      cache.set(file, result);
+      trimCache(cache, 8);
+      return result;
+    },
+    async baseline(filename, thread, base, pace) {
+      for (const id of new Set([thread, base].filter(Boolean))) {
+        const previous = (pages.get(id) ?? []).filter(name => name < filename).sort().reverse();
+        for (const name of previous) {
+          const { totals } = await this.history(selected.get(name).path, pace);
+          if (totals) return totals;
+        }
+      }
+      if (base) throw new Error('Codex history base unavailable');
+      return null;
+    }
+  };
 }
 
-async function codexFileRecords(file, pace) {
+async function codexFileRecords(file, pace, fileOrder, timeline) {
   const metadata = await stat(file);
   if (!metadata.isFile()) throw new Error('not_a_regular_file');
-  if (metadata.size > USAGE_MAX_FILE_BYTES) throw Object.assign(new Error('session_file_too_large'), { code: 'too_large' });
-  let { sessionId = null, cwd = null, forkedAt = null } = await codexHeader(file);
-  let resolvedId = sessionId;
-  const fallbackId = 'file-' + sha(path.basename(file)).slice(0, 16);
-  const parser = createCodexParser(() => resolvedId, { limit: Infinity, forkedAt });
+  const filename = logicalFilename(file);
+  const physical = rolloutSuffix.exec(filename)?.[1];
+  let sessionId = null, cwd = null, parent = null, continuation = false;
+  let baseThread = null, awaitingFirstTotal = false, baseline = null;
+  const snapshots = [];
+  const parser = createCodexParser(() => physical ?? sessionId, {
+    limit: Infinity,
+    alignParent: () => !!parent || continuation,
+    initialTotals: () => baseline,
+    onSnapshot(signature, before) {
+      if (parent) snapshots.push({ signature, before });
+    }
+  });
   const complete = await readSessionRows(file, row => {
-    if (row.type === 'session_meta') {
+    if (row.type === 'session_meta' && !sessionId) {
       const payload = object(row.payload);
-      if (payload) {
-        if (!sessionId) {
-          sessionId = shortText(payload.id);
-          resolvedId = sessionId;
+      sessionId = shortText(payload?.id);
+      cwd = shortText(payload?.cwd);
+      baseThread = shortText(payload?.history_base?.thread_id);
+      continuation = !!sessionId && (baseThread === sessionId ||
+        (physical && filename.endsWith(sessionId + '_' + physical + '.jsonl') &&
+          (payload.history_mode === 'paginated' || payload.history_base || parentThread(payload))));
+      awaitingFirstTotal = continuation;
+      const candidate = !continuation && timeline.paths.get(parentThread(payload));
+      if (candidate && candidate !== file) parent = candidate;
+    }
+    // Only a cumulative-only first snapshot needs a previous page. An exact
+    // last_token_usage is already the delta, regardless of inherited counters.
+    if (awaitingFirstTotal && row.type === 'event_msg' && row.payload?.type === 'token_count') {
+      const info = row.payload.info;
+      const total = parseCodexTokens(info?.total_token_usage);
+      if (total) {
+        awaitingFirstTotal = false;
+        if (!parseCodexTokens(info.last_token_usage)) {
+          return timeline.baseline(filename, sessionId, baseThread, pace).then(previous => {
+            if (previous && total.input >= previous.input) baseline = previous;
+            parser.feed([row]);
+          });
         }
-        cwd ??= shortText(payload.cwd);
       }
     }
     parser.feed([row]);
   }, pace);
-  if (!resolvedId) resolvedId = fallbackId;
-  return { complete, records: parser.finish().map(record => ({ ...record, sessionId, cwd, provider: 'codex' })) };
+  sessionId ??= physical ?? 'file-' + sha(filename).slice(0, 16);
+  let records = parser.finish(fileOrder);
+  if (parent && snapshots.length) {
+    // A fork or spawned thread can replay an ordered subset of the parent's history,
+    // sometimes with new timestamps. Only suppress its matching initial run.
+    const { signatures: history } = await timeline.history(parent, pace);
+    let offset = 0, copied = Infinity;
+    for (const { signature, before } of snapshots) {
+      const match = history.indexOf(signature, offset);
+      if (match < 0) { copied = before; break; }
+      offset = match + 1;
+    }
+    records = records.filter(record => {
+      const suffix = record.id.slice(record.id.lastIndexOf(':') + 1);
+      return record.id.includes(':usage:') || Number(suffix) > copied;
+    });
+  }
+  return { complete, records: records.map(record => ({ ...record, sessionId, cwd, provider: 'codex' })) };
 }
 
 async function sessionFileRecords(provider, file, isSubagent, pace, fallback = {}) {
   const metadata = await stat(file);
   if (!metadata.isFile()) throw new Error('not_a_regular_file');
-  if (metadata.size > USAGE_MAX_FILE_BYTES) throw Object.assign(new Error('session_file_too_large'), { code: 'too_large' });
   const cursor = createJsonlCursor('', provider, '', { isSubagent, limit: Infinity });
   const complete = await readSessionRows(file, row => cursor.add(row), pace);
   const sessionId = cursor.sessionId ?? fallback.sessionId ?? null;
@@ -1589,7 +1699,11 @@ async function sessionFileRecords(provider, file, isSubagent, pace, fallback = {
   return { complete, sessionId, cwd, records: cursor.finish().map(record => ({ ...record, sessionId, cwd, provider })) };
 }
 
-async function fileUsageUnit(provider, file, onUnavailable, excludeOhMyPi = false) {
+function logicalFilename(file) {
+  return path.basename(file).replace(/\.zst$/i, '');
+}
+
+async function fileUsageUnit(provider, file, onUnavailable, excludeOhMyPi = false, timeline) {
   // Claude keeps subagent calls in <session>/subagents; they belong to the parent session's unit.
   let incomplete = false;
   const subagents = provider === 'claude'
@@ -1602,17 +1716,18 @@ async function fileUsageUnit(provider, file, onUnavailable, excludeOhMyPi = fals
   }
   const stamp = [
     identity(file.path), file.size, file.mtimeMs,
-    ...(provider === 'codex' ? [] : ['meta2']),
+    USAGE_REVISION,
     ...subagents.map(item => `${item.size}:${item.mtimeMs}`)
   ].join(':');
   return {
     // A switch between mirrored files replaces the same logical unit, including its retained counts.
-    key: identity(`${provider}|${path.basename(file.path)}`),
-    provider, file: file.path, name: path.basename(file.path, '.jsonl'),
+    key: identity(`${provider}|${logicalFilename(file.path)}`),
+    provider, file: file.path, name: logicalFilename(file.path).slice(0, -6),
     stamp,
     bytes: file.size + subagents.reduce((sum, item) => sum + item.size, 0),
     mtimeMs: Math.max(file.mtimeMs, ...subagents.map(item => item.mtimeMs)),
-    read: async (pace = readPacer()) => {
+    read: async (pace = readPacer(), previousStamp) => {
+      const incremental = provider === 'codex' && previousStamp !== undefined;
       if (excludeOhMyPi && provider === 'pi') {
         // Pi and Oh My Pi can share a session directory. Only Oh My Pi writes a title slot before the header.
         const handle = await open(file.path, 'r');
@@ -1621,7 +1736,7 @@ async function fileUsageUnit(provider, file, onUnavailable, excludeOhMyPi = fals
         finally { await handle.close(); }
         if (json(first)?.type === 'title') return { records: [], complete: true };
       }
-      const result = provider === 'codex' ? await codexFileRecords(file.path, pace)
+      const result = provider === 'codex' ? await codexFileRecords(file.path, pace, incremental, timeline)
         : await sessionFileRecords(provider, file.path, false, pace,
           provider === 'claude' ? { sessionId: path.basename(file.path, '.jsonl') } : undefined);
       for (const item of subagents) {
@@ -1636,12 +1751,16 @@ async function fileUsageUnit(provider, file, onUnavailable, excludeOhMyPi = fals
       }
       const newestMtime = Math.max(file.mtimeMs, ...subagents.map(item => item.mtimeMs));
       const stalePartial = unchanged && (Date.now() - newestMtime >= PARTIAL_TAIL_GRACE_MS);
-      return { records: result.records, complete: unchanged && (result.complete !== false || stalePartial) };
+      // A stalled partial line is retried on the next file change. The cursor
+      // includes only complete requests, so a later append still picks it up.
+      const complete = unchanged && (result.complete !== false || stalePartial);
+      return incremental ? { ...codexIncrement(result.records, stamp, previousStamp), complete }
+        : { records: result.records, complete };
     }
   };
 }
 
-async function readOpenCodeSession(dbPath, v2, sessionId, cwd, pace) {
+async function readOpenCodeSession(dbPath, v2, sessionId, cwd, pace, legacyDirectory) {
   const db = openReadonlyDatabase(dbPath);
   try {
     const messageTable = v2 ? 'session_message' : 'message', orderColumn = v2 ? 'seq' : 'rowid';
@@ -1660,6 +1779,15 @@ async function readOpenCodeSession(dbPath, v2, sessionId, cwd, pace) {
       await pace(512 * 1024);
     }
     collect();
+    // The old tables freeze on migration. Read them only to identify and
+    // reconstruct entries an older TPS collector already counted under v1.
+    if (v2 && legacyDirectory !== undefined) {
+      const legacy = await readOpenCodeSession(dbPath, false, sessionId, legacyDirectory, pace);
+      for (const old of legacy.records) {
+        const current = records.get(old.id);
+        if (current && current.createdAtSec === old.createdAtSec) current.openCodeV1 = old;
+      }
+    }
     const provider = openCodeHarness(v2);
     return { complete: true, records: [...records.values()].map(record => ({ ...record, sessionId, cwd, provider })) };
   } finally { db.close(); }
@@ -1674,34 +1802,39 @@ async function openCodeUsageUnits(dbPath, cutoffMs, onUnavailable) {
   try {
     db = openReadonlyDatabase(dbPath);
     const available = tables(db);
-    for (const v2 of [false, true]) {
-      const table = v2 ? 'session_v2' : 'session', messageTable = v2 ? 'session_message' : 'message';
-      if (!available.has(table) || !available.has(messageTable)) continue;
-      const sessionColumns = columns(db, table);
-      if (!sessionColumns.has('id') || !sessionColumns.has('time_updated')) continue;
-      const provider = openCodeHarness(v2);
-      const directory = sessionColumns.has('directory') ? 's.directory' : 'NULL AS directory';
-      // New messages may arrive without time_updated changing. Count them in the
-      // same query. Without an index, group once instead of scanning per session.
-      const indexed = db.prepare(`SELECT 1 FROM pragma_index_list(?) i, pragma_index_info(i.name) c
-        WHERE i.partial=0 AND c.seqno=0 AND c.name='session_id' LIMIT 1`).get(messageTable);
-      const counts = indexed
-        ? `(SELECT COUNT(*) FROM ${messageTable} m WHERE m.session_id=s.id) AS n FROM ${table} s`
-        : `coalesce(m.n, 0) AS n FROM ${table} s LEFT JOIN
-            (SELECT session_id, COUNT(*) AS n FROM ${messageTable} GROUP BY session_id) m ON m.session_id=s.id`;
-      const rows = db.prepare(`SELECT s.id, s.time_updated, ${directory}, ${counts} WHERE s.time_updated >= ?`).iterate(cutoffMs);
-      for (const row of rows) {
-        const count = Number(row.n);
-        units.push({
-          key: identity(`${provider}|${dbPath}|${row.id}`),
-          provider: harnessFamily(provider), sessionId: row.id,
-          stamp: `${row.time_updated}:${count}`,
-          bytes: count * 1024,
-          mtimeMs: Number(row.time_updated) || 0,
-          read: (pace = readPacer()) => readOpenCodeSession(dbPath, v2, row.id, row.directory, pace)
-        });
-        if (units.length % 64 === 0) await yieldToRequests();
-      }
+    const v2 = available.has('session_v2') && available.has('session_message');
+    const table = v2 ? 'session_v2' : 'session', messageTable = v2 ? 'session_message' : 'message';
+    if (!available.has(table) || !available.has(messageTable)) return units;
+    const sessionColumns = columns(db, table);
+    if (!sessionColumns.has('id') || !sessionColumns.has('time_updated')) return units;
+    const provider = openCodeHarness(v2);
+    const directory = sessionColumns.has('directory') ? 's.directory' : 'NULL AS directory';
+    // New messages may arrive without time_updated changing. Count them in the
+    // same query. Without an index, group once instead of scanning per session.
+    const indexed = db.prepare(`SELECT 1 FROM pragma_index_list(?) i, pragma_index_info(i.name) c
+      WHERE i.partial=0 AND c.seqno=0 AND c.name='session_id' LIMIT 1`).get(messageTable);
+    const counts = indexed
+      ? `(SELECT COUNT(*) FROM ${messageTable} m WHERE m.session_id=s.id) AS n FROM ${table} s`
+      : `coalesce(m.n, 0) AS n FROM ${table} s LEFT JOIN
+          (SELECT session_id, COUNT(*) AS n FROM ${messageTable} GROUP BY session_id) m ON m.session_id=s.id`;
+    const legacy = new Map();
+    if (v2 && available.has('session') && available.has('message') && columns(db, 'message').has('data')) {
+      const directory = columns(db, 'session').has('directory') ? 'directory' : 'NULL';
+      for (const row of db.prepare(`SELECT id, ${directory} AS cwd FROM session`).iterate()) legacy.set(row.id, row.cwd);
+    }
+    const rows = db.prepare(`SELECT s.id, s.time_updated, ${directory}, ${counts} WHERE s.time_updated >= ?`).iterate(cutoffMs);
+    for (const row of rows) {
+      const count = Number(row.n);
+      const previous = legacy.get(row.id);
+      units.push({
+        key: identity(`${provider}|${dbPath}|${row.id}`),
+        provider: harnessFamily(provider), sessionId: row.id,
+        stamp: `${row.time_updated}:${count}:${USAGE_REVISION}${previous === undefined ? '' : '-v2'}`,
+        bytes: count * 1024,
+        mtimeMs: Number(row.time_updated) || 0,
+        read: (pace = readPacer()) => readOpenCodeSession(dbPath, v2, row.id, row.directory, pace, previous)
+      });
+      if (units.length % 64 === 0) await yieldToRequests();
     }
   } finally { db?.close(); }
   return units;
@@ -1722,7 +1855,7 @@ async function antigravityUsageUnits(brainRoot, cutoffMs, onUnavailable) {
     units.push({
       key: identity(`antigravity|${transcript}`),
       provider: 'antigravity', sessionId: entry.name,
-      stamp: `${metadata.size}:${metadata.mtimeMs}:${await antigravityNativeStamp(transcript)}:v2`,
+      stamp: `${metadata.size}:${metadata.mtimeMs}:${await antigravityNativeStamp(transcript)}:${USAGE_REVISION}`,
       bytes: metadata.size,
       mtimeMs: metadata.mtimeMs,
       read: (pace = readPacer()) => readAntigravityUsage(transcript, entry.name, pace)
@@ -1734,14 +1867,16 @@ async function antigravityUsageUnits(brainRoot, cutoffMs, onUnavailable) {
 async function readAntigravityUsage(transcript, conversationId, pace) {
   const metadata = await stat(transcript);
   if (!metadata.isFile()) throw new Error('not_a_regular_file');
-  if (metadata.size > USAGE_MAX_FILE_BYTES) throw Object.assign(new Error('session_file_too_large'), { code: 'too_large' });
   const native = await readAntigravityTimings(transcript);
-  const cursor = createJsonlCursor('', 'antigravity', '', { sessionId: conversationId, limit: Infinity });
+  const excluded = new Set();
+  const cursor = createJsonlCursor('', 'antigravity', '', { sessionId: conversationId, limit: Infinity, excluded });
   // Antigravity reads its model switches from message text, so its long strings stay whole.
   const complete = await readSessionRows(transcript, row => cursor.add(row), pace, false);
   const records = cursor.finish(native);
   const cwd = await antigravityWorkspace(transcript, process.platform).catch(() => null);
-  return { complete, records: records.map(record => ({ ...record, sessionId: conversationId, cwd, provider: 'antigravity' })) };
+  // Only explicit non-billable steps in a complete file can correct an earlier import.
+  return { complete, records: records.map(record => ({ ...record, sessionId: conversationId, cwd, provider: 'antigravity' })),
+    excluded: complete ? [...excluded].map(step => ({ sessionId: conversationId, step })) : [] };
 }
 
 /** Descriptors for the usage index: Codex, Claude and Pi session files, OpenCode sessions, and Antigravity conversations. */
@@ -1756,16 +1891,21 @@ export async function discoverUsageUnits(cutoffMs, options = {}) {
     if (!enabled(provider)) continue;
     const selected = new Map();
     for (const root of (roots[provider] ?? []).slice(0, 100)) {
-      for (const file of await walkRecentJsonl(root, cutoffMs, onUnavailable)) {
-        const filename = path.basename(file.path), previous = selected.get(filename);
+      for (const file of await walkRecentJsonl(root, cutoffMs, onUnavailable, provider === 'codex')) {
+        const filename = logicalFilename(file.path), previous = selected.get(filename);
         if (!previous && units.length + selected.size >= USAGE_MAX_UNITS) continue;
-        if (!previous || file.size > previous.size || (file.size === previous.size && file.mtimeMs > previous.mtimeMs)) {
+        // The two representations have incomparable sizes. Prefer the newer one, then plain JSONL.
+        const compressed = /\.zst$/i.test(file.path);
+        if (!previous || (compressed !== /\.zst$/i.test(previous.path)
+          ? file.mtimeMs > previous.mtimeMs || (file.mtimeMs === previous.mtimeMs && !compressed)
+          : file.size > previous.size || (file.size === previous.size && file.mtimeMs > previous.mtimeMs))) {
           selected.set(filename, file);
         }
       }
     }
+    const timeline = provider === 'codex' ? codexTimeline(selected) : null;
     for (const file of selected.values()) {
-      const unit = await fileUsageUnit(provider, file, onUnavailable, options.excludeOhMyPi);
+      const unit = await fileUsageUnit(provider, file, onUnavailable, options.excludeOhMyPi, timeline);
       if (unit) units.push(unit);
     }
   }
@@ -1926,6 +2066,16 @@ function parseCodexTokens(value) {
   };
 }
 
+function highWater(previous, current) {
+  if (!previous) return current;
+  return {
+    input: Math.max(previous.input, current.input),
+    cachedInput: Math.max(previous.cachedInput, current.cachedInput),
+    cacheWriteInput: Math.max(previous.cacheWriteInput, current.cacheWriteInput),
+    output: Math.max(previous.output, current.output)
+  };
+}
+
 function codexTokenSignature(info) {
   const total = object(info?.total_token_usage), last = object(info?.last_token_usage);
   if (!parseCodexTokens(total) && !parseCodexTokens(last)) return null;
@@ -1941,7 +2091,8 @@ function codexTokenSignature(info) {
 
 /** Incremental Codex parser: feed row batches in order, then finish. Same results as one call with all rows.
  *  `sessionId` may be a getter: the cursor can learn the id from a session_meta row that arrives after this parser is built. */
-export function createCodexParser(sessionId, { truncated = false, limit = 100, forkedAt: initialForkedAt = null } = {}) {
+export function createCodexParser(sessionId, { truncated = false, limit = 100, forkedAt: initialForkedAt = null,
+  alignParent, onSnapshot, initialTotals } = {}) {
   const sessionIdOf = typeof sessionId === 'function' ? sessionId : () => sessionId;
   const idPrefix = current => `codex_session:${current || 'session'}:`;
   let results = [];
@@ -2000,9 +2151,9 @@ export function createCodexParser(sessionId, { truncated = false, limit = 100, f
     if (row.type === 'session_meta') {
       if (!seenSessionMeta) {
         seenSessionMeta = true;
-        if (forkedAt === null && shortText(payload?.forked_from_id)) {
-          const ts = millisecondTimestamp(payload.timestamp) ?? at;
-          if (Number.isFinite(ts)) forkedAt = ts;
+        if (forkedAt === null && parentThread(payload) && !alignParent?.()) {
+          const ts = millisecondTimestamp(payload.timestamp);
+          forkedAt = Number.isFinite(ts) ? ts : at;
         }
       }
       continue;
@@ -2122,67 +2273,33 @@ export function createCodexParser(sessionId, { truncated = false, limit = 100, f
       }
     }
 
+    onSnapshot?.(signature, eventIndex);
     if (isDuplicate) continue;
+    const previous = totalHighWater ?? initialTotals?.();
+    if (total) totalHighWater = highWater(previous, total);
 
-    // Older/custom forked rollouts can replay pre-fork parent token_count rows; seed high-water without double-counting.
-    if (forkedAt !== null && at !== null && at < forkedAt - 1000) {
-      if (total !== null) {
-        totalHighWater = totalHighWater ? {
-          input: Math.max(totalHighWater.input, total.input),
-          cachedInput: Math.max(totalHighWater.cachedInput, total.cachedInput),
-          cacheWriteInput: Math.max(totalHighWater.cacheWriteInput, total.cacheWriteInput),
-          output: Math.max(totalHighWater.output, total.output)
-        } : { ...total };
-      }
+    // Without a parent file, a pre-fork timestamp can still establish the
+    // inherited counters. A truncated tail likewise lacks its starting total.
+    if ((forkedAt !== null && at !== null && at < forkedAt - 1000) || (truncated && !previous && !last)) {
       resetInFlight(at);
-      lastTokenCountMs = at;
+      if (at !== null) lastTokenCountMs = at;
       continue;
     }
 
-    let delta = null;
-    if (last !== null) {
-      delta = { ...last };
-      if (total !== null) {
-        if (!totalHighWater || (total.output < totalHighWater.output && total.output === last.output && total.input === last.input)) {
-          totalHighWater = { ...total };
-        } else {
-          totalHighWater = {
-            input: Math.max(totalHighWater.input, total.input),
-            cachedInput: Math.max(totalHighWater.cachedInput, total.cachedInput),
-            cacheWriteInput: Math.max(totalHighWater.cacheWriteInput, total.cacheWriteInput),
-            output: Math.max(totalHighWater.output, total.output)
-          };
-        }
-      }
-    } else if (total !== null) {
-      if (truncated && !totalHighWater) {
-        totalHighWater = { ...total };
-        resetInFlight(at);
-        if (at !== null) lastTokenCountMs = at;
-        continue;
-      }
-      const base = totalHighWater ?? { input: 0, cachedInput: 0, cacheWriteInput: 0, output: 0 };
-      delta = {
-        input: Math.max(0, total.input - base.input),
-        cachedInput: Math.max(0, total.cachedInput - base.cachedInput),
-        cacheWriteInput: Math.max(0, total.cacheWriteInput - base.cacheWriteInput),
-        output: Math.max(0, total.output - base.output)
-      };
-      totalHighWater = {
-        input: Math.max(base.input, total.input),
-        cachedInput: Math.max(base.cachedInput, total.cachedInput),
-        cacheWriteInput: Math.max(base.cacheWriteInput, total.cacheWriteInput),
-        output: Math.max(base.output, total.output)
-      };
-    }
-    if (!delta) continue;
+    const delta = last ?? {
+      input: Math.max(0, total.input - (previous?.input ?? 0)),
+      cachedInput: Math.max(0, total.cachedInput - (previous?.cachedInput ?? 0)),
+      cacheWriteInput: Math.max(0, total.cacheWriteInput - (previous?.cacheWriteInput ?? 0)),
+      output: Math.max(0, total.output - (previous?.output ?? 0))
+    };
 
     const cachedInput = Math.min(delta.cachedInput, delta.input);
     const cacheWriteInput = Math.min(delta.cacheWriteInput, delta.input - cachedInput);
     if (delta.input === 0 && cachedInput === 0 && delta.output === 0) continue;
 
     const timing = finishRequest(at, last);
-    const completedAt = timing.endMs ?? at;
+    // The token_count event assigns the reporting day. Timing can end before a tool flush.
+    const completedAt = at ?? timing.endMs;
     if (completedAt === null) continue;
     eventIndex += 1;
     results.push(buildRecord({
@@ -2203,7 +2320,7 @@ export function createCodexParser(sessionId, { truncated = false, limit = 100, f
   };
   return {
     feed,
-    finish() {
+    finish(fileOrder = false) {
       // IDs are minted per batch, so a session_meta row that arrived later applies to every record minted without it.
       const current = sessionIdOf();
       if (current) {
@@ -2211,7 +2328,7 @@ export function createCodexParser(sessionId, { truncated = false, limit = 100, f
           if (record?.id.startsWith(idPrefix(null))) record.id = idPrefix(current) + record.id.slice(idPrefix(null).length);
         }
       }
-      return recentRecords(results, limit);
+      return fileOrder ? results.filter(Boolean) : recentRecords(results, limit);
     }
   };
 }
@@ -2316,8 +2433,7 @@ export function createClaudeParser({ isSubagent = false, limit = 100 } = {}) {
     return buildRecord({
       id: `session:${msgId}`,
       rawId: msgId,
-      completedAt: endMs,
-      createdAtSec: Number.isFinite(msg.timestampMs) ? Math.floor(msg.timestampMs / 1000) : Math.floor(endMs / 1000),
+      completedAt: Number.isFinite(msg.timestampMs) ? msg.timestampMs : endMs,
       dataSource: 'session_log',
       inputTokens: msg.inputTokens,
       cacheReadTokens: msg.cacheReadTokens,
@@ -2636,34 +2752,44 @@ export function antigravityNativeTimings(steps, generations) {
  * duration only comes from the native store. Without that store a row keeps its token and cache counters only.
  * Message bodies (content, thinking, tool arguments) are never read.
  */
-function createAntigravityParser({ limit = 100 } = {}) {
-  const steps = [];
-  let selectedModel = null;
+function createAntigravityParser({ limit = 100, excluded } = {}) {
+  const steps = new Map();
+  const selections = new Map();
 
   function addRow(row) {
-    if (row.type === 'USER_INPUT' && typeof row.content === 'string' && row.content.includes('Model Selection')) {
-      selectedModel = modelSelectionFrom(row.content) ?? selectedModel;
-    }
     const stepIndex = count(row.step_index);
+    if (stepIndex === null) return;
+    if (row.type === 'USER_INPUT' && typeof row.content === 'string' && row.content.includes('Model Selection')) {
+      const selection = modelSelectionFrom(row.content);
+      if (selection) selections.set(stepIndex, selection);
+    }
     const inputTokens = count(row.input_tokens), outputTokens = count(row.output_tokens), cacheReadTokens = count(row.cache_read_tokens);
-    if (stepIndex === null || (inputTokens === null && outputTokens === null && cacheReadTokens === null)) return;
-    steps.push([stepIndex, { inputTokens, outputTokens, cacheReadTokens, selectedModel, createdAt: millisecondTimestamp(row.created_at) }]);
+    const cacheWriteTokens = count(row.cache_write_tokens);
+    if (!(inputTokens || outputTokens || cacheReadTokens || cacheWriteTokens)) return;
+    if (row.type !== 'PLANNER_RESPONSE' || row.status !== 'DONE') {
+      if (!steps.has(stepIndex) && (row.type === 'CHECKPOINT' || row.status === 'ERROR' || row.status === 'CANCELED')) {
+        excluded?.add(stepIndex);
+      }
+      return;
+    }
+    excluded?.delete(stepIndex);
+    steps.set(stepIndex, { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
+      model: antigravityModelId(row.model), createdAt: millisecondTimestamp(row.created_at) });
   }
 
-  function buildStep(stepIndex, step, native) {
+  function buildStep(stepIndex, step, native, selectedModel) {
     const timing = native.get(stepIndex) ?? null;
     // Model priority: the generation's own display name, then the latest selection, then the bare family name.
-    const model = timing?.model ?? step.selectedModel ?? timing?.baseModel ?? null;
+    const model = step.model ?? timing?.model ?? selectedModel ?? timing?.baseModel ?? null;
     const hasLatency = timing?.latencyMs != null;
     return buildRecord({
       id: `antigravity_session:${stepIndex}`,
       rawId: String(stepIndex),
-      completedAt: hasLatency ? timing.createdMs + timing.latencyMs : step.createdAt,
-      ...(timing ? { createdAtSec: Math.floor(timing.createdMs / 1000) } : {}),
+      completedAt: Number.isFinite(step.createdAt) ? step.createdAt : timing?.createdMs,
       dataSource: 'antigravity_session',
       inputTokens: step.inputTokens ?? 0,
       cacheReadTokens: step.cacheReadTokens ?? 0,
-      cacheCreationTokens: 0,
+      cacheCreationTokens: step.cacheWriteTokens ?? 0,
       cacheInclusive: false,
       outputTokens: step.outputTokens ?? 0,
       durationMs: hasLatency ? timing.latencyMs : null,
@@ -2674,7 +2800,13 @@ function createAntigravityParser({ limit = 100 } = {}) {
   return {
     feed(rows) { for (const row of rows) addRow(row); },
     finish(native = new Map()) {
-      return recentRecords(steps.map(([id, step]) => buildStep(id, step, native)), limit);
+      const order = (a, b) => a[0] - b[0];
+      const changes = [...selections].sort(order);
+      let current = null, index = 0;
+      return recentRecords([...steps].sort(order).map(([id, step]) => {
+        while (index < changes.length && changes[index][0] <= id) current = changes[index++][1];
+        return buildStep(id, step, native, current);
+      }), limit);
     }
   };
 }
@@ -2781,8 +2913,7 @@ export function parseOpenCodeRows(rows, v2 = false, { limit = 100 } = {}) {
 
     const modelObject = object(data.model);
     const model = shortText(data.modelID) ?? shortText(data.modelId) ?? shortText(data.model) ?? shortText(modelObject?.id) ?? shortText(modelObject?.modelID);
-    const completedAt = Number.isFinite(completedMs) && completedMs > 0 ? completedMs
-      : Number.isFinite(endMs) && endMs > 0 ? endMs : millisecondTimestamp(row.time_created);
+    const completedAt = Number.isFinite(createdMs) && createdMs > 0 ? createdMs : completedMs;
     if (!Number.isFinite(completedAt)) continue;
 
     const entry = buildRecord({

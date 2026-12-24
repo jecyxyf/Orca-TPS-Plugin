@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setImmediate as yieldToLoop, setTimeout as delay } from 'node:timers/promises';
 import { HOUR_MS, USAGE_COUNTER, countUsageRecord, emptyUsageCounters, requestTokens, usageCounterTokens, validInstallationId } from './leaderboard_stats.mjs';
-import { calendarFor, RETENTION_DAYS } from './personal_stats.mjs';
+import { computeSpeedMetrics } from './harness_parser.mjs';
+import { calendarFor, createTimingIndex, RETENTION_DAYS } from './personal_stats.mjs';
 import { harnessFamily as channelProvider, normalizeComparePath, storageRoots } from './harnesses.mjs';
 import { checkpointWithoutWaiting, openReadonlyDatabase, openWalDatabase, withTransaction } from './sqlite.mjs';
 import { createRequestStore, prepareRequestWriter, prepareRequestPruning, startPruneReader } from './request-store.mjs';
@@ -453,7 +454,7 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
           ensureCurrent(openedAt);
           return view.commitSource(...args);
         },
-        async commitSourceInBatches(key, stamp, records, at, signal, { onFirstBatch, waitForHistory } = {}) {
+        async commitSourceInBatches(key, stamp, records, at, signal, { onFirstBatch, waitForHistory, excluded = [] } = {}) {
           // Only the final transaction advances the cursor. Replaying after
           // cancellation is safe because each request and its totals commit together.
           let changed = false;
@@ -461,9 +462,10 @@ export function openPluginDatabase(root, { owner, deviceGuid, timeZone, now = Da
             if (waitForHistory) await waitForHistory();
             signal.throwIfAborted();
             ensureCurrent(openedAt);
-            const last = offset + CATCH_UP_BATCH_SIZE >= records.length;
+            const last = offset + CATCH_UP_BATCH_SIZE >= Math.max(records.length, excluded.length);
             const batch = offset === 0 && last ? records : records.slice(offset, offset + CATCH_UP_BATCH_SIZE);
-            if (view.commitSource(key, last ? stamp : null, batch, at)) changed = true;
+            const corrections = excluded.slice(offset, offset + CATCH_UP_BATCH_SIZE);
+            if (view.commitSource(key, last ? stamp : null, batch, at, corrections)) changed = true;
             if (last) return changed;
             if (offset === 0 && changed) onFirstBatch?.();
             await yieldToLoop();
@@ -545,6 +547,10 @@ const usageQueries = {
     ON CONFLICT(id) DO UPDATE SET seen_day=excluded.seen_day WHERE seen_day IS NOT excluded.seen_day`,
   detail: 'SELECT record FROM details WHERE id = ?',
   request: 'SELECT seen_day AS day, record FROM request_rows WHERE id=?',
+  removeDetail: 'DELETE FROM details WHERE id=?',
+  openCodeDetails: 'SELECT record FROM request_rows WHERE detail_day=? AND id>=? AND id<?',
+  openCodeBuckets: `SELECT kind, at, project, provider, model, counters FROM buckets
+    WHERE kind IN (0,1) AND day=? AND project>=? AND project<? AND provider IN ('opencode','opencode2')`,
   requestState: 'SELECT seen_day AS day, detail_day IS NOT NULL AS present FROM request_rows WHERE id=?',
   channelByCwd: `SELECT id, channel_at AS at, record FROM request_rows
     WHERE cwd_id = (SELECT key_id FROM channel_keys WHERE value=?) AND detail_day IS NOT NULL
@@ -767,7 +773,37 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
     change.detail_channels.push([id, cwd, session, at]);
   }
 
-  function commitSource(source, stamp, records, at = now(), prefix = '', sourceCalendar = calendar, platform) {
+  // Older OpenCode totals used completion time. When an import restores
+  // pruned rows, their original hour can differ from the new start time.
+  // Only rebuild hours for a group whose whole day is accounted for.
+  function alignOpenCodeHours(day, prefix, sourceCalendar, deltas) {
+    const expected = new Map(), stored = new Map();
+    const start = prefix + '["opencode';
+    for (const { record } of m.openCodeDetails.iterate(day, start, start + '\uffff')) {
+      const row = JSON.parse(record);
+      if (row.provider === 'opencode' || row.provider === 'opencode2') addBucket(expected, sourceCalendar, row, 1, prefix);
+    }
+    for (const row of m.openCodeBuckets.iterate(day, prefix, prefix + '\uffff')) {
+      const dims = [row.kind, day, row.at, row.project, row.provider, row.model];
+      stored.set(JSON.stringify(dims), { dimensions: dims, counters: JSON.parse(row.counters) });
+    }
+    const zero = emptyUsageCounters();
+    for (const key of new Set([...stored.keys(), ...expected.keys(), ...deltas.keys()])) {
+      const { dimensions } = stored.get(key) ?? expected.get(key) ?? deltas.get(key);
+      const [kind, date, , project, provider, model] = dimensions;
+      if (!kind || date !== day || (provider !== 'opencode' && provider !== 'opencode2')) continue;
+      const daily = JSON.stringify([0, day, 0, project, provider, model]);
+      const before = stored.get(daily)?.counters ?? zero, pending = deltas.get(daily)?.counters ?? zero;
+      const complete = expected.get(daily)?.counters ?? zero;
+      if (complete.slice(0, 5).some((value, i) => before[i] + pending[i] !== value)) continue;
+      const prior = stored.get(key)?.counters ?? zero, target = expected.get(key)?.counters ?? zero;
+      const counters = target.map((value, i) => value - prior[i]);
+      if (counters.some(value => Math.abs(value) > 1e-7)) deltas.set(key, { dimensions, counters });
+      else deltas.delete(key);
+    }
+  }
+
+  function commitSource(source, stamp, records, at = now(), prefix = '', sourceCalendar = calendar, platform, excluded = [], timingChanges) {
     const firstDay = sourceCalendar.dayAgo(at, RETENTION_DAYS - 1);
     const today = sourceCalendar.day(at);
     let dataChanged = false;
@@ -775,14 +811,60 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
       const buckets = new Map();
       let changed = false;
       let maxCompletedAt = 0;
+      const migratedDays = new Set();
+      // Preserve a non-counting alias so a stale replica cannot resurrect a
+      // rejected step or the frozen v1 copy of a migrated OpenCode request.
+      function retract(id, provider, sessionId, fallback) {
+        const prior = m.request.get(id);
+        if (!prior?.day || prior.day.endsWith('~')) return;
+        const original = prior.record ? JSON.parse(prior.record) : fallback;
+        if (original?.provider !== provider || original.sessionId !== sessionId) return;
+        if (!prior.record) {
+          // For pruned details the frozen v1 row is the only possible evidence.
+          // Check both corresponding aggregates before subtracting any counters.
+          if (!validTime(original.completedAt) || sourceCalendar.day(original.completedAt) !== prior.day) return;
+          const deduction = new Map();
+          addBucket(deduction, sourceCalendar, original, 1, prefix);
+          for (const [key, { dimensions, counters }] of deduction) {
+            const stored = m.bucket.get(...dimensions);
+            if (!stored) return;
+            const existing = JSON.parse(stored.counters), pending = buckets.get(key)?.counters;
+            if (counters.some((value, i) => existing[i] + (pending?.[i] ?? 0) + 1e-7 < value)) return;
+          }
+        }
+        addBucket(buckets, sourceCalendar, original, -1, prefix);
+        if (prior.record) {
+          timingChanges?.push([original, -1]);
+          m.removeDetail.run(id);
+          change.deleteDetails.push(id);
+        }
+        if (fallback) migratedDays.add(prior.day);
+        m.remember.run(id, prior.day + '~');
+        change.seen.push([id, prior.day + '~']);
+        changed = dataChanged = true;
+      }
+      for (const { sessionId, step } of excluded) {
+        if (!sessionId || typeof sessionId !== 'string' || !Number.isSafeInteger(step) || step < 0) continue;
+        const id = prefix + JSON.stringify(['antigravity', sessionId, 'antigravity_session:' + step]);
+        retract(id, 'antigravity', sessionId);
+      }
       for (const sourceRecord of records) {
         let record = sourceRecord;
         if (!record || !validTime(record.completedAt) || typeof record.id !== 'string' || !record.id ||
             typeof record.provider !== 'string' || !record.provider) continue;
         const day = sourceCalendar.day(record.completedAt);
         if (day < firstDay || day > today) continue;
+        if (record.provider === 'opencode2' && record.openCodeV1) {
+          const { openCodeV1: old, ...current } = record;
+          if (old.id === current.id && old.sessionId === current.sessionId && old.createdAtSec === current.createdAtSec) {
+            retract(prefix + JSON.stringify(['opencode', old.id]), 'opencode', current.sessionId, old);
+          }
+          record = current;
+        }
         let id = prefix + JSON.stringify([record.provider, ...(record.provider === 'antigravity' ? [record.sessionId ?? ''] : []), record.id]);
         let previous = m.request.get(id);
+        // A later DONE update may legitimately replace an earlier rejected step.
+        if (record.provider === 'antigravity' && previous?.day?.endsWith('~')) previous = undefined;
         if (typeof record.alternateId === 'string' && record.alternateId && record.alternateId !== record.id) {
           const { alternateId, ...details } = record;
           const alternateKey = prefix + JSON.stringify([record.provider, ...(record.provider === 'antigravity' ? [record.sessionId ?? ''] : []), alternateId]);
@@ -803,26 +885,42 @@ function initializeDatabase(main, guid, timeZone, now, owner, revisionFloor, min
             dataChanged = true;
           }
         }
-        const body = JSON.stringify(record);
+        let body = JSON.stringify(record);
         if (previous?.record === body) continue;
         const priorRecord = previous?.record != null ? JSON.parse(previous.record) : null;
+        if (record.provider === 'antigravity' && priorRecord) {
+          // A temporarily unavailable native store must not erase known timings or a known model.
+          if (!record.model && priorRecord.model) record = { ...record, model: priorRecord.model };
+          if (!record.durationMs && priorRecord.durationMs) {
+            record = { ...record, durationMs: priorRecord.durationMs, firstTokenMs: priorRecord.firstTokenMs };
+            Object.assign(record, computeSpeedMetrics(record));
+          }
+          body = JSON.stringify(record);
+          if (previous.record === body) continue;
+        }
         if (record.dataSource === 'claude_desktop_ledger' && priorRecord?.dataSource === 'claude_desktop_audit') continue;
         if (record.completedAt > maxCompletedAt) maxCompletedAt = record.completedAt;
         // A counted request whose detail was pruned only gets its detail back; an alias stays hidden.
         if (previous?.record == null && previous?.day != null) {
           if (!previous.day.endsWith('~')) {
             saveDetail([id, day, record.completedAt, body], record, prefix, platform, change);
+            timingChanges?.push([record, 1]);
             changed = true;
             dataChanged = true;
           }
           continue;
         }
-        if (priorRecord) addBucket(buckets, sourceCalendar, priorRecord, -1, prefix);
+        if (priorRecord) {
+          addBucket(buckets, sourceCalendar, priorRecord, -1, prefix);
+          timingChanges?.push([priorRecord, -1]);
+        }
+        timingChanges?.push([record, 1]);
         saveDetail([id, day, record.completedAt, body], record, prefix, platform, change, true);
         addBucket(buckets, sourceCalendar, record, 1, prefix);
         changed = true;
         dataChanged = true;
       }
+      for (const day of migratedDays) alignOpenCodeHours(day, prefix, sourceCalendar, buckets);
       for (const { dimensions, counters } of buckets.values()) writeBucket(m, dimensions, counters, change);
       const sourceKey = prefix + source;
       if (stamp !== null && m.source.get(sourceKey)?.stamp !== stamp) {
@@ -974,7 +1072,12 @@ function pluginDatabaseViews(main, m, db, ops) {
   const deviceVersions = new Map();
   const dataVersion = main.prepare('PRAGMA data_version');
   const manifestDigestCache = new Map();
-  const bumpDevice = guid => {
+  const timings = new Map();
+  const bumpDevice = (guid, changes) => {
+    if (changes) {
+      const index = timings.get(guid);
+      for (const [record, direction] of changes) index?.update(record, direction);
+    } else timings.delete(guid);
     deviceVersions.set(guid, (deviceVersions.get(guid) ?? 0) + 1);
     manifestDigestCache.delete(guid);
   };
@@ -1068,10 +1171,15 @@ function pluginDatabaseViews(main, m, db, ops) {
       get calendar() { return currentCalendar(); },
       sourceStamp: key => m.source.get(prefix + key)?.stamp,
       cursors: () => cursors.all(...limits).map(({ source, stamp }) => [source.slice(prefix.length), stamp]),
-      commitSource: (key, stamp, records, at) => {
-        const changed = ops.commitSource(key, stamp, records, at, prefix, currentCalendar(), currentSource().platform);
-        if (changed) bumpDevice(guid);
+      commitSource: (key, stamp, records, at, excluded) => {
+        const changes = timings.has(guid) ? [] : null;
+        const changed = ops.commitSource(key, stamp, records, at, prefix, currentCalendar(), currentSource().platform, excluded, changes);
+        if (changed) bumpDevice(guid, changes);
         return changed;
+      },
+      timingIndex(calendar) {
+        if (timings.get(guid)?.timeZone !== calendar.timeZone) timings.set(guid, createTimingIndex(calendar, readDetails()));
+        return timings.get(guid);
       },
       details: streamDetails ? readDetails : from => [...readDetails(from)],
       buckets: (kind, from = '') => rowValues(kind, from),

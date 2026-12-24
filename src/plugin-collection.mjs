@@ -10,7 +10,7 @@ import {
   readRemoteDeviceCache, readSyncPeersConfig, refreshSyncStateConfig, replicaDatabasePath,
   saveSyncPeersConfig, serializedMerge, syncFromSource, syncStateFingerprint, TOKENS_ROOT
 } from './database.mjs';
-import { HarnessParser, enrichChannelRecords } from './harness_parser.mjs';
+import { HarnessParser, enrichChannelRecords, usageSourceChanged } from './harness_parser.mjs';
 import { harnessFamily } from './harnesses.mjs';
 import { createLeaderboardReporter } from './leaderboard-reporter.mjs';
 import {
@@ -413,7 +413,7 @@ export async function createPluginCollection(orca, {
       signal, roots, sessions: focused?.executionHostId ? [] : focused?.sessions ?? [],
       needsRead: source => {
         if (db.generation !== generation) throw new PluginDatabaseReinitialized();
-        return view.sourceStamp(source.key) !== source.stamp;
+        return usageSourceChanged(source, view.sourceStamp(source.key));
       },
       progress: value => { localProgress = value; }
     };
@@ -422,9 +422,9 @@ export async function createPluginCollection(orca, {
     let refresh = false;
     let needRecent = initializing && !uploaded;
     const recentFrom = rankingCutoff(at);
-    for await (const { key, stamp, records, current } of sources) {
+    for await (const { key, stamp, records, current, excluded } of sources) {
       const changed = await view.commitSourceInBatches(key, stamp, records, at, signal, {
-        onFirstBatch: summary ? undefined : publishRound,
+        excluded, onFirstBatch: summary ? undefined : publishRound,
         waitForHistory: current ? undefined : options.waitForHistory
       });
       if (!changed || signal.aborted) continue;
@@ -544,7 +544,7 @@ export async function createPluginCollection(orca, {
       await peer.collector.request('scan', { cutoff: cutoffFor(view, at), roots }, event => {
         if (event.records) records.push(...event.records);
         if (event.unit) {
-          view.commitSource(event.unit.key, event.unit.stamp, records, at);
+          view.commitSource(event.unit.key, event.unit.stamp, records, at, event.unit.excluded);
           records = [];
         }
       });
